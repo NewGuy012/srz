@@ -675,13 +675,17 @@ impl LlmClient {
                     return Err(e).context("Failed to read LLM response");
                 }
             };
-        let completion: ChatCompletionResponse = match serde_json::from_slice(&bytes) {
+        let completion: ChatCompletionResponse<'_> = match serde_json::from_slice(&bytes) {
             Ok(c) => c,
             Err(e) => {
                 pb.finish_and_clear();
                 return Err(e).context("Failed to parse LLM JSON response");
             }
         };
+        if let Some(err) = completion.error {
+            pb.finish_and_clear();
+            anyhow::bail!("LLM returned error: {}", err.into_sanitized_message());
+        }
         let Some(choice) = completion.choices.first() else {
             pb.finish_and_clear();
             anyhow::bail!("LLM returned empty choices");
@@ -689,14 +693,15 @@ impl LlmClient {
         Ui::finish_spinner(pb, done_label);
 
         let mut state = SseStreamState::default();
-        let (content, reasoning) = SseStreamState::split_non_streaming(
-            choice.message.content.as_deref().unwrap_or(""),
+        let hidden_pb = crate::ui::ProgressBar::hidden();
+        state.process_delta_parts(
             choice.message.reasoning_content.as_deref(),
+            choice.message.content.as_deref(),
+            &hidden_pb,
+            "",
+            StreamMode::Buffered,
         );
-        state.content_buf = content;
-        if let Some(r) = reasoning {
-            state.reasoning_buf = r;
-        }
+        state.finish_stream(&hidden_pb, "", StreamMode::Buffered);
         state.truncated = choice.finish_reason.as_deref() == Some("length");
         let warning = Self::build_truncation_warning(state.truncated, completion.usage.as_ref());
         Ok(state.into_output(
@@ -710,17 +715,7 @@ impl LlmClient {
 
     fn cleanup_aborted_stream(state: &mut SseStreamState, pb: &crate::ui::ProgressBar) {
         pb.finish_and_clear();
-        if state.streamed_thinking {
-            if Ui::use_color() {
-                eprintln!("\n\x1b[0m");
-            } else {
-                eprintln!("\n----------------");
-            }
-        }
-        if let Some(ref mut renderer) = state.stream_renderer {
-            renderer.flush();
-            let _ = io::stdout().flush();
-        }
+        state.flush_renderer();
     }
 
     /// Sends a multi-message chat completion request via SSE streaming.

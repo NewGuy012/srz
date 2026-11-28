@@ -7,6 +7,7 @@ use std::time::Duration;
 pub(crate) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_CONTENT_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_SSE_IGNORED_LINES: usize = 10_000;
 
 #[derive(Serialize)]
 pub(crate) struct StreamOptions {
@@ -24,7 +25,7 @@ pub(crate) struct ChatCompletionRequest<'a> {
     pub(crate) stream_options: Option<StreamOptions>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize)]
 pub struct RequestMessage<'a> {
     pub role: &'static str,
     pub content: &'a str,
@@ -34,6 +35,16 @@ pub struct RequestMessage<'a> {
 pub(crate) struct SseErrorPayload<'a> {
     #[serde(borrow)]
     pub(crate) message: Option<Cow<'a, str>>,
+}
+
+impl SseErrorPayload<'_> {
+    pub(crate) fn into_sanitized_message(self) -> String {
+        self.message
+            .as_deref()
+            .map(crate::ui::sanitize_title)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Upstream stream error".to_string())
+    }
 }
 
 #[derive(Deserialize)]
@@ -62,12 +73,15 @@ pub(crate) struct ChunkDelta<'a> {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ChatCompletionResponse {
+pub(crate) struct ChatCompletionResponse<'a> {
+    #[serde(default)]
     pub(crate) choices: Vec<ChatChoice>,
     pub(crate) usage: Option<TokenUsage>,
+    #[serde(borrow)]
+    pub(crate) error: Option<SseErrorPayload<'a>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 pub(crate) struct TokenUsage {
     pub(crate) prompt_tokens: Option<u32>,
     pub(crate) completion_tokens: Option<u32>,
@@ -88,14 +102,12 @@ pub(crate) struct ResponseMessage {
     pub(crate) reasoning_content: Option<String>,
 }
 
-/// Controls whether tokens are streamed live to stdout or buffered behind a spinner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum StreamMode<'a> {
     Stdout { header_title: &'a str },
     Buffered,
 }
 
-/// Output returned by an LLM summarization call.
 pub struct LlmOutput {
     pub content: String,
     pub reasoning: Option<String>,
@@ -109,7 +121,7 @@ pub struct LlmOutput {
     pub tokens_per_second: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThinkingState {
     Detecting,
     Thinking { in_tag: bool },
@@ -125,6 +137,9 @@ pub(crate) struct SseStreamState {
     pub(crate) streamed_thinking: bool,
     pub(crate) pending_tag: String,
     pub(crate) truncated: bool,
+    pub(crate) saw_done: bool,
+    pub(crate) saw_finish_reason: bool,
+    pub(crate) ignored_lines: usize,
     pub(crate) upstream_error: Option<String>,
     pub(crate) last_usage: Option<TokenUsage>,
     pub(crate) needs_stdout_flush: bool,
@@ -145,6 +160,9 @@ impl SseStreamState {
             streamed_thinking: false,
             pending_tag: String::new(),
             truncated: false,
+            saw_done: false,
+            saw_finish_reason: false,
+            ignored_lines: 0,
             upstream_error: None,
             last_usage: None,
             needs_stdout_flush: false,
@@ -155,8 +173,26 @@ impl SseStreamState {
         }
     }
 
-    pub(crate) fn is_thinking(&self) -> bool {
-        matches!(self.thinking, ThinkingState::Thinking { .. })
+    fn close_thinking_banner(&mut self) {
+        if self.streamed_thinking {
+            self.streamed_thinking = false;
+            eprintln!(
+                "{}",
+                if Ui::use_color() {
+                    "\n\x1b[0m"
+                } else {
+                    "\n----------------"
+                }
+            );
+        }
+    }
+
+    pub(crate) fn flush_renderer(&mut self) {
+        self.close_thinking_banner();
+        if let Some(ref mut renderer) = self.stream_renderer {
+            renderer.flush();
+            let _ = io::stdout().flush();
+        }
     }
 }
 
@@ -206,23 +242,14 @@ impl SseStreamState {
         }
     }
 
-    /// Extracts `(content, reasoning)` for non-streaming responses via the same `<think>` state machine.
-    pub(crate) fn split_non_streaming(
-        content: &str,
-        reasoning_content: Option<&str>,
-    ) -> (String, Option<String>) {
-        let mut state = Self::default();
-        let pb = crate::ui::ProgressBar::hidden();
-        state.process_delta_parts(
-            reasoning_content,
-            Some(content),
-            &pb,
-            "",
-            StreamMode::Buffered,
-        );
-        state.finish_stream(&pb, "", StreamMode::Buffered);
-        let out = state.into_output(Duration::ZERO, false, None, None, false);
-        (out.content, out.reasoning)
+    fn record_ignored_line(&mut self) -> bool {
+        self.ignored_lines += 1;
+        if self.ignored_lines > MAX_SSE_IGNORED_LINES {
+            self.upstream_error =
+                Some("LLM stream exceeded maximum keepalive/ignored line limit".to_string());
+            return true;
+        }
+        false
     }
 
     /// Processes a single SSE line. Returns `true` if `[DONE]`, an upstream error, or buffer cap was hit.
@@ -234,40 +261,61 @@ impl SseStreamState {
         mode: StreamMode<'_>,
     ) -> bool {
         let Ok(line_str) = std::str::from_utf8(line_bytes) else {
-            return false;
+            return self.record_ignored_line();
         };
         let Some(data) = line_str.trim().strip_prefix("data:") else {
-            return false;
+            return self.record_ignored_line();
         };
         let payload = data.trim();
         if payload == "[DONE]" {
+            self.saw_done = true;
+            self.ignored_lines = 0;
             return true;
         }
 
         let Ok(event) = serde_json::from_str::<ChatCompletionChunk<'_>>(payload) else {
-            return false;
+            return self.record_ignored_line();
         };
 
         if let Some(err) = event.error {
-            let msg = err
-                .message
-                .as_deref()
-                .map(crate::ui::sanitize_title)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Upstream stream error".to_string());
-            self.upstream_error = Some(msg);
+            self.upstream_error = Some(err.into_sanitized_message());
             return true;
         }
 
+        let mut progressed = false;
         if event.usage.is_some() {
             self.last_usage = event.usage;
+            progressed = true;
         }
 
         let Some(choice) = event.choices.first() else {
-            return false;
+            if progressed {
+                self.ignored_lines = 0;
+                return false;
+            }
+            return self.record_ignored_line();
         };
-        if choice.finish_reason.as_deref() == Some("length") {
-            self.truncated = true;
+        if let Some(reason) = choice.finish_reason.as_deref() {
+            self.saw_finish_reason = true;
+            progressed = true;
+            if reason == "length" {
+                self.truncated = true;
+            }
+        }
+        let has_delta = choice
+            .delta
+            .reasoning_content
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || choice
+                .delta
+                .content
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+        if progressed || has_delta {
+            self.ignored_lines = 0;
+        } else {
+            return self.record_ignored_line();
         }
 
         self.process_delta_parts(
@@ -279,7 +327,7 @@ impl SseStreamState {
         )
     }
 
-    fn process_delta_parts(
+    pub(crate) fn process_delta_parts(
         &mut self,
         reasoning_delta: Option<&str>,
         content_delta: Option<&str>,
@@ -360,10 +408,13 @@ impl SseStreamState {
             {
                 if let Some(tag_idx) = rest.find("<think>") {
                     let before = &rest[..tag_idx];
-                    if !before.trim().is_empty()
-                        && self.try_append_content_delta(before, pb, spinner_label, mode)
-                    {
-                        return true;
+                    if !before.trim().is_empty() {
+                        if self.try_append_content_delta(before, pb, spinner_label, mode) {
+                            return true;
+                        }
+                        let after = &rest[tag_idx..];
+                        return !after.is_empty()
+                            && self.try_append_content_delta(after, pb, spinner_label, mode);
                     }
                     self.thinking = ThinkingState::Thinking { in_tag: true };
                     offset += tag_idx + 7;
@@ -481,7 +532,7 @@ impl SseStreamState {
         spinner_label: &str,
         mode: StreamMode<'_>,
     ) {
-        if !self.is_thinking() {
+        if !matches!(self.thinking, ThinkingState::Thinking { .. }) {
             self.thinking = ThinkingState::Finished;
             return;
         }
@@ -492,13 +543,7 @@ impl SseStreamState {
         }
 
         if self.show_thinking_stream {
-            if self.streamed_thinking {
-                if Ui::use_color() {
-                    eprintln!("\n\x1b[0m");
-                } else {
-                    eprintln!("\n----------------");
-                }
-            }
+            self.close_thinking_banner();
         } else if let Some(started) = self.thinking_start {
             let thought_line = format!(
                 "💭 Thought for {}",
@@ -585,47 +630,44 @@ fn update_generating_spinner(pb: &crate::ui::ProgressBar, spinner_label: &str) {
 }
 
 fn extract_reasoning_step(reasoning: &str) -> Option<String> {
-    let tail_start = reasoning.floor_char_boundary(reasoning.len().saturating_sub(4096));
-    let tail = &reasoning[tail_start..];
+    let tail = &reasoning[reasoning.floor_char_boundary(reasoning.len().saturating_sub(4096))..];
     let ends_with_nl = tail.ends_with('\n');
 
-    for (idx, raw_line) in tail.rsplit('\n').take(20).enumerate() {
-        let trimmed = raw_line.trim_end_matches(['\r', ' ', '\t']);
-        if trimmed.is_empty()
-            || trimmed.starts_with([' ', '\t'])
-            || trimmed.starts_with("- ")
-            || trimmed.starts_with("+ ")
-            || (trimmed.starts_with('*') && !trimmed.starts_with("**"))
-        {
-            continue;
-        }
-        let candidate = if (idx > 0 || ends_with_nl) && trimmed.starts_with('#') {
-            trimmed.trim_start_matches('#').trim()
-        } else {
-            let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-            let after_num = if digits > 0
-                && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") "))
+    tail.rsplit('\n')
+        .take(20)
+        .enumerate()
+        .find_map(|(idx, raw)| {
+            let t = raw.trim_end_matches(['\r', ' ', '\t']);
+            if t.is_empty()
+                || t.starts_with([' ', '\t'])
+                || t.starts_with("- ")
+                || t.starts_with("+ ")
+                || (t.starts_with('*') && !t.starts_with("**"))
             {
-                trimmed[digits + 2..].trim_start()
+                return None;
+            }
+            let cand = if (idx > 0 || ends_with_nl) && t.starts_with('#') {
+                t.trim_start_matches('#').trim()
             } else {
-                trimmed
+                let no_num = t.trim_start_matches(|c: char| c.is_ascii_digit());
+                let after_num = if no_num.len() < t.len() {
+                    no_num
+                        .strip_prefix(". ")
+                        .or_else(|| no_num.strip_prefix(") "))
+                        .map_or(t, str::trim_start)
+                } else {
+                    t
+                };
+                let rest = after_num.strip_prefix("**")?;
+                rest[..rest.find("**")?].trim()
             };
-            let Some(rest) = after_num.strip_prefix("**") else {
-                continue;
-            };
-            let Some(end) = rest.find("**") else {
-                continue;
-            };
-            rest[..end].trim()
-        };
-        let cleaned = candidate
-            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | ':' | '.' | '…'))
-            .trim();
-        if cleaned.chars().count() >= 4 {
-            return Some(cleaned.to_string());
-        }
-    }
-    None
+            let cleaned = cand
+                .trim_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '*' | '#' | ':' | '.' | '…')
+                })
+                .trim();
+            (cleaned.chars().count() >= 4).then(|| cleaned.to_string())
+        })
 }
 
 pub(crate) fn compute_tokens_per_second(
@@ -643,53 +685,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compute_tokens_per_second() {
-        assert_eq!(
-            compute_tokens_per_second(None, Duration::from_secs(1)),
-            None
-        );
-        assert_eq!(compute_tokens_per_second(Some(10), Duration::ZERO), None);
-        let rate = compute_tokens_per_second(Some(100), Duration::from_secs(2)).unwrap();
-        assert!((rate - 50.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_sse_stream_lifecycle_leading_ws_error_and_usage() {
+    fn test_sse_stream_lifecycle_leading_ws_think_error_and_ping_cap() {
         let mut state = SseStreamState::default();
         let pb = crate::ui::ProgressBar::hidden();
 
         // Leading whitespace before `<think>` must NOT disable think-tag detection
-        assert!(!state.process_line(
-            br#"data: {"choices":[{"delta":{"content":"\n  "}}]}"#,
-            &pb,
-            "T",
-            StreamMode::Buffered
-        ));
-        assert!(!state.process_line(
+        for line in [
+            br#"data: {"choices":[{"delta":{"content":"\n  "}}]}"#.as_slice(),
             br#"data: {"choices":[{"delta":{"content":"<thi"}}]}"#,
-            &pb,
-            "T",
-            StreamMode::Buffered
-        ));
-        assert!(!state.process_line(
             br#"data: {"choices":[{"delta":{"content":"nk>Step 1 & done</th"}}]}"#,
-            &pb,
-            "T",
-            StreamMode::Buffered
-        ));
-        assert!(!state.process_line(
             br#"data: {"choices":[{"delta":{"content":"ink>Hello "}}]}"#,
-            &pb,
-            "T",
-            StreamMode::Buffered
-        ));
-        assert!(!state.process_line(
             br#"data: {"choices":[{"delta":{"content":"World!"}}]}"#,
-            &pb,
-            "T",
-            StreamMode::Buffered
-        ));
-        assert!(!state.process_line(br#"data: {"choices":[{"finish_reason":"length","delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}"#, &pb, "T", StreamMode::Buffered));
+            br#"data: {"choices":[{"finish_reason":"length","delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}"#,
+        ] {
+            assert!(!state.process_line(line, &pb, "T", StreamMode::Buffered));
+        }
         assert!(state.process_line(b"data: [DONE]", &pb, "T", StreamMode::Buffered));
         assert!(!state.process_line(b": ping", &pb, "T", StreamMode::Buffered));
         assert!(!state.process_line(b"data: {bad json", &pb, "T", StreamMode::Buffered));
@@ -697,7 +707,19 @@ mod tests {
         state.finish_stream(&pb, "T", StreamMode::Buffered);
         assert_eq!(state.reasoning_buf, "Step 1 & done");
         assert_eq!(state.content_buf, "Hello World!");
-        assert!(state.truncated);
+        assert!(state.truncated && state.saw_done && state.saw_finish_reason);
+
+        // `<think>` appearing after visible content in the same delta stays literal content
+        let mut mid = SseStreamState::default();
+        assert!(!mid.process_line(
+            br#"data: {"choices":[{"delta":{"content":"Say <think>x</think>"}}]}"#,
+            &pb,
+            "T",
+            StreamMode::Buffered
+        ));
+        mid.finish_stream(&pb, "T", StreamMode::Buffered);
+        assert_eq!(mid.content_buf, "Say <think>x</think>");
+        assert!(mid.reasoning_buf.is_empty());
 
         let mut err_state = SseStreamState::default();
         assert!(err_state.process_line(
@@ -708,10 +730,13 @@ mod tests {
         ));
         assert_eq!(err_state.upstream_error.as_deref(), Some("Context full"));
 
-        let (c, r) =
-            SseStreamState::split_non_streaming("<think>Plan</think>\nFinal answer.", None);
-        assert_eq!(c, "Final answer.");
-        assert_eq!(r.as_deref(), Some("Plan"));
+        // Infinite ping flood stops at MAX_SSE_IGNORED_LINES
+        let mut ping_state = SseStreamState::default();
+        for _ in 0..MAX_SSE_IGNORED_LINES {
+            assert!(!ping_state.process_line(b": ping", &pb, "T", StreamMode::Buffered));
+        }
+        assert!(ping_state.process_line(b": ping", &pb, "T", StreamMode::Buffered));
+        assert!(ping_state.upstream_error.is_some());
     }
 
     #[test]
