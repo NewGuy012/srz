@@ -7,18 +7,22 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct SpinnerState {
     finished: bool,
+    start_time: Instant,
     message: String,
 }
 
 struct SpinnerShared {
     hidden: bool,
-    start_time: Mutex<Instant>,
     state: Mutex<SpinnerState>,
     wake: Condvar,
 }
@@ -43,9 +47,9 @@ impl ProgressBar {
         Self {
             shared: Arc::new(SpinnerShared {
                 hidden,
-                start_time: Mutex::new(Instant::now()),
                 state: Mutex::new(SpinnerState {
                     finished: false,
+                    start_time: Instant::now(),
                     message: String::new(),
                 }),
                 wake: Condvar::new(),
@@ -54,25 +58,12 @@ impl ProgressBar {
         }
     }
 
-    pub fn new_spinner() -> Self {
-        if Ui::is_quiet() || !*STDERR_IS_TERMINAL {
-            return Self::hidden();
-        }
-        let pb = Self::with_hidden(false);
-        pb.start_ticker();
-        pb
-    }
-
     fn start_ticker(&self) {
-        if self.shared.hidden {
-            return;
-        }
-        self.shared.state.lock().unwrap().finished = false;
         let shared = Arc::clone(&self.shared);
         let handle = thread::spawn(move || {
             const TICKS: &[char] = &['⠋', '⠙', '⠚', '⠞', '⠖', '⠦', '⠴', '⠲', '⠳', '⠓'];
             let mut idx = 0;
-            let mut guard = shared.state.lock().unwrap();
+            let mut guard = lock_unpoisoned(&shared.state);
             loop {
                 if guard.finished {
                     break;
@@ -92,7 +83,7 @@ impl ProgressBar {
                     }
                     let _ = io::stderr().flush();
                     idx += 1;
-                    guard = shared.state.lock().unwrap();
+                    guard = lock_unpoisoned(&shared.state);
                     if guard.finished {
                         break;
                     }
@@ -100,25 +91,25 @@ impl ProgressBar {
                 let (next_guard, _) = shared
                     .wake
                     .wait_timeout(guard, Duration::from_millis(80))
-                    .unwrap();
+                    .unwrap_or_else(PoisonError::into_inner);
                 guard = next_guard;
             }
         });
-        *self.handle.lock().unwrap() = Some(handle);
+        *lock_unpoisoned(&self.handle) = Some(handle);
     }
 
     pub fn set_message(&self, msg: impl Into<Cow<'static, str>>) {
         let msg = msg.into();
-        self.shared.state.lock().unwrap().message = sanitize_title(msg.as_ref());
+        lock_unpoisoned(&self.shared.state).message = sanitize_title(msg.as_ref());
     }
 
     pub fn elapsed(&self) -> Duration {
-        self.shared.start_time.lock().unwrap().elapsed()
+        lock_unpoisoned(&self.shared.state).start_time.elapsed()
     }
 
     pub fn finish_and_clear(&self) {
         let already_finished = {
-            let mut st = self.shared.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.shared.state);
             let prev = st.finished;
             st.finished = true;
             prev
@@ -127,7 +118,7 @@ impl ProgressBar {
             return;
         }
         self.shared.wake.notify_all();
-        if let Some(h) = self.handle.lock().unwrap().take() {
+        if let Some(h) = lock_unpoisoned(&self.handle).take() {
             let _ = h.join();
         }
         if !self.shared.hidden {
@@ -141,13 +132,16 @@ impl ProgressBar {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.shared.state.lock().unwrap().finished
+        lock_unpoisoned(&self.shared.state).finished
     }
 
     pub fn reset(&self) {
         self.finish_and_clear();
-        *self.shared.start_time.lock().unwrap() = Instant::now();
-        self.shared.state.lock().unwrap().finished = false;
+        {
+            let mut st = lock_unpoisoned(&self.shared.state);
+            st.start_time = Instant::now();
+            st.finished = false;
+        }
         if !self.shared.hidden {
             self.start_ticker();
         }
@@ -163,59 +157,9 @@ impl ProgressBar {
 }
 
 pub(super) fn char_display_width(c: char) -> usize {
-    const ZERO_WIDTH: &[(u32, u32)] = &[
-        (0x0300, 0x036F),
-        (0x1AB0, 0x1AFF),
-        (0x1DC0, 0x1DFF),
-        (0x200B, 0x200F),
-        (0x202A, 0x202E),
-        (0x2060, 0x206F),
-        (0x20D0, 0x20FF),
-        (0xFE00, 0xFE0F),
-        (0xFE20, 0xFE2F),
-    ];
-    const WIDE: &[(u32, u32)] = &[
-        (0x1100, 0x115F),
-        (0x231A, 0x231B),
-        (0x23E9, 0x23FA),
-        (0x25FD, 0x25FE),
-        (0x2614, 0x2615),
-        (0x2648, 0x2653),
-        (0x267F, 0x267F),
-        (0x2693, 0x2693),
-        (0x26A1, 0x26A1),
-        (0x26AA, 0x26AB),
-        (0x26BD, 0x26BE),
-        (0x26C4, 0x26C5),
-        (0x26CE, 0x26CE),
-        (0x26D4, 0x26D4),
-        (0x26EA, 0x26EA),
-        (0x26F2, 0x26F3),
-        (0x26F5, 0x26F5),
-        (0x26FA, 0x26FA),
-        (0x26FD, 0x26FD),
-        (0x2705, 0x2705),
-        (0x270A, 0x270B),
-        (0x2728, 0x2728),
-        (0x274C, 0x274C),
-        (0x274E, 0x274E),
-        (0x2753, 0x2755),
-        (0x2757, 0x2757),
-        (0x2795, 0x2797),
-        (0x27B0, 0x27B0),
-        (0x27BF, 0x27BF),
-        (0x2B1B, 0x2B1C),
-        (0x2B50, 0x2B50),
-        (0x2B55, 0x2B55),
-        (0x2E80, 0xA4CF),
-        (0xAC00, 0xD7A3),
-        (0xF900, 0xFAFF),
-        (0xFE10, 0xFE6F),
-        (0xFF00, 0xFF60),
-        (0xFFE0, 0xFFE6),
-        (0x1F300, 0x1FAFF),
-        (0x20000, 0x3FFFD),
-    ];
+    if c == '\t' {
+        return 2;
+    }
     if c.is_control() {
         return 0;
     }
@@ -223,13 +167,44 @@ pub(super) fn char_display_width(c: char) -> usize {
         return 1;
     }
     let cp = c as u32;
-    if ZERO_WIDTH.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp)) {
+    if matches!(
+        cp,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
+            | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+            | 0x1160..=0x11FF | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200B..=0x200F
+            | 0x202A..=0x202E | 0x2060..=0x206F | 0x20D0..=0x20FF | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F | 0xE0001..=0xE007F | 0xE0100..=0xE01EF
+    ) {
         0
-    } else if WIDE.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp)) {
+    } else if matches!(
+        cp,
+        0x1100..=0x115F | 0x231A..=0x231B | 0x23E9..=0x23FA | 0x25FD..=0x25FE
+            | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1
+            | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4
+            | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705
+            | 0x270A..=0x270B | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757
+            | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55
+            | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F004 | 0x1F0CF
+            | 0x1F200..=0x1F251 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD
+    ) {
         2
     } else {
         1
     }
+}
+
+pub(super) fn fit_prefix_cols(s: &str, max_cols: usize) -> (usize, usize) {
+    let mut cols = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let cw = char_display_width(ch);
+        if cols + cw > max_cols {
+            return (idx, cols);
+        }
+        cols += cw;
+    }
+    (s.len(), cols)
 }
 
 /// Fits a single-line spinner message within `terminal_cols` so `\r\x1b[2K` redraws never wrap.
@@ -238,27 +213,17 @@ fn fit_spinner_message(msg: &str, terminal_cols: usize) -> Cow<'_, str> {
     if max_cols <= 3 {
         return Cow::Borrowed("");
     }
-    let limit = max_cols - 3;
-    let mut width = 0usize;
-    let mut fit_limit_bytes = None;
-    for (idx, c) in msg.char_indices() {
-        let cw = char_display_width(c);
-        if fit_limit_bytes.is_none() && width + cw > limit {
-            fit_limit_bytes = Some(idx);
-        }
-        width += cw;
-        if width > max_cols {
-            let end = fit_limit_bytes.unwrap_or(idx);
-            let min_cut = msg.find(": ").map_or(0, |i| i + 2);
-            let cut = msg[..end]
-                .rfind(' ')
-                .filter(|&i| i > min_cut)
-                .unwrap_or(end);
-            let trimmed = msg[..cut].trim_end_matches([' ', ':', '.', '-', '…', '(']);
-            return Cow::Owned(format!("{trimmed}..."));
-        }
+    if fit_prefix_cols(msg, max_cols).0 == msg.len() {
+        return Cow::Borrowed(msg);
     }
-    Cow::Borrowed(msg)
+    let end = fit_prefix_cols(msg, max_cols - 3).0;
+    let min_cut = msg.find(": ").map_or(0, |i| i + 2);
+    let cut = msg[..end]
+        .rfind(' ')
+        .filter(|&i| i > min_cut)
+        .unwrap_or(end);
+    let trimmed = msg[..cut].trim_end_matches([' ', ':', '.', '-', '…', '(']);
+    Cow::Owned(format!("{trimmed}..."))
 }
 
 static QUIET: AtomicBool = AtomicBool::new(false);
@@ -313,8 +278,9 @@ impl Ui {
         if Self::is_quiet() || !*STDERR_IS_TERMINAL || msg.trim().is_empty() {
             return ProgressBar::hidden();
         }
-        let pb = ProgressBar::new_spinner();
+        let pb = ProgressBar::with_hidden(false);
         pb.set_message(msg);
+        pb.start_ticker();
         pb
     }
 
@@ -478,8 +444,12 @@ pub(crate) fn sanitize_terminal_text_cow<'a>(input: &'a str) -> Cow<'a, str> {
                     chars.next();
                     skip_string_control(&mut chars);
                 }
-                // Guard against "\x1b\x1b]52..." smuggling: never swallow an adjacent ESC or C1 opener.
-                Some(next) if next == '\x1b' || ('\u{0080}'..='\u{009F}').contains(&next) => {}
+                // Guard against "\x1b\x1b]52..." smuggling or swallowing preserved whitespace after stray ESC.
+                Some(next)
+                    if next == '\x1b'
+                        || next == '\n'
+                        || next == '\t'
+                        || ('\u{0080}'..='\u{009F}').contains(&next) => {}
                 Some(next) if (' '..='/').contains(&next) => {
                     for _ in 0..16 {
                         if !chars.peek().is_some_and(|c| (' '..='/').contains(c)) {
@@ -522,7 +492,6 @@ pub(crate) fn sanitize_terminal_text_cow<'a>(input: &'a str) -> Cow<'a, str> {
     Cow::Owned(clean)
 }
 
-/// Sanitizes a string for safe terminal display (stripping ANSI/C1/BiDi/control sequences).
 pub(crate) fn sanitize_terminal_text(input: &str) -> String {
     sanitize_terminal_text_cow(input).into_owned()
 }
@@ -550,8 +519,6 @@ pub(crate) fn format_duration_short(d: Duration) -> String {
     }
 }
 
-pub(crate) use super::markdown::render_markdown;
-
 /// Returns the usable terminal line width when stdout is a TTY, leaving 1 column
 /// before the right margin to prevent terminal auto-wrap quirks.
 pub(crate) fn terminal_width() -> Option<usize> {
@@ -564,7 +531,7 @@ pub(crate) fn terminal_width() -> Option<usize> {
 }
 
 /// Parses a leading 7-bit CSI sequence (`\x1b[...<final>`) returning `(byte_len, is_sgr)`.
-pub(super) fn parse_csi(s: &str) -> Option<(usize, bool)> {
+fn parse_csi(s: &str) -> Option<(usize, bool)> {
     let bytes = s.as_bytes();
     if !bytes.starts_with(b"\x1b[") {
         return None;
@@ -580,67 +547,134 @@ pub(super) fn parse_csi(s: &str) -> Option<(usize, bool)> {
     }
 }
 
-fn measure_visible_and_sgr<'a>(word: &'a str, active_sgr: &mut Option<&'a str>) -> usize {
+pub(super) enum TermToken<'a> {
+    Csi { seq: &'a str, is_sgr: bool },
+    Char { ch: char, width: usize },
+}
+
+pub(super) fn next_term_token(s: &str, i: usize) -> (usize, TermToken<'_>) {
+    if let Some((len, is_sgr)) = parse_csi(&s[i..]) {
+        return (
+            len,
+            TermToken::Csi {
+                seq: &s[i..i + len],
+                is_sgr,
+            },
+        );
+    }
+    let ch = s[i..].chars().next().unwrap_or('\0');
+    (
+        ch.len_utf8(),
+        TermToken::Char {
+            ch,
+            width: char_display_width(ch),
+        },
+    )
+}
+
+pub(super) fn update_sgr(active: &mut String, seq: &str) {
+    if seq == "\x1b[0m" || seq == "\x1b[m" {
+        active.clear();
+    } else {
+        if seq.starts_with("\x1b[0;") {
+            active.clear();
+        }
+        if !active.ends_with(seq) && active.len() + seq.len() <= 64 {
+            active.push_str(seq);
+        }
+    }
+}
+
+fn visible_display_width(s: &str) -> usize {
     let mut i = 0;
     let mut width = 0;
-    while i < word.len() {
-        if let Some((len, is_sgr)) = parse_csi(&word[i..]) {
-            if is_sgr {
-                let seq = &word[i..i + len];
-                *active_sgr = (seq != "\x1b[0m" && seq != "\x1b[m").then_some(seq);
-            }
-            i += len;
-            continue;
+    while i < s.len() {
+        let (step, tok) = next_term_token(s, i);
+        if let TermToken::Char { width: w, .. } = tok {
+            width += w;
         }
-        let ch = word[i..].chars().next().unwrap_or('\0');
-        width += char_display_width(ch);
-        i += ch.len_utf8();
+        i += step;
     }
     width
 }
 
-/// Wraps text to `max_width` visible columns on whitespace boundaries, preserving ANSI SGR styling across line breaks.
+/// Wraps text to `max_width` visible columns on space boundaries, preserving indentation and active SGR styling across breaks.
 pub(crate) fn wrap_terminal_text(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
-    for (line_idx, line) in text.split('\n').enumerate() {
+    let mut active_sgr = String::new();
+    for (line_idx, raw_line) in text.split('\n').enumerate() {
         if line_idx > 0 {
             out.push('\n');
         }
-        let mut dummy_sgr = None;
-        if measure_visible_and_sgr(line, &mut dummy_sgr) <= max_width {
-            out.push_str(line);
+        active_sgr.clear();
+        let line: Cow<'_, str> = if raw_line.contains('\t') {
+            Cow::Owned(raw_line.replace('\t', "  "))
+        } else {
+            Cow::Borrowed(raw_line)
+        };
+        if visible_display_width(&line) <= max_width {
+            out.push_str(&line);
             continue;
         }
-        let leading = line.bytes().take_while(|&b| b == b' ').count();
-        for _ in 0..leading {
-            out.push(' ');
-        }
-        let mut col = leading;
+        let mut i = 0;
+        let mut col = 0;
         let mut line_has_word = false;
-        let mut active_sgr: Option<&str> = None;
-        for word in line[leading..].split_whitespace() {
-            let prev_sgr = active_sgr;
-            let word_width = measure_visible_and_sgr(word, &mut active_sgr);
-            let space = usize::from(line_has_word);
-            if line_has_word && col + space + word_width > max_width {
-                if prev_sgr.is_some() {
+        let mut pending_spaces = 0usize;
+
+        while i < line.len() {
+            if line.as_bytes()[i] == b' ' {
+                let spaces = line.as_bytes()[i..]
+                    .iter()
+                    .take_while(|&&b| b == b' ')
+                    .count();
+                if line_has_word {
+                    pending_spaces += spaces;
+                } else {
+                    out.push_str(&line[i..i + spaces]);
+                    col += spaces;
+                }
+                i += spaces;
+                continue;
+            }
+
+            let tok_start = i;
+            let prev_sgr = active_sgr.clone();
+            let mut tok_width = 0usize;
+            while i < line.len() && line.as_bytes()[i] != b' ' {
+                let (step, tok) = next_term_token(&line, i);
+                match tok {
+                    TermToken::Csi { seq, is_sgr } if is_sgr => update_sgr(&mut active_sgr, seq),
+                    TermToken::Csi { .. } => {}
+                    TermToken::Char { width, .. } => tok_width += width,
+                }
+                i += step;
+            }
+            let token = &line[tok_start..i];
+
+            if line_has_word && tok_width > 0 && col + pending_spaces + tok_width > max_width {
+                if !prev_sgr.is_empty() {
                     out.push_str("\x1b[0m");
                 }
                 out.push('\n');
-                if let Some(sgr) = prev_sgr {
-                    out.push_str(sgr);
+                if !prev_sgr.is_empty() {
+                    out.push_str(&prev_sgr);
                 }
                 col = 0;
-            } else if line_has_word {
-                out.push(' ');
-                col += 1;
+                pending_spaces = 0;
+            } else if line_has_word && pending_spaces > 0 {
+                out.extend(std::iter::repeat_n(' ', pending_spaces));
+                col += pending_spaces;
+                pending_spaces = 0;
             }
-            out.push_str(word);
-            col += word_width;
-            line_has_word = true;
+
+            out.push_str(token);
+            col += tok_width;
+            if tok_width > 0 {
+                line_has_word = true;
+            }
         }
     }
     out
@@ -715,9 +749,29 @@ impl StreamMarkdownRenderer {
         }
     }
 
+    fn render_line_inner<'a>(
+        &self,
+        safe: Cow<'a, str>,
+        in_fence: bool,
+        is_fence_line: bool,
+    ) -> Cow<'a, str> {
+        let rendered = if !self.use_color {
+            safe
+        } else if is_fence_line {
+            return Cow::Owned(format!("\x1b[32m{safe}\x1b[0m"));
+        } else if in_fence {
+            return Cow::Owned(format!("\x1b[32m  {safe}\x1b[0m"));
+        } else if safe.is_empty() {
+            return Cow::Borrowed("");
+        } else {
+            Cow::Owned(super::markdown::render_markdown_presanitized(safe.as_ref()))
+        };
+        let width = self.wrap_width.filter(|_| !in_fence && !is_fence_line);
+        wrap_for_terminal(rendered, width)
+    }
+
     fn render_complete_line(&mut self, line_trimmed: &str) -> String {
-        let sanitized = sanitize_terminal_text_cow(line_trimmed);
-        let safe = sanitized.as_ref();
+        let safe = sanitize_terminal_text_cow(line_trimmed);
         let trimmed = safe.trim_start();
         let in_fence = self.fence.is_some();
         let is_fence_line = if let Some((ch, min_len)) = self.fence {
@@ -734,38 +788,18 @@ impl StreamMarkdownRenderer {
             false
         };
 
-        if !self.use_color {
-            let width = self.wrap_width.filter(|_| !in_fence && !is_fence_line);
-            format!("{}\n", wrap_for_terminal(Cow::Borrowed(safe), width))
-        } else if is_fence_line {
-            format!("\x1b[32m{safe}\x1b[0m\n")
-        } else if in_fence {
-            format!("\x1b[32m  {safe}\x1b[0m\n")
-        } else if safe.is_empty() {
-            "\n".to_string()
+        let body = self.render_line_inner(safe, in_fence, is_fence_line);
+        if body.ends_with('\n') {
+            body.into_owned()
         } else {
-            let rendered = super::markdown::render_markdown_presanitized(safe);
-            let wrapped = wrap_for_terminal(Cow::Owned(rendered), self.wrap_width);
-            if wrapped.ends_with('\n') {
-                wrapped.into_owned()
-            } else {
-                format!("{wrapped}\n")
-            }
+            format!("{body}\n")
         }
     }
 
     fn render_partial_line(&self, raw: &str) -> String {
-        let sanitized = sanitize_terminal_text_cow(raw);
-        let safe = sanitized.as_ref();
-        let rendered = if !self.use_color {
-            Cow::Borrowed(safe)
-        } else if self.fence.is_some() {
-            Cow::Owned(format!("\x1b[32m  {safe}\x1b[0m"))
-        } else {
-            Cow::Owned(super::markdown::render_markdown_presanitized(safe))
-        };
-        let width = self.wrap_width.filter(|_| self.fence.is_none());
-        wrap_for_terminal(rendered, width).into_owned()
+        let safe = sanitize_terminal_text_cow(raw);
+        self.render_line_inner(safe, self.fence.is_some(), false)
+            .into_owned()
     }
 
     fn flush_partial_line(&mut self) {
@@ -780,6 +814,28 @@ impl StreamMarkdownRenderer {
         self.drain_complete_lines();
         self.flush_partial_line();
     }
+}
+
+pub(crate) fn file_url(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let safe = sanitize_terminal_text_cow(&raw);
+    let mut url = String::with_capacity(safe.len() + 8);
+    url.push_str(if safe.starts_with(['/', '\\']) {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for ch in safe.chars() {
+        match ch {
+            '\\' => url.push('/'),
+            ' ' => url.push_str("%20"),
+            '%' => url.push_str("%25"),
+            '#' => url.push_str("%23"),
+            '?' => url.push_str("%3F"),
+            _ => url.push(ch),
+        }
+    }
+    url
 }
 
 fn build_summary_output(
@@ -819,19 +875,17 @@ fn build_summary_output(
     out.push('\n');
 
     if let Some((html_path, md_path)) = view_files {
-        let safe_html = sanitize_terminal_text(&html_path.display().to_string());
-        let safe_md = sanitize_terminal_text(&md_path.display().to_string());
-        if color {
-            let _ = write!(
-                out,
-                "\n\x1b[32m✔\x1b[0m \x1b[2mStyled HTML view:\x1b[0m file://{safe_html}\n\x1b[32m✔\x1b[0m \x1b[2mMarkdown file:   \x1b[0m file://{safe_md}\n"
-            );
+        let (check, dim, reset) = if color {
+            ("\x1b[32m✔\x1b[0m", "\x1b[2m", "\x1b[0m")
         } else {
-            let _ = write!(
-                out,
-                "\n✔ Styled HTML view: file://{safe_html}\n✔ Markdown file:    file://{safe_md}\n"
-            );
-        }
+            ("✔", "", "")
+        };
+        let _ = write!(
+            out,
+            "\n{check} {dim}Styled HTML view:{reset} {}\n{check} {dim}Markdown file:   {reset} {}\n",
+            file_url(html_path),
+            file_url(md_path),
+        );
     }
 
     if let Some(h) = hint {
@@ -1004,7 +1058,7 @@ mod tests {
     #[test]
     fn test_markdown_rendering_nesting_and_safety() {
         let md = "# H1 `code` tail\n\n**bold *it* end** ***bi*** ~~del~~";
-        let rendered = render_markdown(md);
+        let rendered = super::super::markdown::render_markdown(md);
         assert!(rendered.contains("\x1b[1;36;4mH1 \x1b[32mcode\x1b[0m\x1b[1;36;4m tail\x1b[0m"));
         assert!(rendered.contains("\x1b[1;37mbold \x1b[35mit\x1b[0m\x1b[1;37m end\x1b[0m"));
         assert!(rendered.contains("\x1b[1;3;35mbi\x1b[0m"));

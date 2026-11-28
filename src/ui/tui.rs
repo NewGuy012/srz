@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use crate::cache::Cache;
 use crate::render;
 use crate::storage::db::{Database, LibraryItem};
-use crate::ui::terminal::{char_display_width, is_bidi_control, parse_csi, wrap_terminal_text};
+use crate::ui::terminal::{
+    TermToken, fit_prefix_cols, is_bidi_control, next_term_token, update_sgr, wrap_terminal_text,
+};
 
 const MAX_FILTER_QUERY_BYTES: usize = 256;
 
@@ -29,6 +31,7 @@ struct PreviewCache {
     item_id: i64,
     width: usize,
     wrapped: String,
+    line_count: usize,
 }
 
 struct AppState {
@@ -104,7 +107,7 @@ impl AppState {
         self.selected_idx().and_then(|idx| self.items.get(idx))
     }
 
-    fn ensure_preview_wrapped(&mut self, item_idx: usize, width: usize) -> &str {
+    fn ensure_preview_wrapped(&mut self, item_idx: usize, width: usize) -> (&str, usize) {
         let item = &self.items[item_idx];
         let hit = self
             .preview_cache
@@ -113,13 +116,16 @@ impl AppState {
         if !hit {
             let rendered = super::markdown::render_markdown_presanitized(&item.summary);
             let wrapped = wrap_terminal_text(&rendered, width);
+            let line_count = wrapped.lines().count();
             self.preview_cache = Some(PreviewCache {
                 item_id: item.id,
                 width,
                 wrapped,
+                line_count,
             });
         }
-        &self.preview_cache.as_ref().unwrap().wrapped
+        let cache = self.preview_cache.as_ref().unwrap();
+        (&cache.wrapped, cache.line_count)
     }
 
     fn step_selection(&mut self, forward: bool) {
@@ -139,8 +145,8 @@ impl AppState {
         self.scroll_offset = 0;
     }
 
-    fn set_status(&mut self, msg: impl Into<String>) {
-        self.status_message = Some((msg.into(), Instant::now()));
+    fn set_status(&mut self, msg: impl AsRef<str>) {
+        self.status_message = Some((crate::ui::sanitize_title(msg.as_ref()), Instant::now()));
     }
 }
 
@@ -190,7 +196,6 @@ impl Drop for TerminalSessionGuard {
     }
 }
 
-/// Runs the interactive terminal UI library explorer.
 pub(crate) fn run_tui(db: &Database, cache: &Cache) -> Result<TuiAction> {
     if !stdin().is_terminal() || !stdout().is_terminal() {
         anyhow::bail!("Interactive library TUI requires a terminal (TTY)");
@@ -207,7 +212,11 @@ enum KeyOutcome {
     Done(TuiAction),
 }
 
-fn handle_key_event(key: KeyEvent, state: &mut AppState, db: &Database) -> KeyOutcome {
+fn handle_key_event(
+    key: KeyEvent,
+    state: &mut AppState,
+    mut delete_item: impl FnMut(i64) -> bool,
+) -> KeyOutcome {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('c') | KeyCode::Char('d') | KeyCode::Char('q') => {
@@ -318,7 +327,7 @@ fn handle_key_event(key: KeyEvent, state: &mut AppState, db: &Database) -> KeyOu
             if let Some(item) = state.selected_item() {
                 let id = item.id;
                 let title = item.title.clone();
-                if db.delete_library_item(id).is_ok() {
+                if delete_item(id) {
                     if let Some(pos) = state.items.iter().position(|it| it.id == id) {
                         state.items.remove(pos);
                     }
@@ -359,7 +368,9 @@ fn run_loop(out: &mut Stdout, state: &mut AppState, db: &Database) -> Result<Tui
                 Event::Resize(_, _) => needs_redraw = true,
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     needs_redraw = true;
-                    if let KeyOutcome::Done(action) = handle_key_event(key, state, db) {
+                    if let KeyOutcome::Done(action) =
+                        handle_key_event(key, state, |id| db.delete_library_item(id).is_ok())
+                    {
                         return Ok(action);
                     }
                 }
@@ -369,6 +380,20 @@ fn run_loop(out: &mut Stdout, state: &mut AppState, db: &Database) -> Result<Tui
     }
 }
 
+fn has_visible_non_ws(s: &str) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        let (step, tok) = next_term_token(s, i);
+        if let TermToken::Char { ch, .. } = tok
+            && !ch.is_whitespace()
+        {
+            return true;
+        }
+        i += step;
+    }
+    false
+}
+
 /// Formats `text` (preserving CSI SGR escapes) to fit cleanly within `max_cols` display columns,
 /// truncating with `…` on overflow, padding trailing spaces, and resetting styles at line end.
 fn fit_padded_line(text: &str, max_cols: usize, row_bg: Option<&str>) -> String {
@@ -376,62 +401,57 @@ fn fit_padded_line(text: &str, max_cols: usize, row_bg: Option<&str>) -> String 
     if max_cols == 0 {
         return out;
     }
+    let mut active_sgr = String::new();
     if let Some(bg) = row_bg {
         out.push_str(bg);
+        active_sgr.push_str(bg);
     }
 
     let mut i = 0;
     let mut col = 0;
-    let mut has_sgr = row_bg.is_some();
     let mut trunc_byte_len = out.len();
     let mut trunc_col = 0;
-    let mut trunc_has_sgr = has_sgr;
+    let mut trunc_has_sgr = !active_sgr.is_empty();
     let limit = max_cols.saturating_sub(1);
     let mut overflowed = false;
 
     while i < text.len() {
-        if let Some((len, is_sgr)) = parse_csi(&text[i..]) {
-            if is_sgr {
-                let seq = &text[i..i + len];
-                out.push_str(seq);
-                has_sgr = seq != "\x1b[0m" && seq != "\x1b[m";
-                if !has_sgr && let Some(bg) = row_bg {
-                    out.push_str(bg);
-                    has_sgr = true;
+        let (step, tok) = next_term_token(text, i);
+        match tok {
+            TermToken::Csi { seq, is_sgr } => {
+                if is_sgr {
+                    out.push_str(seq);
+                    update_sgr(&mut active_sgr, seq);
+                    if active_sgr.is_empty()
+                        && let Some(bg) = row_bg
+                    {
+                        out.push_str(bg);
+                        active_sgr.push_str(bg);
+                    }
+                }
+                i += step;
+            }
+            TermToken::Char { ch, width: cw } => {
+                if col + cw <= max_cols {
+                    if ch == '\t' {
+                        out.push_str("  ");
+                    } else {
+                        out.push(ch);
+                    }
+                    col += cw;
+                    if col <= limit {
+                        trunc_byte_len = out.len();
+                        trunc_col = col;
+                        trunc_has_sgr = !active_sgr.is_empty();
+                    }
+                    i += step;
+                } else if ch.is_whitespace() && !has_visible_non_ws(&text[i..]) {
+                    break;
+                } else {
+                    overflowed = true;
+                    break;
                 }
             }
-            i += len;
-            continue;
-        }
-
-        let ch = text[i..].chars().next().unwrap_or('\0');
-        let cw = if ch == '\t' {
-            2
-        } else {
-            char_display_width(ch)
-        };
-        if col + cw <= limit {
-            if ch == '\t' {
-                out.push_str("  ");
-            } else {
-                out.push(ch);
-            }
-            col += cw;
-            trunc_byte_len = out.len();
-            trunc_col = col;
-            trunc_has_sgr = has_sgr;
-            i += ch.len_utf8();
-        } else if col + cw <= max_cols && text[i + ch.len_utf8()..].trim_end().is_empty() {
-            if ch == '\t' {
-                out.push_str("  ");
-            } else {
-                out.push(ch);
-            }
-            col += cw;
-            break;
-        } else {
-            overflowed = true;
-            break;
         }
     }
 
@@ -439,24 +459,25 @@ fn fit_padded_line(text: &str, max_cols: usize, row_bg: Option<&str>) -> String 
         out.truncate(trunc_byte_len);
         out.push('…');
         col = trunc_col + 1;
-        has_sgr = trunc_has_sgr;
     }
 
-    for _ in col..max_cols {
-        out.push(' ');
-    }
-    if has_sgr {
+    out.extend(std::iter::repeat_n(' ', max_cols.saturating_sub(col)));
+    if if overflowed {
+        trunc_has_sgr
+    } else {
+        !active_sgr.is_empty()
+    } {
         out.push_str("\x1b[0m");
     }
     out
 }
 
-fn render_box(
+fn render_box<S: AsRef<str>>(
     width: usize,
     height: usize,
     title: &str,
     border_ansi: &str,
-    rows: &[(&str, Option<&str>)],
+    rows: impl IntoIterator<Item = (S, Option<&'static str>)>,
 ) -> Vec<String> {
     let mut lines = Vec::with_capacity(height);
     if width < 2 || height < 2 {
@@ -468,24 +489,18 @@ fn render_box(
     let mut top = String::with_capacity(width * 2);
     top.push_str(border_ansi);
     top.push('┌');
-    let mut title_cols = 0;
-    for ch in title.chars() {
-        let cw = char_display_width(ch);
-        if title_cols + cw > inner_w {
-            break;
-        }
-        top.push(ch);
-        title_cols += cw;
-    }
-    for _ in title_cols..inner_w {
-        top.push('─');
-    }
+    let (title_end, title_cols) = fit_prefix_cols(title, inner_w);
+    top.push_str(&title[..title_end]);
+    top.extend(std::iter::repeat_n('─', inner_w.saturating_sub(title_cols)));
     top.push_str("┐\x1b[0m");
     lines.push(top);
 
-    for r in 0..inner_h {
-        let (content, bg) = rows.get(r).copied().unwrap_or(("", None));
-        let padded = fit_padded_line(content, inner_w, bg);
+    let mut row_iter = rows.into_iter();
+    for _ in 0..inner_h {
+        let (content, bg) = row_iter
+            .next()
+            .map_or((None, None), |(s, bg)| (Some(s), bg));
+        let padded = fit_padded_line(content.as_ref().map_or("", S::as_ref), inner_w, bg);
         lines.push(format!(
             "{border_ansi}│\x1b[0m{padded}{border_ansi}│\x1b[0m"
         ));
@@ -494,9 +509,7 @@ fn render_box(
     let mut bottom = String::with_capacity(width * 2);
     bottom.push_str(border_ansi);
     bottom.push('└');
-    for _ in 0..inner_w {
-        bottom.push('─');
-    }
+    bottom.extend(std::iter::repeat_n('─', inner_w));
     bottom.push_str("┘\x1b[0m");
     lines.push(bottom);
     lines
@@ -529,7 +542,7 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
         state.filtered_indices.len(),
         state.items.len()
     );
-    let header_rows = render_box(cols, 3, "", DARK, &[(&header_line, None)]);
+    let header_rows = render_box(cols, 3, "", DARK, [(&header_line, None)]);
 
     let main_h = rows - 4;
     let left_w = (cols * 38 / 100).max(16).min(cols.saturating_sub(18));
@@ -553,7 +566,7 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
         3,
         search_title,
         search_border,
-        &[(&search_body, None)],
+        [(&search_body, None)],
     );
 
     let list_h = main_h.saturating_sub(3);
@@ -578,10 +591,10 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
             .and_then(|&idx| state.items.get(idx))
         {
             let is_sel = state.selected == Some(pos);
-            let bg = is_sel.then_some("\x1b[48;2;20;50;70m");
+            let bg = is_sel.then_some("\x1b[44m");
             let prefix = if is_sel { "▶ " } else { "  " };
             let badge = render::target_badge(&item.target_type);
-            let date = item.created_at.get(..10).unwrap_or(&item.created_at);
+            let date = &item.created_at[..item.created_at.floor_char_boundary(10)];
             list_owned.push((
                 format!("{prefix}\x1b[33m{badge} \x1b[1;97m{}\x1b[0m", item.title),
                 bg,
@@ -596,14 +609,12 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
             list_owned.push((String::new(), None));
         }
     }
-    let list_refs: Vec<(&str, Option<&str>)> =
-        list_owned.iter().map(|(s, bg)| (s.as_str(), *bg)).collect();
     let list_border = if state.focus == FocusPane::List {
         CYAN
     } else {
         DARK
     };
-    let list_rows = render_box(left_w, list_h, " Summaries ", list_border, &list_refs);
+    let list_rows = render_box(left_w, list_h, " Summaries ", list_border, list_owned);
 
     let meta_h = 7usize.min(main_h.saturating_sub(3));
     let preview_h = main_h.saturating_sub(meta_h);
@@ -635,23 +646,20 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
             format!("\x1b[36mTokens:    \x1b[97m{tokens}  \x1b[36mSpeed: \x1b[33m{speed}\x1b[0m"),
             format!("\x1b[36mGenerated: \x1b[90m{}\x1b[0m", item.created_at),
         ];
-        let meta_refs: Vec<(&str, Option<&str>)> =
-            meta_owned.iter().map(|s| (s.as_str(), None)).collect();
-        let meta_box = render_box(right_w, meta_h, " Telemetry & Details ", DARK, &meta_refs);
+        let meta_box = render_box(
+            right_w,
+            meta_h,
+            " Telemetry & Details ",
+            DARK,
+            meta_owned.into_iter().map(|s| (s, None)),
+        );
 
         let focus = state.focus;
         let requested_scroll = state.scroll_offset as usize;
         let (preview_box, clamped_scroll) = {
-            let wrapped = state.ensure_preview_wrapped(item_idx, preview_inner_w);
-            let all_lines: Vec<&str> = wrapped.lines().collect();
-            let max_scroll = all_lines.len().saturating_sub(preview_inner_h);
+            let (wrapped, line_count) = state.ensure_preview_wrapped(item_idx, preview_inner_w);
+            let max_scroll = line_count.saturating_sub(preview_inner_h);
             let scroll = requested_scroll.min(max_scroll);
-            let preview_slice: Vec<(&str, Option<&str>)> = all_lines
-                .iter()
-                .skip(scroll)
-                .take(preview_inner_h)
-                .map(|&l| (l, None))
-                .collect();
             let preview_border = if focus == FocusPane::Preview {
                 CYAN
             } else {
@@ -663,7 +671,11 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
                     preview_h,
                     " Summary Content (Tab to focus, J/K to scroll) ",
                     preview_border,
-                    &preview_slice,
+                    wrapped
+                        .lines()
+                        .skip(scroll)
+                        .take(preview_inner_h)
+                        .map(|l| (l, None)),
                 ),
                 scroll,
             )
@@ -671,13 +683,19 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
         state.scroll_offset = clamped_scroll.min(u16::MAX as usize) as u16;
         (meta_box, preview_box)
     } else {
-        let meta_box = render_box(right_w, meta_h, " Telemetry & Details ", DARK, &[]);
+        let meta_box = render_box(
+            right_w,
+            meta_h,
+            " Telemetry & Details ",
+            DARK,
+            std::iter::empty::<(&str, Option<&'static str>)>(),
+        );
         let preview_box = render_box(
             right_w,
             preview_h,
             " Summary Content ",
             DARK,
-            &[("No summary selected or library is empty.", None)],
+            [("No summary selected or library is empty.", None)],
         );
         (meta_box, preview_box)
     };
@@ -788,18 +806,19 @@ mod tests {
             assert_eq!(state.selected_item().map(|i| i.title.as_str()), expected);
         }
 
-        // Ctrl+C / Ctrl+D exit cleanly without mutating clipboard/DB; BiDi in filter is dropped.
-        let tmp = crate::fs_util::tempdir().unwrap();
-        let db = Database::open_at(&tmp.path().join("t.redb")).unwrap();
         for ch in ['c', 'd'] {
             let ev = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
             assert!(matches!(
-                handle_key_event(ev, &mut state, &db),
+                handle_key_event(ev, &mut state, |_| true),
                 KeyOutcome::Done(TuiAction::Exit)
             ));
         }
         state.is_filtering = true;
-        handle_key_event(KeyEvent::from(KeyCode::Char('\u{202E}')), &mut state, &db);
+        handle_key_event(
+            KeyEvent::from(KeyCode::Char('\u{202E}')),
+            &mut state,
+            |_| true,
+        );
         assert_eq!(state.filter_query, "missing");
     }
 
