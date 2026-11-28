@@ -1,5 +1,6 @@
 use crate::system::text_util::{
-    XmlEvent, XmlScanner, decode_html_entities, find_subslice_ignore_case, xml_local_name,
+    XmlEvent, XmlScanner, decode_html_entities, find_subslice_ignore_case, host_matches_domain,
+    is_http_url, xml_attr, xml_local_name,
 };
 use anyhow::{Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -10,90 +11,6 @@ use std::time::Duration;
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 pub const MAX_SCRAPE_BYTES: usize = 10 * 1024 * 1024;
-
-fn strip_boilerplate_html_tags(html: &str, strip_head: bool) -> Cow<'_, str> {
-    const TAGS: [(&[u8], &[u8]); 5] = [
-        (b"<script", b"</script"),
-        (b"<style", b"</style"),
-        (b"<svg", b"</svg"),
-        (b"<noscript", b"</noscript"),
-        (b"<head", b"</head"),
-    ];
-    let active_tags = if strip_head { &TAGS[..] } else { &TAGS[..4] };
-    let bytes = html.as_bytes();
-    if !bytes.windows(4).any(|w| w == b"<!--")
-        && !active_tags
-            .iter()
-            .any(|(open, _)| find_subslice_ignore_case(bytes, open).is_some())
-    {
-        return Cow::Borrowed(html);
-    }
-
-    let mut out = String::with_capacity(html.len());
-    let (mut cursor, mut unclosed_mask) = (0usize, 0u8);
-
-    'outer: while cursor < bytes.len() {
-        if bytes[cursor..].starts_with(b"<!--") {
-            cursor = bytes[cursor + 4..]
-                .windows(3)
-                .position(|w| w == b"-->")
-                .map_or(bytes.len(), |p| cursor + 7 + p);
-            continue;
-        }
-        if bytes[cursor] == b'<'
-            && let Some((idx, (open_b, close_prefix))) =
-                active_tags.iter().enumerate().find(|(_, (open_b, _))| {
-                    bytes[cursor..].len() >= open_b.len()
-                        && bytes[cursor..cursor + open_b.len()].eq_ignore_ascii_case(open_b)
-                        && bytes
-                            .get(cursor + open_b.len())
-                            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
-                })
-        {
-            let (mut i, mut quote) = (cursor + open_b.len(), 0u8);
-            while i < bytes.len() {
-                let b = bytes[i];
-                if quote != 0 {
-                    if b == quote {
-                        quote = 0;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = b;
-                } else if b == b'>' || b == b'<' {
-                    break;
-                }
-                i += 1;
-            }
-            if i > cursor + open_b.len() && bytes.get(i) == Some(&b'>') && bytes[i - 1] == b'/' {
-                cursor = i + 1;
-                continue;
-            }
-            if (unclosed_mask & (1 << idx)) == 0 {
-                let mut off = cursor + open_b.len();
-                while let Some(pos) = find_subslice_ignore_case(&bytes[off..], close_prefix) {
-                    let mut j = off + pos + close_prefix.len();
-                    while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
-                        j += 1;
-                    }
-                    if bytes.get(j) == Some(&b'>') {
-                        cursor = j + 1;
-                        continue 'outer;
-                    }
-                    off += pos + close_prefix.len();
-                }
-                unclosed_mask |= 1 << idx;
-            }
-        }
-        let next_tag = bytes[cursor + 1..]
-            .iter()
-            .position(|&b| b == b'<')
-            .map_or(bytes.len(), |pos| cursor + 1 + pos);
-        out.push_str(&html[cursor..next_tag]);
-        cursor = next_tag;
-    }
-
-    Cow::Owned(out)
-}
 
 fn truncate_wikipedia_html_before_references(html: &str) -> Cow<'_, str> {
     const WIKI_REFERENCE_MARKERS: &[&[u8]] = &[
@@ -108,7 +25,7 @@ fn truncate_wikipedia_html_before_references(html: &str) -> Cow<'_, str> {
     let mut cut_idx = None;
 
     for marker in WIKI_REFERENCE_MARKERS {
-        if let Some(pos) = crate::system::text_util::find_subslice_ignore_case(bytes, marker) {
+        if let Some(pos) = find_subslice_ignore_case(bytes, marker) {
             let tag_start = html[..pos].rfind('<').unwrap_or(pos);
             cut_idx = Some(match cut_idx {
                 Some(prev) => std::cmp::min(prev, tag_start),
@@ -142,9 +59,8 @@ fn ascii_lower_tag<'a>(s: &str, buf: &'a mut [u8; 16]) -> Option<&'a str> {
 
 /// Converts HTML to Markdown preserving headings, lists, tables, code blocks, and formatting.
 pub fn html_to_markdown(html: &str) -> String {
-    let sanitized = strip_boilerplate_html_tags(html, true);
-    let mut scanner = XmlScanner::new(sanitized.as_ref());
-    let mut out = String::with_capacity(sanitized.len());
+    let mut scanner = XmlScanner::new(html).skip_boilerplate(true);
+    let mut out = String::with_capacity(html.len());
     let mut list_depth: usize = 0;
     let mut in_pre: usize = 0;
     let mut row_has_cell = false;
@@ -240,18 +156,12 @@ pub fn html_to_markdown(html: &str) -> String {
                     _ => {}
                 }
             }
-            XmlEvent::Text(text) => {
-                out.push_str(&crate::system::text_util::decode_html_entities(text));
-            }
+            XmlEvent::Text(text) => out.push_str(&decode_html_entities(text)),
             XmlEvent::CData(cdata) => out.push_str(cdata),
         }
     }
 
-    if out.trim().is_empty() {
-        crate::system::text_util::strip_html_tags(sanitized.as_ref())
-    } else {
-        out
-    }
+    out
 }
 
 pub(super) fn bytes_to_lossy_utf8(bytes: Vec<u8>) -> String {
@@ -259,14 +169,6 @@ pub(super) fn bytes_to_lossy_utf8(bytes: Vec<u8>) -> String {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
-}
-
-pub(super) fn host_matches_domain(host: &str, domain: &str) -> bool {
-    let h = host.trim_end_matches('.');
-    h.eq_ignore_ascii_case(domain)
-        || (h.len() > domain.len()
-            && h.as_bytes()[h.len() - domain.len() - 1] == b'.'
-            && h[h.len() - domain.len()..].eq_ignore_ascii_case(domain))
 }
 
 pub(super) async fn send_checked(
@@ -614,7 +516,7 @@ impl WebScraper {
             Cow::Borrowed(raw_html)
         };
 
-        let doc_url = crate::system::text_util::is_http_url(url).then_some(url);
+        let doc_url = is_http_url(url).then_some(url);
         let cfg = dom_smoothie::Config {
             max_elements_to_parse: 50_000,
             ..Default::default()
@@ -663,7 +565,7 @@ pub(super) fn clean_html_snippet(raw: &str) -> String {
         return collapse_whitespace(decode_html_entities(trimmed).as_ref());
     }
     let mut out = String::with_capacity(trimmed.len());
-    let mut scanner = XmlScanner::new(trimmed);
+    let mut scanner = XmlScanner::new(trimmed).skip_boilerplate(true);
     while let Some(ev) = scanner.next_event() {
         match ev {
             XmlEvent::Start { name, .. } | XmlEvent::End { name } => {
@@ -695,8 +597,7 @@ pub(super) fn clean_html_snippet(raw: &str) -> String {
 }
 
 pub(super) fn extract_title_from_html(html: &str) -> Option<String> {
-    let clean = strip_boilerplate_html_tags(html, false);
-    let mut scanner = XmlScanner::new(clean.as_ref());
+    let mut scanner = XmlScanner::new(html).skip_boilerplate(false);
     let mut title_fallback: Option<String> = None;
     let mut h1_fallback: Option<String> = None;
 
@@ -708,15 +609,13 @@ pub(super) fn extract_title_from_html(html: &str) -> Option<String> {
     {
         let local = xml_local_name(name);
         if local.eq_ignore_ascii_case("meta") {
-            if crate::system::text_util::xml_attr(attrs, "property")
+            if xml_attr(attrs, "property")
                 .is_some_and(|p| p.trim().eq_ignore_ascii_case("og:title"))
-                && let Some(content) = crate::system::text_util::xml_attr(attrs, "content")
+                && let Some(content) = xml_attr(attrs, "content")
             {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
-                    return Some(
-                        crate::system::text_util::decode_html_entities(trimmed).into_owned(),
-                    );
+                    return Some(decode_html_entities(trimmed).into_owned());
                 }
             }
         } else if !is_empty && local.eq_ignore_ascii_case("title") && title_fallback.is_none() {

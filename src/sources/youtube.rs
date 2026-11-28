@@ -1,8 +1,10 @@
 use crate::scraper::{
     MAX_SCRAPE_BYTES, ScrapedPage, build_http_client, collapse_whitespace, extract_title_from_html,
-    fetch_text_limited, host_matches_domain, read_response_text_limited, send_checked,
+    fetch_text_limited, read_response_text_limited, send_checked,
 };
-use crate::system::text_util::{XmlEvent, XmlScanner, xml_attr, xml_local_name};
+use crate::system::text_util::{
+    XmlEvent, XmlScanner, host_matches_domain, xml_attr, xml_local_name,
+};
 use anyhow::{Context, Result};
 use reqwest::{Client, Url};
 use serde::Deserialize;

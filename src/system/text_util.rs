@@ -218,33 +218,6 @@ fn scan_tag_close(bytes: &[u8], start: usize) -> (Option<usize>, bool) {
     (None, !saw_gt)
 }
 
-/// Strips `<...>` HTML tags while preserving unclosed `<` literals and quoted `>`.
-pub(crate) fn strip_html_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let bytes = html.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let (Some(gt), _) = scan_tag_close(bytes, i + 1) {
-                out.push(' ');
-                i = gt + 1;
-            } else {
-                out.push('<');
-                i += 1;
-            }
-            continue;
-        }
-        let next = bytes[i..]
-            .iter()
-            .position(|&b| b == b'<')
-            .map_or(bytes.len(), |p| i + p);
-        out.push_str(&html[i..next]);
-        i = next;
-    }
-    out
-}
-
 pub(crate) fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     find_subslice_ignore_case(haystack.as_bytes(), needle.as_bytes())
 }
@@ -290,7 +263,6 @@ pub(crate) fn ends_with_ascii_case_insensitive(haystack: &str, lowercase_suffix:
         && h_bytes[h_bytes.len() - s_bytes.len()..].eq_ignore_ascii_case(s_bytes)
 }
 
-#[allow(dead_code)] // Reused across modules (sources/ in Wave 2)
 pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
     let h = host.trim_end_matches('.');
     let d = domain.trim_end_matches('.');
@@ -436,15 +408,49 @@ pub(crate) enum XmlEvent<'a> {
     CData(&'a str),
 }
 
+const BOILERPLATE_TAGS: [(&str, &[u8]); 5] = [
+    ("script", b"</script"),
+    ("style", b"</style"),
+    ("svg", b"</svg"),
+    ("noscript", b"</noscript"),
+    ("head", b"</head"),
+];
+
 /// Lightweight streaming XML/HTML token scanner.
 pub(crate) struct XmlScanner<'a> {
     src: &'a str,
     pos: usize,
+    skip_mask: u8,
+    unclosed_mask: u8,
 }
 
 impl<'a> XmlScanner<'a> {
     pub(crate) fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            skip_mask: 0,
+            unclosed_mask: 0,
+        }
+    }
+
+    pub(crate) fn skip_boilerplate(mut self, skip_head: bool) -> Self {
+        self.skip_mask = if skip_head { 0b1_1111 } else { 0b0_1111 };
+        self
+    }
+
+    fn boilerplate_idx(&self, name: &str) -> Option<usize> {
+        if self.skip_mask == 0 {
+            return None;
+        }
+        let count = if (self.skip_mask & 0b1_0000) != 0 {
+            5
+        } else {
+            4
+        };
+        BOILERPLATE_TAGS[..count]
+            .iter()
+            .position(|(tag, _)| name.eq_ignore_ascii_case(tag))
     }
 
     pub(crate) fn next_event(&mut self) -> Option<XmlEvent<'a>> {
@@ -506,6 +512,9 @@ impl<'a> XmlScanner<'a> {
                 if let Some(end) = after.find('>') {
                     let name = after[..end].trim();
                     self.pos += 2 + end + 1;
+                    if self.boilerplate_idx(name).is_some() {
+                        continue;
+                    }
                     return Some(XmlEvent::End { name });
                 }
                 self.pos = self.src.len();
@@ -553,6 +562,31 @@ impl<'a> XmlScanner<'a> {
                 Some(ws) => (&inner[..ws], inner[ws..].trim_start()),
                 None => (inner, ""),
             };
+            if let Some(idx) = self.boilerplate_idx(name) {
+                let bit = 1u8 << idx;
+                if !is_empty && (self.unclosed_mask & bit) == 0 {
+                    let close_prefix = BOILERPLATE_TAGS[idx].1;
+                    let bytes = self.src.as_bytes();
+                    let mut off = self.pos;
+                    let mut closed = false;
+                    while let Some(rel) = find_subslice_ignore_case(&bytes[off..], close_prefix) {
+                        let mut j = off + rel + close_prefix.len();
+                        while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'>') {
+                            self.pos = j + 1;
+                            closed = true;
+                            break;
+                        }
+                        off += rel + close_prefix.len();
+                    }
+                    if !closed {
+                        self.unclosed_mask |= bit;
+                    }
+                }
+                continue;
+            }
             return Some(XmlEvent::Start {
                 name,
                 attrs,
@@ -677,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_html_entities_and_strip_tags() {
+    fn test_decode_html_entities() {
         assert!(matches!(
             decode_html_entities("AT&T"),
             Cow::Borrowed("AT&T")
@@ -692,11 +726,6 @@ mod tests {
         ] {
             assert_eq!(decode_html_entities(raw), expected);
         }
-
-        assert_eq!(
-            strip_html_tags(r#"x < y and <a title="a > b">hi</a>"#).trim(),
-            "x < y and  hi"
-        );
     }
 
     #[test]
