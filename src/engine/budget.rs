@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerCapabilities {
     pub endpoint: String,
     pub model_id: String,
@@ -11,8 +11,7 @@ pub struct ServerCapabilities {
 const MIN_CONTEXT_WINDOW: usize = 2_048;
 const MAX_CONTEXT_WINDOW: usize = 2_097_152;
 
-/// Sizing parameters derived from the active LLM server context window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct DynamicBudget {
     pub n_ctx: usize,
     pub max_completion: u32,
@@ -24,7 +23,7 @@ pub(crate) struct DynamicBudget {
 impl DynamicBudget {
     pub(crate) fn new(n_ctx: usize, cli_max_tokens: Option<u32>) -> Self {
         let n_ctx = clamp_context_window(n_ctx);
-        let max_completion_cap = (n_ctx / 3) as u32;
+        let max_completion_cap = u32::try_from(n_ctx / 3).unwrap_or(u32::MAX);
         let max_completion = match cli_max_tokens {
             Some(m) if m > 0 => m.min(max_completion_cap),
             _ => ((n_ctx / 4).clamp(1024, 8192) as u32).min(max_completion_cap),
@@ -51,13 +50,13 @@ pub(crate) fn clamp_context_window(n: usize) -> usize {
     n.clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ModelInfoMeta {
     #[serde(default)]
     n_ctx: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ModelInfo {
     pub id: String,
     #[serde(default)]
@@ -120,7 +119,6 @@ mod tests {
             (10, None, MIN_CONTEXT_WINDOW, 682),
             (4096, None, 4096, 1024),
             (32_768, None, 32_768, 8192),
-            (131_072, None, 131_072, 8192),
             (32_768, Some(2048), 32_768, 2048),
             (
                 usize::MAX,

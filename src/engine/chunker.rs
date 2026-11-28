@@ -1,6 +1,11 @@
 use std::borrow::Cow;
 
 #[inline]
+pub(crate) fn subslice_offset(base: &str, sub: &str) -> usize {
+    (sub.as_ptr() as usize).saturating_sub(base.as_ptr() as usize)
+}
+
+#[inline]
 fn estimate_tokens(text: &str) -> usize {
     let words = text.split_ascii_whitespace().count();
     if words == 0 {
@@ -16,7 +21,6 @@ fn estimate_tokens(text: &str) -> usize {
     }
 }
 
-/// Tokenizer profile for model-aware in-process token counting and chunking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenizerKind {
     #[default]
@@ -54,17 +58,22 @@ impl TokenizerKind {
             base.saturating_mul(s).div_ceil(100)
         }
     }
+
+    #[inline]
+    pub(crate) fn fits_within(self, text: &str, max_tokens: usize) -> bool {
+        text.len().saturating_mul(3) <= max_tokens || self.count_tokens(text) <= max_tokens
+    }
 }
 
 pub(crate) struct TextChunker;
 
 impl TextChunker {
-    /// Truncates `text` to at most `max_tokens` under `kind`, returning `""` if even 1 word exceeds it.
+    /// Truncates `text` to at most `max_tokens` under `kind`, splitting mid-word only if the first word exceeds it.
     pub(crate) fn truncate_to_budget(text: &str, max_tokens: usize, kind: TokenizerKind) -> &str {
         if max_tokens == 0 {
             return "";
         }
-        if text.len().saturating_mul(3) <= max_tokens || kind.count_tokens(text) <= max_tokens {
+        if kind.fits_within(text, max_tokens) {
             return text;
         }
         let base_budget = max_tokens.saturating_mul(100) / kind.scale();
@@ -73,11 +82,10 @@ impl TextChunker {
             return "";
         }
 
-        let base_ptr = text.as_ptr() as usize;
         let max_bytes = base_budget.saturating_mul(4);
         let mut end = 0usize;
         for (i, word) in text.split_whitespace().take(max_words).enumerate() {
-            let word_end = (word.as_ptr() as usize) - base_ptr + word.len();
+            let word_end = subslice_offset(text, word) + word.len();
             if word_end > (i + 1).saturating_mul(16) && word_end > max_bytes {
                 break;
             }
@@ -97,14 +105,13 @@ impl TextChunker {
         text[..end].trim_end()
     }
 
-    /// Splits text into chunks of roughly `max_tokens` with `overlap_tokens` overlap using `kind`.
     pub(crate) fn chunk_by_tokens_with_counts_and_kind<'a>(
         text: &'a str,
         max_tokens: usize,
         overlap_tokens: usize,
         kind: TokenizerKind,
     ) -> Vec<(Cow<'a, str>, usize)> {
-        if text.len().saturating_mul(3) <= max_tokens {
+        if kind.fits_within(text, max_tokens) {
             return vec![(Cow::Borrowed(text), kind.count_tokens(text))];
         }
         let mut raw_paragraphs: Vec<(&'a str, usize)> = Vec::new();
@@ -123,91 +130,65 @@ impl TextChunker {
             return vec![(Cow::Borrowed(text), total_count)];
         }
 
-        let segments = Self::decompose_text_segments(raw_paragraphs, max_tokens, kind);
-        if segments.is_empty() {
-            return vec![(Cow::Borrowed(text), 0)];
-        }
-
-        let mut chunks: Vec<(Cow<'a, str>, usize)> = Vec::new();
-        let mut current_chunk_segments: Vec<(&'a str, usize)> = Vec::new();
-        let mut current_count = 0usize;
-
-        for &(seg, s_count) in &segments {
-            if current_count.saturating_add(s_count) > max_tokens
-                && !current_chunk_segments.is_empty()
-            {
-                let chunk = Self::build_chunk(text, &current_chunk_segments);
-                chunks.push((chunk, current_count));
-
-                let mut retained = Vec::new();
-                let mut retained_count = 0usize;
-                for &(prev_s, c) in current_chunk_segments.iter().rev() {
-                    if retained_count.saturating_add(c) <= overlap_tokens {
-                        retained.push((prev_s, c));
-                        retained_count = retained_count.saturating_add(c);
-                    } else {
-                        break;
-                    }
-                }
-                retained.reverse();
-
-                current_chunk_segments = retained;
-                current_count = retained_count;
-            }
-
-            current_chunk_segments.push((seg, s_count));
-            current_count = current_count.saturating_add(s_count);
-        }
-
-        if !current_chunk_segments.is_empty() {
-            let chunk = Self::build_chunk(text, &current_chunk_segments);
-            chunks.push((chunk, current_count));
-        }
-
-        chunks
-    }
-
-    fn decompose_text_segments(
-        raw_paragraphs: Vec<(&str, usize)>,
-        max_limit: usize,
-        kind: TokenizerKind,
-    ) -> Vec<(&str, usize)> {
         let is_single_block = raw_paragraphs.len() <= 1;
         let para_threshold = if is_single_block {
-            max_limit
+            max_tokens
         } else {
-            max_limit.saturating_mul(18) / 10
+            max_tokens.saturating_mul(18) / 10
         };
-
         let mut segments = Vec::new();
         for (para, count) in raw_paragraphs {
             if count <= para_threshold && !is_single_block {
                 segments.push((para, count));
             } else {
-                Self::decompose_paragraph(para, max_limit, kind, &mut segments);
+                for line in para.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let lcount = kind.count_tokens(trimmed);
+                    if lcount <= max_tokens {
+                        segments.push((trimmed, lcount));
+                    } else {
+                        Self::decompose_line(trimmed, max_tokens, kind, &mut segments);
+                    }
+                }
             }
         }
-        segments
-    }
+        if segments.is_empty() {
+            return vec![(Cow::Borrowed(text), 0)];
+        }
 
-    fn decompose_paragraph<'a>(
-        para: &'a str,
-        max_limit: usize,
-        kind: TokenizerKind,
-        out: &mut Vec<(&'a str, usize)>,
-    ) {
-        for line in para.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut chunks: Vec<(Cow<'a, str>, usize)> = Vec::new();
+        let mut current: Vec<(&'a str, usize)> = Vec::new();
+        let mut current_count = 0usize;
+
+        for &(seg, s_count) in &segments {
+            if current_count.saturating_add(s_count) > max_tokens && !current.is_empty() {
+                chunks.push((Self::build_chunk(text, &current), current_count));
+                let mut retained_count = 0usize;
+                let mut keep_from = current.len();
+                for (idx, &(_, c)) in current.iter().enumerate().rev() {
+                    if retained_count.saturating_add(c) <= overlap_tokens {
+                        retained_count = retained_count.saturating_add(c);
+                        keep_from = idx;
+                    } else {
+                        break;
+                    }
+                }
+                current.drain(..keep_from);
+                current_count = retained_count;
             }
-            let count = kind.count_tokens(trimmed);
-            if count <= max_limit {
-                out.push((trimmed, count));
-            } else {
-                Self::decompose_line(trimmed, max_limit, kind, out);
-            }
+
+            current.push((seg, s_count));
+            current_count = current_count.saturating_add(s_count);
         }
+
+        if !current.is_empty() {
+            chunks.push((Self::build_chunk(text, &current), current_count));
+        }
+
+        chunks
     }
 
     pub(crate) fn decompose_line<'a>(
@@ -253,13 +234,11 @@ impl TextChunker {
     }
 
     fn build_chunk<'a>(text: &'a str, paras: &[(&'a str, usize)]) -> Cow<'a, str> {
-        let Some((first, _)) = paras.first() else {
+        let (Some((first, _)), Some((last, _))) = (paras.first(), paras.last()) else {
             return Cow::Borrowed("");
         };
-        let (last, _) = paras.last().unwrap();
-        let text_start = text.as_ptr() as usize;
-        let start = (first.as_ptr() as usize).saturating_sub(text_start);
-        let end = (last.as_ptr() as usize).saturating_sub(text_start) + last.len();
+        let start = subslice_offset(text, first);
+        let end = subslice_offset(text, last) + last.len();
         Cow::Borrowed(&text[start..end])
     }
 }
@@ -315,9 +294,8 @@ mod tests {
 
     #[test]
     fn test_chunk_splitting_modes_and_unbroken_text() {
-        let short = "First paragraph.\n\nSecond paragraph.";
         let under = TextChunker::chunk_by_tokens_with_counts_and_kind(
-            short,
+            "First paragraph.\n\nSecond paragraph.",
             100,
             10,
             TokenizerKind::Cl100k,
@@ -351,8 +329,10 @@ mod tests {
         assert!(mono_chunks.iter().all(|(_, c)| *c <= 125));
 
         let giant = "A".repeat(1000);
-        let giant_chunks =
-            TextChunker::chunk_by_tokens_with_counts_and_kind(&giant, 50, 5, TokenizerKind::Cl100k);
-        assert!(giant_chunks.len() >= 2);
+        assert!(
+            TextChunker::chunk_by_tokens_with_counts_and_kind(&giant, 50, 5, TokenizerKind::Cl100k)
+                .len()
+                >= 2
+        );
     }
 }

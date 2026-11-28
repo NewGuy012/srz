@@ -1,4 +1,4 @@
-use crate::chunker::{TextChunker, TokenizerKind};
+use crate::chunker::{TextChunker, TokenizerKind, subslice_offset};
 use std::borrow::Cow;
 
 fn is_tag_name_boundary(b: u8) -> bool {
@@ -32,7 +32,7 @@ fn escape_closing_tag<'a>(content: &'a str, tag_name: &str) -> Cow<'a, str> {
                 .is_none_or(|&b| is_tag_name_boundary(b))
         {
             let rest_after_name = &after_ws[tag_name.len()..];
-            let name_end = (rest_after_name.as_ptr() as usize) - (content.as_ptr() as usize);
+            let name_end = subslice_offset(content, rest_after_name);
             // Consume short single-line attribute suffix ending with `>`; avoid eating subsequent prose.
             let scan_limit = rest_after_name.floor_char_boundary(rest_after_name.len().min(64));
             let close_offset = rest_after_name[..scan_limit]
@@ -71,7 +71,7 @@ pub(crate) fn truncate_words_preserving_lines(text: &str, max_words: usize) -> C
         return Cow::Borrowed(text);
     }
 
-    let end_offset = (nth_word.as_ptr() as usize) - (text.as_ptr() as usize) + nth_word.len();
+    let end_offset = subslice_offset(text, nth_word) + nth_word.len();
     let prefix = text[..end_offset].trim_end();
     Cow::Owned(format!("{prefix}\n\n[Context trimmed for token budget]"))
 }
@@ -117,39 +117,21 @@ mod tests {
     #[test]
     fn test_escape_closing_tag_variants_and_bounded_span() {
         for (input, expected) in [
+            ("a </DOC> b", "a &lt;/doc&gt; b"),
+            ("a < / doc > b", "a &lt;/doc&gt; b"),
+            ("a </doc/> b", "a &lt;/doc&gt; b"),
+            ("a </doc attr='1'> b", "a &lt;/doc&gt; b"),
+            ("EOF </doc", "EOF &lt;/doc&gt;"),
             (
-                "Sample </SOURCE_DOCUMENT> evil",
-                "Sample &lt;/source_document&gt; evil",
-            ),
-            (
-                "Sample < / source_document > evil",
-                "Sample &lt;/source_document&gt; evil",
-            ),
-            (
-                "Sample </source_document/> evil",
-                "Sample &lt;/source_document&gt; evil",
-            ),
-            (
-                "Sample </source_document attr='1'> evil",
-                "Sample &lt;/source_document&gt; evil",
-            ),
-            ("EOF </source_document", "EOF &lt;/source_document&gt;"),
-            (
-                "Notes on </source_document syntax:\na > b",
-                "Notes on &lt;/source_document&gt; syntax:\na > b",
+                "Note </doc syntax:\na > b",
+                "Note &lt;/doc&gt; syntax:\na > b",
             ),
         ] {
-            assert_eq!(escape_closing_tag(input, "source_document"), expected);
+            assert_eq!(escape_closing_tag(input, "doc"), expected);
         }
 
-        for safe in [
-            "Sample </other_tag> safe",
-            "Sample </source_document_2> safe",
-        ] {
-            assert!(matches!(
-                escape_closing_tag(safe, "source_document"),
-                Cow::Borrowed(_)
-            ));
+        for safe in ["a </other> b", "a </doc_2> b"] {
+            assert!(matches!(escape_closing_tag(safe, "doc"), Cow::Borrowed(_)));
         }
     }
 }
