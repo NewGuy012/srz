@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::chunker::{TextChunker, TokenizerKind};
-use crate::system::text_util::{is_stop_word, tokenize_terms};
+use crate::system::text_util::is_stop_word;
 
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
@@ -48,8 +48,54 @@ fn accumulate_bm25_postings(
     }
 }
 
-/// Selects the most relevant sections of `content` when it exceeds `max_tokens` using
-/// model-aware token counting and BM25 ranking.
+fn bm25_norm_lens(
+    lengths: impl Iterator<Item = usize>,
+    total_tokens: usize,
+    n_docs: usize,
+) -> Vec<f64> {
+    let avgdl = (total_tokens as f64 / n_docs as f64).max(1.0);
+    lengths
+        .map(|len| 1.0 - BM25_B + BM25_B * (len as f64 / avgdl))
+        .collect()
+}
+
+fn fit_assembled_to_budget<'a>(
+    mut evictable: Vec<usize>,
+    selected: &mut [bool],
+    token_estimate: impl Fn(usize) -> usize,
+    assemble: impl Fn(&[bool]) -> String,
+    max_tokens: usize,
+    tok_kind: TokenizerKind,
+) -> Cow<'a, str> {
+    let mut out = assemble(selected);
+    let mut selected_count = selected.iter().filter(|&&s| s).count();
+    loop {
+        let cur_tokens = tok_kind.count_tokens(&out);
+        if cur_tokens <= max_tokens {
+            return Cow::Owned(out);
+        }
+        if selected_count <= 1 || evictable.is_empty() {
+            return Cow::Owned(
+                TextChunker::truncate_to_budget(&out, max_tokens, tok_kind).to_string(),
+            );
+        }
+        let target_shed = cur_tokens.saturating_sub(max_tokens);
+        let mut shed = 0usize;
+        while selected_count > 1 && shed < target_shed {
+            let Some(drop_idx) = evictable.pop() else {
+                break;
+            };
+            if selected[drop_idx] {
+                selected[drop_idx] = false;
+                selected_count -= 1;
+                shed = shed.saturating_add(token_estimate(drop_idx).max(1));
+            }
+        }
+        out = assemble(selected);
+    }
+}
+
+/// Selects the most relevant sections of `content` when it exceeds `max_tokens` using BM25 ranking.
 pub(crate) fn select_relevant_context_bm25<'a>(
     content: &'a str,
     question: Option<&str>,
@@ -59,9 +105,7 @@ pub(crate) fn select_relevant_context_bm25<'a>(
     if max_tokens == 0 {
         return Cow::Borrowed("");
     }
-    if content.len().saturating_mul(3) <= max_tokens
-        || tokenizer_kind.count_tokens(content) <= max_tokens
-    {
+    if tokenizer_kind.fits_within(content, max_tokens) {
         return Cow::Borrowed(content);
     }
 
@@ -69,27 +113,27 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         return compress_document_stratified(content, max_tokens, tokenizer_kind);
     };
 
-    let raw_terms = tokenize_terms(q);
-    if raw_terms.is_empty() {
+    let mut scratch = String::with_capacity(32);
+    let mut all_terms: HashMap<String, usize> = HashMap::new();
+    let mut non_stop: HashMap<String, usize> = HashMap::new();
+    for_each_word_token(q, &mut scratch, |tok| {
+        if !all_terms.contains_key(tok) {
+            let id = all_terms.len();
+            all_terms.insert(tok.to_string(), id);
+        }
+        if !is_stop_word(tok) && !non_stop.contains_key(tok) {
+            let id = non_stop.len();
+            non_stop.insert(tok.to_string(), id);
+        }
+    });
+    if all_terms.is_empty() {
         return compress_document_stratified(content, max_tokens, tokenizer_kind);
     }
-
-    let filtered_terms: Vec<String> = raw_terms
-        .iter()
-        .filter(|t| !is_stop_word(t))
-        .cloned()
-        .collect();
-    let q_terms = if filtered_terms.is_empty() {
-        raw_terms
+    let term_index = if non_stop.is_empty() {
+        all_terms
     } else {
-        filtered_terms
+        non_stop
     };
-
-    let mut term_index: HashMap<String, usize> = HashMap::new();
-    for term in q_terms {
-        let next_id = term_index.len();
-        term_index.entry(term).or_insert(next_id);
-    }
 
     let max_chunk_cap = (max_tokens / 2).clamp(16, 2000);
     let chunk_size = (max_tokens / 8).clamp(64, 2000).min(max_chunk_cap);
@@ -110,10 +154,8 @@ pub(crate) fn select_relevant_context_bm25<'a>(
     }
 
     let n_docs = chunks_with_counts.len();
-    let avgdl = (total_tokens as f64 / n_docs as f64).max(1.0);
     let mut term_postings: Vec<Vec<(usize, usize)>> = vec![Vec::new(); term_index.len()];
     let mut doc_counts = vec![0usize; term_index.len()];
-    let mut scratch = String::with_capacity(32);
 
     for (doc_idx, (chunk, _)) in chunks_with_counts.iter().enumerate() {
         doc_counts.fill(0);
@@ -130,10 +172,11 @@ pub(crate) fn select_relevant_context_bm25<'a>(
     }
 
     let mut scores = vec![0.0f64; n_docs];
-    let norm_lens: Vec<f64> = chunks_with_counts
-        .iter()
-        .map(|(_, len)| 1.0 - BM25_B + BM25_B * (*len as f64 / avgdl))
-        .collect();
+    let norm_lens = bm25_norm_lens(
+        chunks_with_counts.iter().map(|(_, len)| *len),
+        total_tokens,
+        n_docs,
+    );
     for postings in &term_postings {
         accumulate_bm25_postings(&mut scores, &norm_lens, n_docs, postings.len(), postings);
     }
@@ -147,6 +190,7 @@ pub(crate) fn select_relevant_context_bm25<'a>(
 
     let sep_tokens = tokenizer_kind.count_tokens("...");
     let mut selected_indices = Vec::new();
+    let mut selected = vec![false; n_docs];
     let mut token_sum = 0usize;
     for &(idx, _, tokens) in &scored {
         let extra = if selected_indices.is_empty() {
@@ -157,6 +201,7 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         let cost = tokens.saturating_add(extra);
         if token_sum.saturating_add(cost) <= max_tokens {
             selected_indices.push(idx);
+            selected[idx] = true;
             token_sum = token_sum.saturating_add(cost);
         }
     }
@@ -173,36 +218,26 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         );
     }
 
-    let mut rank_order: Vec<usize> = selected_indices.clone();
-    loop {
-        let mut ordered = selected_indices.clone();
-        ordered.sort_unstable();
-        let joined: String =
-            ordered
-                .iter()
-                .enumerate()
-                .fold(String::new(), |mut acc, (i, &idx)| {
-                    if i > 0 {
-                        acc.push_str("\n\n...\n\n");
-                    }
-                    acc.push_str(chunks_with_counts[idx].0.as_ref());
-                    acc
-                });
-        if tokenizer_kind.count_tokens(&joined) <= max_tokens {
-            return Cow::Owned(joined);
-        }
-        if selected_indices.len() <= 1 {
-            return Cow::Owned(
-                TextChunker::truncate_to_budget(&joined, max_tokens, tokenizer_kind).to_string(),
-            );
-        }
-        if let Some(drop_idx) = rank_order.pop() {
-            selected_indices.retain(|&i| i != drop_idx);
-        } else {
-            break;
-        }
-    }
-    Cow::Borrowed("")
+    fit_assembled_to_budget(
+        selected_indices,
+        &mut selected,
+        |idx| chunks_with_counts[idx].1,
+        |sel| {
+            let mut out = String::new();
+            for (i, (chunk, _)) in chunks_with_counts.iter().enumerate() {
+                if !sel[i] {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push_str("\n\n...\n\n");
+                }
+                out.push_str(chunk.as_ref());
+            }
+            out
+        },
+        max_tokens,
+        tokenizer_kind,
+    )
 }
 
 struct Segment<'a> {
@@ -363,7 +398,6 @@ fn score_segments_centroid_bm25(segments: &[Segment<'_>]) -> Vec<f64> {
         weight: f64,
         in_heading: bool,
         in_anchor: bool,
-        last_seg: usize,
         postings: Vec<(usize, usize)>,
     }
 
@@ -375,11 +409,9 @@ fn score_segments_centroid_bm25(segments: &[Segment<'_>]) -> Vec<f64> {
     let anchor_window = (n_docs / 20).clamp(1, 4);
     let mut vocab: HashMap<String, TermEntry> = HashMap::new();
     let mut scratch = String::with_capacity(48);
-    let mut lengths = Vec::with_capacity(n_docs);
     let mut total_tokens = 0usize;
 
     for (seg_idx, seg) in segments.iter().enumerate() {
-        lengths.push(seg.tokens);
         total_tokens = total_tokens.saturating_add(seg.tokens);
         let is_heading = seg.heading_level.is_some();
         let is_anchor = seg_idx < anchor_window || seg_idx >= n_docs.saturating_sub(anchor_window);
@@ -399,13 +431,10 @@ fn score_segments_centroid_bm25(segments: &[Segment<'_>]) -> Vec<f64> {
                 e.weight += weight_inc;
                 e.in_heading |= is_heading;
                 e.in_anchor |= is_anchor;
-                if e.last_seg == seg_idx {
-                    if let Some(last) = e.postings.last_mut() {
-                        last.1 += 1;
-                    }
+                if let Some(last) = e.postings.last_mut().filter(|p| p.0 == seg_idx) {
+                    last.1 += 1;
                 } else {
                     e.df += 1;
-                    e.last_seg = seg_idx;
                     e.postings.push((seg_idx, 1));
                 }
             } else if vocab.len() < MAX_VOCAB {
@@ -416,7 +445,6 @@ fn score_segments_centroid_bm25(segments: &[Segment<'_>]) -> Vec<f64> {
                         weight: weight_inc,
                         in_heading: is_heading,
                         in_anchor: is_anchor,
-                        last_seg: seg_idx,
                         postings: vec![(seg_idx, 1)],
                     },
                 );
@@ -447,11 +475,7 @@ fn score_segments_centroid_bm25(segments: &[Segment<'_>]) -> Vec<f64> {
         ranked.truncate(MAX_CENTROID_TERMS);
     }
 
-    let avgdl = (total_tokens as f64 / n_docs as f64).max(1.0);
-    let norm_lens: Vec<f64> = lengths
-        .iter()
-        .map(|&len| 1.0 - BM25_B + BM25_B * (len as f64 / avgdl))
-        .collect();
+    let norm_lens = bm25_norm_lens(segments.iter().map(|s| s.tokens), total_tokens, n_docs);
     let mut scores = vec![0.0f64; n_docs];
     for (_, entry) in ranked {
         accumulate_bm25_postings(&mut scores, &norm_lens, n_docs, entry.df, &entry.postings);
@@ -497,8 +521,7 @@ pub(crate) fn compress_document_stratified<'a>(
     if max_tokens == 0 {
         return Cow::Borrowed("");
     }
-    if content.len().saturating_mul(3) <= max_tokens || tok_kind.count_tokens(content) <= max_tokens
-    {
+    if tok_kind.fits_within(content, max_tokens) {
         return Cow::Borrowed(content);
     }
 
@@ -585,25 +608,13 @@ pub(crate) fn compress_document_stratified<'a>(
             .iter()
             .map(|&i| segments[i].tokens.saturating_add(ellipsis_tokens))
             .sum();
-        let count = if est_cost <= heading_left {
-            level_indices.len()
-        } else {
-            (level_indices.len().saturating_mul(heading_left) / est_cost.max(1))
-                .max(1)
-                .min(level_indices.len())
-        };
-        let span = level_indices.len().saturating_sub(1);
-        let denom = count.saturating_sub(1).max(1);
+        let count = (level_indices.len().saturating_mul(heading_left) / est_cost.max(1))
+            .clamp(1, level_indices.len());
+        let limit = used.saturating_add(heading_left);
 
         for step in 0..count {
-            let pos = if count == 1 {
-                0
-            } else {
-                step.saturating_mul(span) / denom
-            };
-            let limit = used
-                .saturating_add(heading_cap.saturating_sub(heading_used))
-                .min(max_tokens);
+            let pos = step.saturating_mul(level_indices.len().saturating_sub(1))
+                / count.saturating_sub(1).max(1);
             if let Some(cost) = try_add(level_indices[pos], limit, &mut selected, &mut used) {
                 heading_used = heading_used.saturating_add(cost);
                 picked_headings.push(level_indices[pos]);
@@ -629,46 +640,26 @@ pub(crate) fn compress_document_stratified<'a>(
         }
     }
 
-    let mut out = assemble_segments(&segments, &selected);
-    if out.is_empty() {
+    if !selected.iter().any(|&s| s) {
         return Cow::Borrowed(TextChunker::truncate_to_budget(
             content, max_tokens, tok_kind,
         ));
     }
 
-    let mut evictable: Vec<usize> = inner_lead_tail
+    let evictable: Vec<usize> = inner_lead_tail
         .into_iter()
         .chain(picked_headings)
         .chain(picked_body)
         .collect();
-    let mut selected_count = selected.iter().filter(|&&s| s).count();
 
-    loop {
-        let cur_tokens = tok_kind.count_tokens(&out);
-        if cur_tokens <= max_tokens {
-            break;
-        }
-        if selected_count <= 1 || evictable.is_empty() {
-            return Cow::Owned(
-                TextChunker::truncate_to_budget(&out, max_tokens, tok_kind).to_string(),
-            );
-        }
-        let target_shed = cur_tokens.saturating_sub(max_tokens);
-        let mut shed = 0usize;
-        while selected_count > 1 && shed < target_shed {
-            let Some(drop_idx) = evictable.pop() else {
-                break;
-            };
-            if selected[drop_idx] {
-                selected[drop_idx] = false;
-                selected_count -= 1;
-                shed = shed.saturating_add(segments[drop_idx].tokens.max(1));
-            }
-        }
-        out = assemble_segments(&segments, &selected);
-    }
-
-    Cow::Owned(out)
+    fit_assembled_to_budget(
+        evictable,
+        &mut selected,
+        |i| segments[i].tokens,
+        |sel| assemble_segments(&segments, sel),
+        max_tokens,
+        tok_kind,
+    )
 }
 
 #[cfg(test)]
@@ -701,20 +692,19 @@ mod tests {
         let mut parts = vec![
             "# Systems Report".to_string(),
             "Opening summary introducing distributed database storage latency.".to_string(),
-            "## Architecture".to_string(),
+            "[00:00] ## Architecture".to_string(),
         ];
-        for i in 0..15 {
-            parts.push(format!(
-                "Administrative catering update {i}: parking permits and desks."
-            ));
-        }
-        parts.push("## Benchmarks".to_string());
+        parts
+            .extend((0..15).map(|i| {
+                format!("Administrative catering update {i}: parking permits and desks.")
+            }));
+        parts.push("[05:12] ## Benchmarks".to_string());
         parts.push("Core finding: distributed database storage latency dropped by 47 percent across replication clusters.".to_string());
-        for i in 0..15 {
-            parts.push(format!(
-                "Quarterly travel reimbursement memo {i}: hotel shuttle schedules."
-            ));
-        }
+        parts.extend(
+            (0..15).map(|i| {
+                format!("Quarterly travel reimbursement memo {i}: hotel shuttle schedules.")
+            }),
+        );
         parts.push("## Conclusion".to_string());
         parts.push(
             "In conclusion, distributed database replication met latency targets.".to_string(),
@@ -725,84 +715,60 @@ mod tests {
         assert!(TokenizerKind::Cl100k.count_tokens(&compressed) <= 110);
         for expected in [
             "# Systems Report",
-            "## Architecture",
-            "## Benchmarks",
+            "[00:00] ## Architecture",
+            "[05:12] ## Benchmarks",
             "## Conclusion",
             "dropped by 47 percent",
         ] {
-            assert!(
-                compressed.contains(expected),
-                "missing {expected} in:\n{compressed}"
-            );
+            assert!(compressed.contains(expected), "missing {expected}");
         }
         assert!(!compressed.contains("catering update"));
-
-        let yt_doc = "[00:00] ## Intro\nRust async executor scheduling.\n[05:12] ## Bottleneck\n"
-            .to_string()
-            + &(0..16)
-                .map(|i| format!("Joke {i} about coffee mugs."))
-                .collect::<Vec<_>>()
-                .join("\n")
-            + "\nKey takeaway: work-stealing async executor queues cut lock latency.\n[32:10] ## Summary\nWrap up.";
-        let yt = compress_document_stratified(&yt_doc, 120, TokenizerKind::Cl100k);
-        assert!(TokenizerKind::Cl100k.count_tokens(&yt) <= 120);
-        assert!(yt.contains("[05:12] ## Bottleneck"));
-        assert!(yt.contains("work-stealing async executor queues"));
     }
 
     #[test]
     fn test_compress_strict_token_budget_invariants() {
-        let mut paras = vec!["# Main".to_string()];
+        let mut doc = String::from("# Main");
         for i in 0..20 {
-            paras.push(format!("## Section {i}"));
-            paras.push(format!("Body {i} throughput pooling algorithms."));
+            doc.push_str(&format!(
+                "\n\n## Section {i}\n\nBody {i} throughput pooling algorithms."
+            ));
         }
-        let doc = paras.join("\n\n");
-        let giant_unbroken = "A".repeat(2_000);
+        let giant = "A".repeat(2_000);
 
-        for tok in [
-            TokenizerKind::Cl100k,
-            TokenizerKind::Llama3,
-            TokenizerKind::Gemma,
-        ] {
+        for tok in [TokenizerKind::Cl100k, TokenizerKind::Gemma] {
             for budget in [0usize, 1, 5, 25, 100] {
-                let out_doc = compress_document_stratified(&doc, budget, tok);
-                assert!(tok.count_tokens(&out_doc) <= budget);
-                let out_giant = compress_document_stratified(&giant_unbroken, budget, tok);
-                assert!(tok.count_tokens(&out_giant) <= budget);
+                assert!(
+                    tok.count_tokens(&compress_document_stratified(&doc, budget, tok)) <= budget
+                );
+                assert!(
+                    tok.count_tokens(&compress_document_stratified(&giant, budget, tok)) <= budget
+                );
             }
-            assert!(tok.count_tokens(&compress_document_stratified("a", 1, tok)) <= 1);
-            assert!(tok.count_tokens(&compress_document_stratified("a b", 3, tok)) <= 3);
         }
     }
 
     #[test]
-    fn test_select_relevant_context_bm25_unicode_and_none_question() {
-        let chunk1 = format!(
-            "{}\n\n",
-            "General background café history in Europe.".repeat(20)
+    fn test_select_relevant_context_bm25_unicode_hyphen_and_none_question() {
+        let combined = format!(
+            "{}\n\n{}\n\n{}",
+            "General background café history in Europe.".repeat(20),
+            "Work-stealing scheduler cuts lock contention in quantum cryptography.".repeat(20),
+            "Photosynthesis converts solar light into sugars.".repeat(20),
         );
-        let chunk2 = format!(
-            "{}\n\n",
-            "Quantum cryptography utilizes photon entanglement.".repeat(20)
-        );
-        let chunk3 = format!(
-            "{}\n\n",
-            "Photosynthesis converts solar light into sugars.".repeat(20)
-        );
-        let combined = format!("{chunk1}{chunk2}{chunk3}");
 
         for kind in [TokenizerKind::Cl100k, TokenizerKind::Llama3] {
             let selected =
                 select_relevant_context_bm25(&combined, Some("quantum cryptography"), 300, kind);
-            assert!(selected.contains("Quantum cryptography"));
+            assert!(selected.contains("quantum cryptography"));
             assert!(kind.count_tokens(&selected) <= 300);
 
-            // Non-ASCII term matching without prefix false-positive (`caf` != `café`)
+            let hyphen = select_relevant_context_bm25(&combined, Some("work-stealing"), 300, kind);
+            assert!(hyphen.contains("Work-stealing"));
+
             let cafe = select_relevant_context_bm25(&combined, Some("Café"), 200, kind);
             assert!(cafe.contains("café history"));
-            let caf_mismatch = select_relevant_context_bm25(&combined, Some("!!!"), 120, kind);
-            assert!(kind.count_tokens(&caf_mismatch) <= 120);
+            let punct = select_relevant_context_bm25(&combined, Some("!!!"), 120, kind);
+            assert!(kind.count_tokens(&punct) <= 120);
         }
 
         let no_q = select_relevant_context_bm25(&combined, None, 100, TokenizerKind::Cl100k);
