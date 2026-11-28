@@ -17,7 +17,6 @@
         # Ensure TLS 1.2 is enabled without disabling newer protocols like TLS 1.3
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-        # Architecture check
         if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
             Write-Host "Notice: Detected Windows ARM64; installing x86_64 binary via Windows Prism emulation." -ForegroundColor Cyan
         } elseif ($env:PROCESSOR_ARCHITECTURE -eq "x86" -and -not $env:PROCESSOR_ARCHITEW6432) {
@@ -86,6 +85,9 @@
 
         if (-not (Test-Path -Path $InstallDir)) {
             New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        } else {
+            Get-ChildItem -Path $InstallDir -Filter "srz.old.*.exe" -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
         }
 
         $ExeDest = Join-Path $InstallDir "srz.exe"
@@ -113,7 +115,6 @@
 
         Write-Host "$([char]0x2714) Successfully installed srz to $ExeDest" -ForegroundColor Green
 
-        # Check and update User PATH if not present
         $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
         if ($null -eq $UserPath) { $UserPath = "" }
 

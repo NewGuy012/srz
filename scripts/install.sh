@@ -28,7 +28,6 @@ main() {
     fi
   }
 
-  # 1. Detect operating system
   OS="$(uname -s)"
   case "${OS}" in
     Darwin) OS_TARGET="apple-darwin" ;;
@@ -40,7 +39,6 @@ main() {
       ;;
   esac
 
-  # 2. Detect machine architecture
   ARCH="$(uname -m)"
   case "${ARCH}" in
     x86_64|amd64) ARCH_TARGET="x86_64" ;;
@@ -66,7 +64,6 @@ main() {
     fi
   fi
 
-  # Musl libc detection on Linux
   if [ "${OS}" = "Linux" ] && command -v ldd >/dev/null 2>&1; then
     if ldd --version 2>&1 | grep -qi musl; then
       echo "Warning: Detected musl libc (e.g. Alpine Linux). Prebuilt binaries require GNU libc (glibc)."
@@ -76,7 +73,6 @@ main() {
 
   TARGET="${ARCH_TARGET}-${OS_TARGET}"
 
-  # Determine release download URL
   if [ -n "${VERSION:-}" ]; then
     # Reject newlines, spaces, or non-semver characters before regex matching
     case "${VERSION}" in
@@ -96,7 +92,6 @@ main() {
     ARCHIVE_NAME="srz-${TAG}-${TARGET}.tar.gz"
     DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE_NAME}"
   else
-    # Use latest release asset
     ARCHIVE_NAME="srz-${TARGET}.tar.gz"
     DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE_NAME}"
   fi
@@ -122,7 +117,6 @@ main() {
     exit 1
   fi
 
-  # Download and verify SHA256 checksum
   SHA_URL="${DOWNLOAD_URL}.sha256"
   if ! download_file "${SHA_URL}" "${TMP_DIR}/srz.tar.gz.sha256"; then
     allow_insecure_bypass "Could not download SHA256 checksum from ${SHA_URL}"
@@ -139,8 +133,8 @@ main() {
       elif command -v shasum >/dev/null 2>&1; then
         COMPUTED_SHA="$(shasum -a 256 "${TMP_DIR}/srz.tar.gz" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
       else
-        allow_insecure_bypass "Neither sha256sum nor shasum found; cannot verify SHA256 checksum"
-        COMPUTED_SHA="${EXPECTED_SHA}"
+        echo "Error: Neither sha256sum nor shasum found; cannot verify SHA256 checksum." >&2
+        exit 1
       fi
 
       if [ "${EXPECTED_SHA}" != "${COMPUTED_SHA}" ]; then
@@ -174,7 +168,6 @@ main() {
 
   echo "✔ Successfully installed srz to ${INSTALL_DIR}/srz"
 
-  # Check if INSTALL_DIR is in PATH
   CLEAN_INSTALL_DIR="${INSTALL_DIR%/}"
   case ":${PATH:-}:" in
     *:"${CLEAN_INSTALL_DIR}":*|*:"${CLEAN_INSTALL_DIR}/":*) ;;
