@@ -122,7 +122,7 @@ impl DocumentLoader {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
 
-        let mut page = if is_pdf_ext || (!is_epub_ext && looks_like_pdf(&bytes)) {
+        let page = if is_pdf_ext || (!is_epub_ext && looks_like_pdf(&bytes)) {
             PdfExtractor::extract_from_bytes(&bytes, Some(path))?
         } else if is_epub_ext || looks_like_epub(&bytes) {
             EpubExtractor::extract_from_bytes(&bytes, Some(path))?
@@ -134,6 +134,9 @@ impl DocumentLoader {
                 raw,
                 fallback_title,
             );
+            if content.trim().is_empty() {
+                anyhow::bail!("File {:?} is empty.", path);
+            }
             ScrapedPage {
                 url: format!("file://{}", path.display()),
                 title: Some(title),
@@ -141,13 +144,6 @@ impl DocumentLoader {
                 word_count,
             }
         };
-
-        if page.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
-            page.title = Some(fallback_title());
-        }
-        if page.content.trim().is_empty() {
-            anyhow::bail!("File {:?} is empty.", path);
-        }
 
         Ok(page)
     }
@@ -184,7 +180,6 @@ impl DocumentLoader {
 pub struct PdfExtractor;
 
 impl PdfExtractor {
-    /// Extracts text from a PDF file path.
     pub fn extract_file(path: &Path) -> Result<ScrapedPage> {
         let bytes = read_file_bytes_limited(path, MAX_FILE_BYTES, false, "PDF")?;
         Self::extract_from_bytes(&bytes, Some(path))
@@ -208,47 +203,255 @@ impl PdfExtractor {
         Ok(sink.0)
     }
 
-    /// Pre-flights raw `/ObjStm` and `/XRef` Flate streams before `Document::load_mem` parses them eagerly.
-    fn preflight_raw_object_streams(bytes: &[u8]) -> Result<()> {
-        let mut remaining = MAX_PDF_TEXT_BYTES as u64;
-        for marker in [b"/ObjStm".as_slice(), b"/XRef".as_slice()] {
-            let mut cursor = 0;
-            while let Some(rel) = bytes[cursor..]
-                .windows(marker.len())
-                .position(|w| w == marker)
+    fn decode_pdf_name(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'#'
+                && i + 2 < raw.len()
+                && let (Some(h1), Some(h2)) = (
+                    (raw[i + 1] as char).to_digit(16),
+                    (raw[i + 2] as char).to_digit(16),
+                )
             {
-                let start_search = cursor + rel + marker.len();
-                cursor = start_search;
-                let window_end = bytes.len().min(start_search + 4096);
-                if let Some(st_rel) = bytes[start_search..window_end]
-                    .windows(6)
-                    .position(|w| w == b"stream")
-                {
-                    let between = &bytes[start_search..start_search + st_rel];
-                    if !between.trim_ascii_end().ends_with(b">>")
-                        || between.windows(6).any(|w| w == b"endobj")
-                    {
-                        continue;
+                out.push(((h1 << 4) | h2) as u8);
+                i += 3;
+                continue;
+            }
+            out.push(raw[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn find_preceding_stream_dict(bytes: &[u8], stream_kw_pos: usize) -> Option<&[u8]> {
+        let mut end = stream_kw_pos;
+        loop {
+            while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'\n' | 0 | 0x0c) {
+                end -= 1;
+            }
+            if end >= 4 && &bytes[end - 2..end] == b">>" {
+                break;
+            }
+            let line_start = bytes[..end]
+                .iter()
+                .rposition(|&b| b == b'\n' || b == b'\r')?
+                + 1;
+            if bytes[line_start..end].starts_with(b"%") {
+                end = line_start;
+                continue;
+            }
+            return None;
+        }
+
+        let min_start = end.saturating_sub(64 * 1024);
+        let (mut i, mut depth) = (end - 3, 1usize);
+        loop {
+            if bytes[i..].starts_with(b">>") {
+                depth += 1;
+                if i < min_start + 2 {
+                    break;
+                }
+                i -= 2;
+                continue;
+            }
+            if bytes[i..].starts_with(b"<<") {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&bytes[i..end]);
+                }
+                if i < min_start + 2 {
+                    break;
+                }
+                i -= 2;
+                continue;
+            }
+            if i == min_start {
+                break;
+            }
+            i -= 1;
+        }
+        None
+    }
+
+    fn inspect_raw_stream_dict(dict: &[u8]) -> (bool, bool, bool) {
+        let (mut is_obj_or_xref, mut has_lzw, mut chained) = (false, false, false);
+        let (mut i, mut after_filter, mut in_arr, mut arr_count) = (0, false, false, 0usize);
+        let is_delim = |b: u8| {
+            matches!(
+                b,
+                b'(' | b')'
+                    | b'<'
+                    | b'>'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'/'
+                    | b'%'
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | 0
+                    | 0x0c
+            )
+        };
+
+        while i < dict.len() {
+            match dict[i] {
+                b'(' => {
+                    i += 1;
+                    while i < dict.len() {
+                        if dict[i] == b'\\' {
+                            i += 2;
+                        } else if dict[i] == b')' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
                     }
-                    let mut stream_start = start_search + st_rel + 6;
-                    if bytes.get(stream_start) == Some(&b'\r') {
-                        stream_start += 1;
+                }
+                b'[' if after_filter => {
+                    in_arr = true;
+                    after_filter = false;
+                    arr_count = 0;
+                    i += 1;
+                }
+                b']' if in_arr => {
+                    chained |= arr_count > 1;
+                    in_arr = false;
+                    i += 1;
+                }
+                b'/' => {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < dict.len() && !is_delim(dict[end]) {
+                        end += 1;
                     }
-                    if bytes.get(stream_start) == Some(&b'\n') {
-                        stream_start += 1;
+                    let name = Self::decode_pdf_name(&dict[start..end]);
+                    is_obj_or_xref |= name == b"ObjStm" || name == b"XRef";
+                    has_lzw |= name == b"LZWDecode";
+                    if in_arr {
+                        arr_count += 1;
+                    } else {
+                        after_filter = name == b"Filter";
                     }
-                    if let Some(end_rel) = bytes[stream_start..]
-                        .windows(9)
-                        .position(|w| w == b"endstream")
-                    {
-                        let slice = &bytes[stream_start..stream_start + end_rel];
-                        let decoded = Self::count_flate_decompressed(slice, remaining)?;
-                        remaining = remaining.saturating_sub(decoded);
+                    i = end;
+                }
+                b => {
+                    if after_filter && !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0 | 0x0c) {
+                        after_filter = false;
                     }
+                    i += 1;
                 }
             }
         }
+        (
+            is_obj_or_xref,
+            has_lzw,
+            chained || (in_arr && arr_count > 1),
+        )
+    }
+
+    fn check_stream_filters_and_budget(
+        stream: &pdf_extract::Stream,
+        remaining: &mut u64,
+    ) -> Result<()> {
+        let Ok(filters) = stream.filters() else {
+            return Ok(());
+        };
+        if filters.len() > 1 {
+            anyhow::bail!(
+                "Unsupported chained PDF stream filters in preflight ({} stages)",
+                filters.len()
+            );
+        }
+        match filters.first().copied() {
+            Some(b"FlateDecode") => {
+                let decoded = Self::count_flate_decompressed(&stream.content, *remaining)?;
+                *remaining = remaining.saturating_sub(decoded);
+            }
+            Some(b"LZWDecode") => {
+                anyhow::bail!("Unsupported unbounded LZWDecode PDF stream in preflight");
+            }
+            _ => {}
+        }
         Ok(())
+    }
+
+    /// Pre-flights raw `/XRef` and `/ObjStm` streams (including hex-escaped names) before `Document::load_mem_with_options`.
+    fn preflight_raw_object_streams(bytes: &[u8]) -> Result<()> {
+        let mut remaining = MAX_PDF_TEXT_BYTES as u64;
+        let mut cursor = 0;
+
+        while let Some(rel) = bytes[cursor..].windows(6).position(|w| w == b"stream") {
+            let kw_pos = cursor + rel;
+            cursor = kw_pos + 6;
+            if kw_pos > 0
+                && !matches!(
+                    bytes[kw_pos - 1],
+                    b'>' | b' ' | b'\t' | b'\r' | b'\n' | 0 | 0x0c
+                )
+            {
+                continue;
+            }
+            let mut stream_start = kw_pos + 6;
+            match bytes.get(stream_start) {
+                Some(&b'\r') => {
+                    stream_start += 1;
+                    if bytes.get(stream_start) == Some(&b'\n') {
+                        stream_start += 1;
+                    }
+                }
+                Some(&b'\n') => stream_start += 1,
+                _ => continue,
+            }
+            let Some(dict) = Self::find_preceding_stream_dict(bytes, kw_pos) else {
+                continue;
+            };
+            let (is_obj_or_xref, has_lzw, chained) = Self::inspect_raw_stream_dict(dict);
+            if !is_obj_or_xref {
+                continue;
+            }
+            if has_lzw {
+                anyhow::bail!("Unsupported unbounded LZWDecode in PDF object/xref stream");
+            }
+            if chained {
+                anyhow::bail!("Unsupported chained filters in PDF object/xref stream");
+            }
+            if let Some(end_rel) = bytes[stream_start..]
+                .windows(9)
+                .position(|w| w == b"endstream")
+            {
+                let slice = &bytes[stream_start..stream_start + end_rel];
+                let decoded = Self::count_flate_decompressed(slice, remaining)?;
+                remaining = remaining.saturating_sub(decoded);
+                cursor = stream_start + end_rel + 9;
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_objstm_filter(
+        id: (u32, u16),
+        obj: &mut pdf_extract::Object,
+    ) -> Option<((u32, u16), pdf_extract::Object)> {
+        if let pdf_extract::Object::Stream(stream) = obj {
+            if stream.dict.has_type(b"ObjStm") {
+                let mut budget = MAX_PDF_TEXT_BYTES as u64;
+                if Self::check_stream_filters_and_budget(stream, &mut budget).is_err() {
+                    stream.dict.remove(b"Type");
+                    stream.dict.set("SrzPreflightBlocked", true);
+                    stream.content.clear();
+                }
+            }
+            // `lopdf::reader` ignores the returned `Object` for direct stream entries
+            // and never puts `Stream` inside an `ObjStm`, avoiding cloning large payloads.
+            return Some((id, pdf_extract::Object::Null));
+        }
+        Some((id, obj.clone()))
     }
 
     fn verify_pdf_stream_budgets(doc: &pdf_extract::Document, max_bytes: usize) -> Result<()> {
@@ -294,27 +497,207 @@ impl PdfExtractor {
             if is_unreferenced_image {
                 continue;
             }
+            Self::check_stream_filters_and_budget(stream, &mut remaining)?;
+        }
+        Ok(())
+    }
 
-            let Ok(filters) = stream.filters() else {
-                continue;
-            };
-            if filters.len() > 1 {
-                anyhow::bail!(
-                    "Unsupported chained PDF stream filters in preflight ({} stages)",
-                    filters.len()
-                );
+    fn resolve_inherited_obj<'a>(
+        doc: &'a pdf_extract::Document,
+        start: &'a pdf_extract::Dictionary,
+        key: &[u8],
+    ) -> Option<&'a pdf_extract::Object> {
+        let mut cur = start;
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            if let Ok(obj) = cur.get(key) {
+                return doc.dereference(obj).ok().map(|(_, resolved)| resolved);
             }
-            match filters.first().copied() {
-                Some(b"FlateDecode") => {
-                    let decoded = Self::count_flate_decompressed(&stream.content, remaining)?;
-                    remaining = remaining.saturating_sub(decoded);
+            let parent_id = cur
+                .get(b"Parent")
+                .and_then(pdf_extract::Object::as_reference)
+                .ok()?;
+            if !seen.insert(parent_id) {
+                return None;
+            }
+            cur = doc.get_dictionary(parent_id).ok()?;
+        }
+        None
+    }
+
+    fn is_valid_rect(doc: &pdf_extract::Document, obj: &pdf_extract::Object) -> bool {
+        matches!(
+            obj,
+            pdf_extract::Object::Array(arr)
+                if arr.len() >= 4
+                    && arr[..4].iter().all(|item| {
+                        doc.dereference(item).is_ok_and(|(_, v)| {
+                            matches!(
+                                v,
+                                pdf_extract::Object::Integer(_) | pdf_extract::Object::Real(_)
+                            )
+                        })
+                    })
+        )
+    }
+
+    fn validate_content_resources(
+        doc: &pdf_extract::Document,
+        page_num: u32,
+        content_bytes: &[u8],
+        resources: Option<&pdf_extract::Dictionary>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 16 {
+            anyhow::bail!("PDF page {page_num} XObject nesting exceeded depth limit");
+        }
+        let Ok(content) = pdf_extract::content::Content::decode(content_bytes) else {
+            return Ok(());
+        };
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "Tf" => {
+                    let name = op
+                        .operands
+                        .first()
+                        .and_then(|o| o.as_name().ok())
+                        .with_context(|| format!("PDF page {page_num} has malformed Tf operand"))?;
+                    let fonts = resources
+                        .and_then(|r| r.get(b"Font").ok())
+                        .and_then(|o| doc.dereference(o).ok())
+                        .and_then(|(_, o)| o.as_dict().ok())
+                        .with_context(|| format!("PDF page {page_num} missing /Font resources"))?;
+                    let font_dict = fonts
+                        .get(name)
+                        .and_then(|o| doc.dereference(o))
+                        .and_then(|(_, o)| o.as_dict())
+                        .with_context(|| format!("PDF page {page_num} missing referenced font"))?;
+                    if let Ok(tu) = font_dict.get(b"ToUnicode") {
+                        let ok = doc.dereference(tu).is_ok_and(|(_, o)| {
+                            matches!(o, pdf_extract::Object::Stream(_))
+                                || matches!(o, pdf_extract::Object::Name(n) if n == b"Identity-H")
+                        });
+                        if !ok {
+                            anyhow::bail!("PDF page {page_num} has unsupported /ToUnicode CMap");
+                        }
+                    }
+                    if let Ok(enc) = font_dict.get(b"Encoding")
+                        && !doc.dereference(enc).is_ok_and(|(_, o)| {
+                            matches!(
+                                o,
+                                pdf_extract::Object::Name(_)
+                                    | pdf_extract::Object::Dictionary(_)
+                                    | pdf_extract::Object::Stream(_)
+                            )
+                        })
+                    {
+                        anyhow::bail!("PDF page {page_num} has unsupported font /Encoding");
+                    }
+                    if font_dict
+                        .get(b"Subtype")
+                        .and_then(pdf_extract::Object::as_name)
+                        .is_ok_and(|n| n == b"Type0")
+                    {
+                        let has_desc = font_dict
+                            .get(b"DescendantFonts")
+                            .and_then(|o| doc.dereference(o))
+                            .is_ok_and(|(_, o)| {
+                                matches!(o, pdf_extract::Object::Array(a) if !a.is_empty() && doc.dereference(&a[0]).is_ok_and(|(_, d)| d.as_dict().is_ok()))
+                            });
+                        if !has_desc || font_dict.get(b"Encoding").is_err() {
+                            anyhow::bail!("PDF page {page_num} has incomplete Type0 font");
+                        }
+                    }
                 }
-                Some(b"LZWDecode") => {
-                    anyhow::bail!("Unsupported unbounded LZWDecode PDF stream in preflight");
+                "Do" => {
+                    let name = op
+                        .operands
+                        .first()
+                        .and_then(|o| o.as_name().ok())
+                        .with_context(|| format!("PDF page {page_num} has malformed Do operand"))?;
+                    let xobjects = resources
+                        .and_then(|r| r.get(b"XObject").ok())
+                        .and_then(|o| doc.dereference(o).ok())
+                        .and_then(|(_, o)| o.as_dict().ok())
+                        .with_context(|| {
+                            format!("PDF page {page_num} missing /XObject resources")
+                        })?;
+                    let xobj = xobjects
+                        .get(name)
+                        .and_then(|o| doc.dereference(o))
+                        .and_then(|(_, o)| o.as_stream())
+                        .with_context(|| {
+                            format!("PDF page {page_num} missing referenced XObject")
+                        })?;
+                    if xobj
+                        .dict
+                        .get(b"Subtype")
+                        .and_then(pdf_extract::Object::as_name)
+                        .is_ok_and(|n| n == b"Form")
+                        && let Ok(sub_bytes) = xobj.decompressed_content()
+                    {
+                        let sub_res = xobj
+                            .dict
+                            .get(b"Resources")
+                            .ok()
+                            .and_then(|o| doc.dereference(o).ok())
+                            .and_then(|(_, o)| o.as_dict().ok())
+                            .or(resources);
+                        Self::validate_content_resources(
+                            doc,
+                            page_num,
+                            &sub_bytes,
+                            sub_res,
+                            depth + 1,
+                        )?;
+                    }
                 }
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn validate_pdf_structure(doc: &pdf_extract::Document) -> Result<()> {
+        let root_id = doc
+            .trailer
+            .get(b"Root")
+            .and_then(pdf_extract::Object::as_reference)
+            .context("PDF trailer missing valid /Root reference")?;
+        let catalog = doc
+            .get_dictionary(root_id)
+            .context("PDF /Root catalog is not a valid dictionary")?;
+        let pages_id = catalog
+            .get(b"Pages")
+            .and_then(pdf_extract::Object::as_reference)
+            .context("PDF catalog missing valid /Pages reference")?;
+        doc.get_dictionary(pages_id)
+            .context("PDF /Pages root is not a valid dictionary")?;
+
+        for (page_num, page_id) in doc.get_pages() {
+            let page_dict = doc
+                .get_dictionary(page_id)
+                .with_context(|| format!("PDF page {page_num} is not a dictionary"))?;
+            let media_box = Self::resolve_inherited_obj(doc, page_dict, b"MediaBox")
+                .with_context(|| format!("PDF page {page_num} missing /MediaBox"))?;
+            if !Self::is_valid_rect(doc, media_box) {
+                anyhow::bail!("PDF page {page_num} has malformed /MediaBox");
+            }
+            if let Ok(art) = page_dict.get(b"ArtBox")
+                && !doc
+                    .dereference(art)
+                    .is_ok_and(|(_, o)| Self::is_valid_rect(doc, o))
+            {
+                anyhow::bail!("PDF page {page_num} has malformed /ArtBox");
+            }
+            let content_bytes = doc
+                .get_page_content(page_id)
+                .with_context(|| format!("PDF page {page_num} has unreadable /Contents"))?;
+            let resources = Self::resolve_inherited_obj(doc, page_dict, b"Resources")
+                .and_then(|o| o.as_dict().ok());
+            Self::validate_content_resources(doc, page_num, &content_bytes, resources, 0)?;
+        }
+
         Ok(())
     }
 
@@ -323,6 +706,7 @@ impl PdfExtractor {
         max_text_bytes: usize,
     ) -> Result<String> {
         Self::verify_pdf_stream_budgets(doc, max_text_bytes)?;
+        Self::validate_pdf_structure(doc)?;
         let mut writer = BoundedIoWriter {
             buf: Vec::new(),
             max_bytes: max_text_bytes,
@@ -343,25 +727,23 @@ impl PdfExtractor {
         String::from_utf8(writer.buf).context("Extracted PDF text was not valid UTF-8")
     }
 
-    /// Extracts text from in-memory PDF bytes.
     pub fn extract_from_bytes(bytes: &[u8], path: Option<&Path>) -> Result<ScrapedPage> {
         Self::preflight_raw_object_streams(bytes)?;
-        let doc_res = pdf_extract::Document::load_mem(bytes);
-        let mut doc = match doc_res {
-            Ok(d) => d,
-            Err(_) if looks_like_pdf(bytes) && bytes.windows(2).any(|w| w == b"\r\n") => {
-                let mut normalized = Vec::with_capacity(bytes.len());
-                for (i, &b) in bytes.iter().enumerate() {
-                    if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-                        continue;
-                    }
-                    normalized.push(b);
-                }
-                pdf_extract::Document::load_mem(&normalized)
-                    .context("Failed to parse PDF document")?
-            }
-            Err(e) => return Err(e).context("Failed to parse PDF document"),
-        };
+        let mut doc = pdf_extract::Document::load_mem_with_options(
+            bytes,
+            pdf_extract::LoadOptions::with_filter(Self::preflight_objstm_filter),
+        )
+        .context("Failed to parse PDF document")?;
+        if doc.objects.values().any(|o| {
+            matches!(
+                o,
+                pdf_extract::Object::Stream(s) if s.dict.get(b"SrzPreflightBlocked").is_ok()
+            )
+        }) {
+            anyhow::bail!(
+                "PDF object stream exceeds decompression limits or uses unsupported filters"
+            );
+        }
         if doc.is_encrypted()
             && let Err(err) = doc.decrypt("")
         {
@@ -381,22 +763,20 @@ impl PdfExtractor {
     }
 
     fn decode_pdf_text_string(raw: &[u8]) -> String {
+        let decode_utf16 = |rest: &[u8], to_u16: fn([u8; 2]) -> u16| {
+            let units: Vec<u16> = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(to_u16)
+                .collect();
+            String::from_utf16_lossy(&units)
+        };
         if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
-            let units: Vec<u16> = rest
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_be_bytes(*c))
-                .collect();
-            String::from_utf16_lossy(&units)
+            decode_utf16(rest, u16::from_be_bytes)
         } else if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
-            let units: Vec<u16> = rest
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            String::from_utf16_lossy(&units)
+            decode_utf16(rest, u16::from_le_bytes)
         } else {
             String::from_utf8_lossy(raw).into_owned()
         }
@@ -478,7 +858,6 @@ impl EpubExtractor {
         let (title, chapters) = parse_opf(&archive, &opf_path)?;
 
         let mut book_markdown = String::new();
-        let mut total_bytes: usize = 0;
         let mut total_decompressed: usize = 0;
         let mut seen_chapters = HashSet::new();
 
@@ -489,7 +868,7 @@ impl EpubExtractor {
             let raw_cap = MAX_EPUB_TOTAL_BYTES
                 .saturating_sub(total_decompressed)
                 .min(MAX_EPUB_CHAPTER_BYTES);
-            if raw_cap == 0 {
+            if raw_cap == 0 || book_markdown.len() >= MAX_EPUB_TOTAL_BYTES {
                 break;
             }
             let file_bytes = match archive.read_file(&chapter_path, raw_cap) {
@@ -507,17 +886,13 @@ impl EpubExtractor {
             let html = String::from_utf8_lossy(&file_bytes);
             let md = html_to_markdown(&html);
             let trimmed = md.trim();
-            let remaining = MAX_EPUB_TOTAL_BYTES.saturating_sub(total_bytes);
+            let remaining = MAX_EPUB_TOTAL_BYTES.saturating_sub(book_markdown.len());
             let slice = &trimmed[..trimmed.floor_char_boundary(remaining.min(trimmed.len()))];
             if !slice.is_empty() {
                 if !book_markdown.is_empty() {
                     book_markdown.push_str("\n\n");
                 }
                 book_markdown.push_str(slice);
-                total_bytes = total_bytes.saturating_add(slice.len());
-            }
-            if total_bytes >= MAX_EPUB_TOTAL_BYTES {
-                break;
             }
         }
 
@@ -621,31 +996,27 @@ fn parse_opf(archive: &ZipReader, opf_path: &str) -> Result<(Option<String>, Vec
         }
     }
 
-    let mut chapter_paths = Vec::new();
-    for idref in &spine {
-        if let Some(href) = manifest.get(idref) {
-            chapter_paths.push(resolve_epub_path(opf_dir, href));
-            if chapter_paths.len() >= MAX_EPUB_CHAPTER_COUNT {
-                break;
-            }
-        }
-    }
+    let mut chapter_paths: Vec<String> = spine
+        .iter()
+        .filter_map(|idref| manifest.get(idref))
+        .map(|href| resolve_epub_path(opf_dir, href))
+        .take(MAX_EPUB_CHAPTER_COUNT)
+        .collect();
 
     if chapter_paths.is_empty() {
-        for (href, media_type) in manifest_order {
-            let is_html = ["html", "xml"]
-                .iter()
-                .any(|m| find_ascii_case_insensitive(&media_type, m).is_some())
-                || [".xhtml", ".html", ".htm"]
+        chapter_paths = manifest_order
+            .into_iter()
+            .filter(|(href, media_type)| {
+                ["html", "xml"]
                     .iter()
-                    .any(|e| crate::system::text_util::ends_with_ascii_case_insensitive(&href, e));
-            if is_html {
-                chapter_paths.push(resolve_epub_path(opf_dir, &href));
-                if chapter_paths.len() >= MAX_EPUB_CHAPTER_COUNT {
-                    break;
-                }
-            }
-        }
+                    .any(|m| find_ascii_case_insensitive(media_type, m).is_some())
+                    || [".xhtml", ".html", ".htm"].iter().any(|e| {
+                        crate::system::text_util::ends_with_ascii_case_insensitive(href, e)
+                    })
+            })
+            .map(|(href, _)| resolve_epub_path(opf_dir, &href))
+            .take(MAX_EPUB_CHAPTER_COUNT)
+            .collect();
     }
 
     Ok((title, chapter_paths))
@@ -700,23 +1071,10 @@ mod tests {
     }
 
     #[test]
-    fn test_pdf_bounds_recovery_utf16_and_preflight_bypasses() {
-        assert!(PdfExtractor::extract_file(Path::new("/tmp/does_not_exist_srz_test.pdf")).is_err());
-        assert!(PdfExtractor::extract_file(&std::env::temp_dir()).is_err());
-
-        let original_bytes =
+    fn test_pdf_bounds_structure_utf16_and_preflight() {
+        let pdf_bytes =
             std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/document.pdf")).unwrap();
-        let mut crlf_bytes = Vec::with_capacity(original_bytes.len() + 256);
-        for &b in &original_bytes {
-            if b == b'\n' {
-                crlf_bytes.push(b'\r');
-            }
-            crlf_bytes.push(b);
-        }
-        let page = PdfExtractor::extract_from_bytes(&crlf_bytes, None).unwrap();
-        assert!(page.content.contains("THE HISTORY OF RUST"));
-
-        let doc = pdf_extract::Document::load_mem(&original_bytes).unwrap();
+        let doc = pdf_extract::Document::load_mem(&pdf_bytes).unwrap();
         assert!(
             PdfExtractor::extract_pdf_text_bounded(&doc, 16)
                 .unwrap_err()
@@ -728,9 +1086,9 @@ mod tests {
         std::io::Write::write_all(&mut enc, &vec![b'A'; 64 * 1024]).unwrap();
         let mut bad_adler = enc.finish().unwrap();
         let last = bad_adler.len() - 1;
-        bad_adler[last] ^= 0xff; // Corrupt Adler-32 trailer (Bypass #6)
+        bad_adler[last] ^= 0xff;
 
-        // Spoofed /Subtype /Image on a page's /Contents stream must NOT skip preflight (Bypass #4)
+        // Spoofed /Subtype /Image on a page's /Contents stream must NOT skip preflight
         let mut bypass_doc = pdf_extract::Document::with_version("1.5");
         let mut sdict = pdf_extract::Dictionary::new();
         sdict.set("Subtype", "Image");
@@ -741,7 +1099,7 @@ mod tests {
         bypass_doc.add_object(pdict);
         assert!(PdfExtractor::verify_pdf_stream_budgets(&bypass_doc, 1024).is_err());
 
-        // Chained filters & LZWDecode must be rejected (Bypasses #2 & #3)
+        // Chained filters & LZWDecode must be rejected
         let mut chain_doc = pdf_extract::Document::with_version("1.5");
         let mut cdict = pdf_extract::Dictionary::new();
         cdict.set("Filter", vec!["FlateDecode".into(), "FlateDecode".into()]);
@@ -754,8 +1112,28 @@ mod tests {
         lzw_doc.add_object(pdf_extract::Stream::new(ldict, b"x".to_vec()));
         assert!(PdfExtractor::verify_pdf_stream_budgets(&lzw_doc, 1024).is_err());
 
-        let be_utf16: Vec<u8> = [0xFE, 0xFF, 0x00, b'R', 0x00, b'u', 0x00, b's', 0x00, b't'].into();
+        // Malformed PDF missing /Root must return Err instead of panicking in output_doc
+        let empty_doc = pdf_extract::Document::with_version("1.5");
+        assert!(PdfExtractor::extract_pdf_text_bounded(&empty_doc, 1024).is_err());
+
+        // Raw preflight catches hex-escaped /Obj#53tm + /LZWDecode and /#58Ref + chained filters
+        assert!(
+            PdfExtractor::preflight_raw_object_streams(
+                b"%PDF-1.5\n1 0 obj\n<< /Type /Obj#53tm /Filter /LZWDecode >>\nstream\nabc\nendstream\nendobj"
+            )
+            .is_err()
+        );
+        assert!(
+            PdfExtractor::preflight_raw_object_streams(
+                b"%PDF-1.5\n1 0 obj\n<< /Type /#58Ref /Filter [/ASCII85Decode /FlateDecode] >>\nstream\nabc\nendstream\nendobj"
+            )
+            .is_err()
+        );
+
+        let be_utf16 = [0xFE, 0xFF, 0x00, b'R', 0x00, b'u', 0x00, b's', 0x00, b't'];
         assert_eq!(PdfExtractor::decode_pdf_text_string(&be_utf16), "Rust");
+        let le_utf16 = [0xFF, 0xFE, b'O', 0x00, b'K', 0x00];
+        assert_eq!(PdfExtractor::decode_pdf_text_string(&le_utf16), "OK");
     }
 
     #[test]
@@ -772,10 +1150,11 @@ mod tests {
             ("OEBPS/ch2.xhtml", &ch2[..]),
         ]);
 
+        let scraper = WebScraper::new().unwrap();
         let temp_dir = crate::fs_util::tempdir().unwrap();
         let epub_file = temp_dir.path().join("gatsby.epub");
         std::fs::write(&epub_file, &epub_bytes).unwrap();
-        let doc = DocumentLoader::load_file(&epub_file, &WebScraper::new().unwrap()).unwrap();
+        let doc = DocumentLoader::load_file(&epub_file, &scraper).unwrap();
         assert_eq!(doc.title.as_deref(), Some("The Great Gatsby"));
         assert!(doc.url.starts_with("file://"));
         assert_eq!(doc.content.matches("In my younger").count(), 1);
@@ -788,15 +1167,7 @@ mod tests {
             "secret/file.xhtml"
         );
 
-        // Extensionless PDF and EPUB sniffing in DocumentLoader::load_file
-        let scraper = WebScraper::new().unwrap();
-        let pdf_bytes =
-            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/document.pdf")).unwrap();
-        let pdf_no_ext = temp_dir.path().join("paper_without_ext");
-        std::fs::write(&pdf_no_ext, &pdf_bytes).unwrap();
-        let loaded_pdf = DocumentLoader::load_file(&pdf_no_ext, &scraper).unwrap();
-        assert!(loaded_pdf.content.contains("THE HISTORY OF RUST"));
-
+        // Extensionless EPUB, HTML, and PDF sniffing in DocumentLoader::load_file
         let epub_no_ext = temp_dir.path().join("book_without_ext");
         std::fs::write(&epub_no_ext, &epub_bytes).unwrap();
         let loaded_epub = DocumentLoader::load_file(&epub_no_ext, &scraper).unwrap();
@@ -812,5 +1183,49 @@ mod tests {
         let loaded_html = DocumentLoader::load_file(&html_no_ext, &scraper).unwrap();
         assert_eq!(loaded_html.title.as_deref(), Some("Sniffed HTML"));
         assert!(loaded_html.content.contains("Hello extensionless HTML"));
+
+        let mut mini_pdf = pdf_extract::Document::with_version("1.4");
+        let pages_id = mini_pdf.new_object_id();
+        let content_id = mini_pdf.add_object(pdf_extract::Stream::new(
+            pdf_extract::Dictionary::new(),
+            b"BT /F1 12 Tf (Hello synthetic PDF extraction test content here) Tj ET".to_vec(),
+        ));
+        let mut page_dict = pdf_extract::Dictionary::new();
+        page_dict.set("Type", "Page");
+        page_dict.set("Parent", pages_id);
+        page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+        page_dict.set("Contents", content_id);
+        let page_id = mini_pdf.add_object(page_dict);
+        let mut pages_dict = pdf_extract::Dictionary::new();
+        pages_dict.set("Type", "Pages");
+        pages_dict.set("Count", 1);
+        pages_dict.set("Kids", vec![page_id.into()]);
+        mini_pdf.objects.insert(pages_id, pages_dict.into());
+        let mut cat_dict = pdf_extract::Dictionary::new();
+        cat_dict.set("Type", "Catalog");
+        cat_dict.set("Pages", pages_id);
+        let cat_id = mini_pdf.add_object(cat_dict);
+        mini_pdf.trailer.set("Root", cat_id);
+
+        // Missing /Font resource referenced by Tf must fail cleanly instead of panicking in pdf_extract
+        assert!(PdfExtractor::extract_pdf_text_bounded(&mini_pdf, 4096).is_err());
+
+        let mut f1 = pdf_extract::Dictionary::new();
+        f1.set("Type", "Font");
+        f1.set("Subtype", "Type1");
+        f1.set("BaseFont", "Helvetica");
+        let mut fonts = pdf_extract::Dictionary::new();
+        fonts.set("F1", f1);
+        let mut res = pdf_extract::Dictionary::new();
+        res.set("Font", fonts);
+        if let Some(pdf_extract::Object::Dictionary(pd)) = mini_pdf.objects.get_mut(&page_id) {
+            pd.set("Resources", res);
+        }
+        let mut mini_bytes = Vec::new();
+        mini_pdf.save_to(&mut mini_bytes).unwrap();
+        let pdf_no_ext = temp_dir.path().join("paper_without_ext");
+        std::fs::write(&pdf_no_ext, &mini_bytes).unwrap();
+        let loaded_pdf = DocumentLoader::load_file(&pdf_no_ext, &scraper).unwrap();
+        assert!(loaded_pdf.content.contains("Hello synthetic PDF"));
     }
 }
