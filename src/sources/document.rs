@@ -56,7 +56,7 @@ fn finalize_document_page(
     raw_text: &str,
     empty_msg: &str,
 ) -> Result<ScrapedPage> {
-    let (content, word_count) = clean_text(raw_text, true, 2);
+    let (content, word_count) = clean_text(raw_text);
     if word_count < 5 {
         let path_str = path
             .map(|p| p.display().to_string())

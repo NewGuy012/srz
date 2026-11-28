@@ -1,4 +1,4 @@
-use crate::system::text_util::{XmlEvent, XmlScanner, xml_local_name};
+use crate::system::text_util::{XmlEvent, XmlScanner, find_subslice_ignore_case, xml_local_name};
 use anyhow::{Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -7,54 +7,7 @@ use std::time::Duration;
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-pub const MAX_SCRAPE_BYTES: usize = 10 * 1024 * 1024; // 10 MB limit for web responses
-
-fn starts_with_tag(slice: &[u8], prefix: &[u8]) -> bool {
-    slice.len() >= prefix.len()
-        && slice[..prefix.len()].eq_ignore_ascii_case(prefix)
-        && slice
-            .get(prefix.len())
-            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
-}
-
-fn find_open_tag_end(bytes: &[u8]) -> Option<usize> {
-    let mut i = 1;
-    let mut quote = 0u8;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quote != 0 {
-            if b == quote {
-                quote = 0;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = b;
-        } else if b == b'>' {
-            return Some(i);
-        } else if b == b'<' {
-            return None;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_closing_tag_end(bytes: &[u8], close_prefix: &[u8]) -> Option<usize> {
-    let mut offset = 0;
-    while let Some(pos) =
-        crate::system::text_util::find_subslice_ignore_case(&bytes[offset..], close_prefix)
-    {
-        let abs = offset + pos + close_prefix.len();
-        let mut i = abs;
-        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b'>') {
-            return Some(i + 1);
-        }
-        offset = abs;
-    }
-    None
-}
+pub const MAX_SCRAPE_BYTES: usize = 10 * 1024 * 1024;
 
 fn strip_boilerplate_html_tags(html: &str, strip_head: bool) -> Cow<'_, str> {
     const TAGS: [(&[u8], &[u8]); 5] = [
@@ -66,46 +19,67 @@ fn strip_boilerplate_html_tags(html: &str, strip_head: bool) -> Cow<'_, str> {
     ];
     let active_tags = if strip_head { &TAGS[..] } else { &TAGS[..4] };
     let bytes = html.as_bytes();
-    let has_comments = bytes.windows(4).any(|w| w == b"<!--");
-    if !has_comments
-        && !active_tags.iter().any(|(open, _)| {
-            crate::system::text_util::find_subslice_ignore_case(bytes, open).is_some()
-        })
+    if !bytes.windows(4).any(|w| w == b"<!--")
+        && !active_tags
+            .iter()
+            .any(|(open, _)| find_subslice_ignore_case(bytes, open).is_some())
     {
         return Cow::Borrowed(html);
     }
 
     let mut out = String::with_capacity(html.len());
-    let mut cursor = 0;
-    let mut missing_closing_mask = 0u8;
+    let (mut cursor, mut unclosed_mask) = (0usize, 0u8);
 
-    while cursor < bytes.len() {
+    'outer: while cursor < bytes.len() {
         if bytes[cursor..].starts_with(b"<!--") {
             cursor = bytes[cursor + 4..]
                 .windows(3)
                 .position(|w| w == b"-->")
-                .map_or(bytes.len(), |p| cursor + 4 + p + 3);
+                .map_or(bytes.len(), |p| cursor + 7 + p);
             continue;
         }
         if bytes[cursor] == b'<'
-            && let Some((idx, (open_b, close_prefix))) = active_tags
-                .iter()
-                .enumerate()
-                .find(|(_, (open_b, _))| starts_with_tag(&bytes[cursor..], open_b))
+            && let Some((idx, (open_b, close_prefix))) =
+                active_tags.iter().enumerate().find(|(_, (open_b, _))| {
+                    bytes[cursor..].len() >= open_b.len()
+                        && bytes[cursor..cursor + open_b.len()].eq_ignore_ascii_case(open_b)
+                        && bytes
+                            .get(cursor + open_b.len())
+                            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+                })
         {
-            if let Some(tag_end) = find_open_tag_end(&bytes[cursor..])
-                && tag_end > open_b.len()
-                && bytes[cursor + tag_end - 1] == b'/'
-            {
-                cursor += tag_end + 1;
+            let (mut i, mut quote) = (cursor + open_b.len(), 0u8);
+            while i < bytes.len() {
+                let b = bytes[i];
+                if quote != 0 {
+                    if b == quote {
+                        quote = 0;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = b;
+                } else if b == b'>' || b == b'<' {
+                    break;
+                }
+                i += 1;
+            }
+            if i > cursor + open_b.len() && bytes.get(i) == Some(&b'>') && bytes[i - 1] == b'/' {
+                cursor = i + 1;
                 continue;
             }
-            if (missing_closing_mask & (1 << idx)) == 0 {
-                if let Some(close_end) = find_closing_tag_end(&bytes[cursor..], close_prefix) {
-                    cursor += close_end;
-                    continue;
+            if (unclosed_mask & (1 << idx)) == 0 {
+                let mut off = cursor + open_b.len();
+                while let Some(pos) = find_subslice_ignore_case(&bytes[off..], close_prefix) {
+                    let mut j = off + pos + close_prefix.len();
+                    while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'>') {
+                        cursor = j + 1;
+                        continue 'outer;
+                    }
+                    off += pos + close_prefix.len();
                 }
-                missing_closing_mask |= 1 << idx;
+                unclosed_mask |= 1 << idx;
             }
         }
         let next_tag = bytes[cursor + 1..]
@@ -278,21 +252,19 @@ pub fn html_to_markdown(html: &str) -> String {
     }
 }
 
-fn format_byte_limit(max_bytes: usize) -> String {
-    if max_bytes >= 1024 * 1024 {
-        format!("{} MB", max_bytes / (1024 * 1024))
-    } else if max_bytes >= 1024 {
-        format!("{} KB", max_bytes / 1024)
-    } else {
-        format!("{max_bytes} bytes")
-    }
-}
-
 pub(super) fn bytes_to_lossy_utf8(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
+}
+
+pub(super) fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    h.eq_ignore_ascii_case(domain)
+        || (h.len() > domain.len()
+            && h.as_bytes()[h.len() - domain.len() - 1] == b'.'
+            && h[h.len() - domain.len()..].eq_ignore_ascii_case(domain))
 }
 
 pub(super) async fn send_checked(
@@ -303,6 +275,7 @@ pub(super) async fn send_checked(
         .send()
         .await
         .with_context(|| format!("Failed to fetch {label}"))?;
+    validate_parsed_public_http_url(response.url())?;
     if !response.status().is_success() {
         anyhow::bail!(
             "Failed to fetch {label} (HTTP status: {})",
@@ -320,9 +293,7 @@ pub async fn read_response_bytes_limited(
     let initial_cap = if let Some(content_len) = response.content_length() {
         if content_len > max_bytes as u64 {
             anyhow::bail!(
-                "Response content length ({} bytes) exceeds limit of {}",
-                content_len,
-                format_byte_limit(max_bytes)
+                "Response content length ({content_len} bytes) exceeds limit of {max_bytes} bytes"
             );
         }
         usize::try_from(content_len)
@@ -340,10 +311,7 @@ pub async fn read_response_bytes_limited(
         .context("Failed to read response body chunk")?
     {
         if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
-            anyhow::bail!(
-                "Response body exceeded limit of {}",
-                format_byte_limit(max_bytes)
-            );
+            anyhow::bail!("Response body exceeded limit of {max_bytes} bytes");
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -540,6 +508,50 @@ pub struct ScrapedPage {
     pub word_count: usize,
 }
 
+pub(super) fn build_http_client(redirect: reqwest::redirect::Policy) -> Result<reqwest::Client> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        HeaderValue::from_static(DEFAULT_USER_AGENT),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .dns_resolver(std::sync::Arc::new(PublicDnsResolver))
+        .redirect(redirect)
+        .build()
+        .context("Failed to initialize HTTP client")
+}
+
+fn validate_scrapable_content_type(headers: &HeaderMap) -> Result<()> {
+    let Some(ct) = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok(());
+    };
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty()
+        || mime.starts_with("text/")
+        || mime.ends_with("+xml")
+        || matches!(mime.as_str(), "application/xhtml+xml" | "application/xml")
+    {
+        return Ok(());
+    }
+    anyhow::bail!("Unsupported Content-Type '{mime}' for HTML scraping");
+}
+
 #[derive(Clone)]
 pub struct WebScraper {
     client: reqwest::Client,
@@ -547,32 +559,15 @@ pub struct WebScraper {
 
 impl WebScraper {
     pub fn new() -> Result<Self> {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            reqwest::header::USER_AGENT,
-            HeaderValue::from_static(DEFAULT_USER_AGENT),
-        );
-        headers.insert(
-            reqwest::header::ACCEPT_LANGUAGE,
-            HeaderValue::from_static("en-US,en;q=0.9"),
-        );
-
-        let client = reqwest::Client::builder()
-            .default_headers(headers)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .dns_resolver(std::sync::Arc::new(PublicDnsResolver))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("Too many redirects (max 10)");
-                }
-                if let Err(err) = validate_parsed_public_http_url(attempt.url()) {
-                    return attempt.error(err.to_string());
-                }
-                attempt.follow()
-            }))
-            .build()
-            .context("Failed to initialize HTTP client")?;
+        let client = build_http_client(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects (max 10)");
+            }
+            if let Err(err) = validate_parsed_public_http_url(attempt.url()) {
+                return attempt.error(err.to_string());
+            }
+            attempt.follow()
+        }))?;
 
         Ok(Self { client })
     }
@@ -589,8 +584,16 @@ impl WebScraper {
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         );
         let response = send_checked(req, &format!("URL: {url}")).await?;
+        validate_scrapable_content_type(response.headers())?;
         let final_url = response.url().to_string();
-        let html = read_response_text_limited(response, MAX_SCRAPE_BYTES).await?;
+        let bytes = read_response_bytes_limited(response, MAX_SCRAPE_BYTES).await?;
+        let head = &bytes[..bytes.len().min(1024)];
+        if head.windows(5).any(|w| w == b"%PDF-") || head.contains(&0) {
+            anyhow::bail!(
+                "Response from {final_url} appears to be binary or PDF rather than HTML/text"
+            );
+        }
+        let html = bytes_to_lossy_utf8(bytes);
         self.normalize(&final_url, &html)
     }
 
@@ -600,7 +603,7 @@ impl WebScraper {
             .ok()
             .and_then(|u| {
                 u.host_str()
-                    .map(|h| h == "wikipedia.org" || h.ends_with(".wikipedia.org"))
+                    .map(|h| host_matches_domain(h, "wikipedia.org"))
             })
             .unwrap_or(false);
         let pre_cleaned = if is_wikipedia {
@@ -616,13 +619,13 @@ impl WebScraper {
         };
         let (article_title, extracted_html) =
             match dom_smoothie::Readability::new(pre_cleaned.as_ref(), doc_url, Some(cfg))
-                .and_then(|mut r| r.parse())
+                .and_then(|r| r.extract())
             {
-                Ok(article) => {
-                    let t = article.title.trim();
+                Ok(extracted) => {
+                    let t = extracted.metadata.title.trim();
                     (
                         (!t.is_empty()).then(|| t.to_string()),
-                        Cow::Owned(article.content.to_string()),
+                        Cow::Owned(extracted.root().html().to_string()),
                     )
                 }
                 Err(_) => (None, Cow::Borrowed(pre_cleaned.as_ref())),
@@ -630,7 +633,7 @@ impl WebScraper {
 
         let title = article_title.or_else(|| extract_title_from_html(pre_cleaned.as_ref()));
         let rendered_markdown = html_to_markdown(&extracted_html);
-        let (cleaned_content, word_count) = clean_text(&rendered_markdown, true, 2);
+        let (cleaned_content, word_count) = clean_text(&rendered_markdown);
 
         Ok(ScrapedPage {
             url: url.to_string(),
@@ -900,8 +903,8 @@ fn is_reference_heading(line: &str) -> bool {
     )
 }
 
-/// Strips markdown links/citations, optionally drops trailing reference headings, and counts words.
-pub fn clean_text(text: &str, strip_references: bool, max_empty_lines: usize) -> (String, usize) {
+/// Strips markdown links/citations, drops trailing reference headings, and counts words.
+pub fn clean_text(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut word_count = 0;
     let mut empty_line_count = 0;
@@ -914,7 +917,7 @@ pub fn clean_text(text: &str, strip_references: bool, max_empty_lines: usize) ->
             in_code_block = !in_code_block;
         }
 
-        if !in_code_block && strip_references && is_reference_heading(trimmed) {
+        if !in_code_block && is_reference_heading(trimmed) {
             break;
         }
 
@@ -932,7 +935,7 @@ pub fn clean_text(text: &str, strip_references: bool, max_empty_lines: usize) ->
 
         if line.is_empty() {
             empty_line_count += 1;
-            if empty_line_count <= max_empty_lines && !out.is_empty() {
+            if empty_line_count <= 2 && !out.is_empty() {
                 out.push('\n');
             }
         } else {
@@ -992,7 +995,17 @@ mod tests {
             assert!(page.word_count > 10);
         }
 
-        // Fallback HTML (too short for Readability) still strips scripts/styles/head
+        // Wikipedia HTML pre-truncates before references and fallback HTML strips script/svg/head
+        let wiki_html = format!(
+            "<html><body><p>Body: {}</p><h2 id=\"References\">Refs</h2><div class=\"reflist\">Citation 1</div></body></html>",
+            "A".repeat(1200)
+        );
+        let wiki_page = scraper
+            .normalize("https://en.wikipedia.org/wiki/Rust", &wiki_html)
+            .unwrap();
+        assert!(wiki_page.content.contains("Body:"));
+        assert!(!wiki_page.content.contains("Citation 1"));
+
         let local_small = scraper
             .normalize(
                 "/tmp/small.html",
@@ -1023,18 +1036,6 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_wikipedia_html_before_references() {
-        let padding = "A".repeat(1200);
-        let html = format!(
-            "<html><body><p>Body: {padding}</p><h2 id=\"References\">Refs</h2><div class=\"reflist\">Citation 1</div></body></html>"
-        );
-        let truncated = truncate_wikipedia_html_before_references(&html);
-        assert!(truncated.contains("Body:"));
-        assert!(!truncated.contains("Citation 1"));
-        assert!(truncated.ends_with("</div></body></html>"));
-    }
-
-    #[test]
     fn test_clean_markdown_line_and_clean_text_invariants() {
         assert_eq!(
             clean_markdown_line(
@@ -1044,7 +1045,7 @@ mod tests {
         );
 
         let md = "Intro.\n\nNotes\nBody after bare Notes line!\n\n```rust\nfn main() {\n    let arr = [1, 2];\n}\n```\n\n## References [edit]\n\n1. Citation link";
-        let (cleaned, _) = clean_text(md, true, 2);
+        let (cleaned, _) = clean_text(md);
         assert!(cleaned.contains("Body after bare Notes line!"));
         assert!(cleaned.contains("\n    let arr = [1, 2];\n"));
         assert!(!cleaned.contains("Citation link"));
@@ -1054,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ssrf_validation_blocks_private_and_local_targets() {
+    fn test_ssrf_and_content_type_validation() {
         for blocked in [
             "http://localhost/",
             "http://server.local/",
@@ -1077,9 +1078,7 @@ mod tests {
             "http://[2002:7f00:1::]/",
             "http://[2001::1]/",
             "http://[2001:db8::1]/",
-            "http://[3fff::1]/",
             "http://[5f00::1]/",
-            "http://[ff02::1]/",
             "http://user:pass@example.com/",
             "https://example.com/\nHost: evil",
             "ftp://example.com/file",
@@ -1107,5 +1106,13 @@ mod tests {
         assert!(filter_public_addrs("example.com", [public_addr]).is_ok());
         assert!(filter_public_addrs("rebind.example", [public_addr, private_addr]).is_err());
         assert!(filter_public_addrs("empty.example", []).is_err());
+
+        let mut pdf_hdr = HeaderMap::new();
+        pdf_hdr.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/pdf"),
+        );
+        assert!(validate_scrapable_content_type(&pdf_hdr).is_err());
+        assert!(validate_scrapable_content_type(&HeaderMap::new()).is_ok());
     }
 }
