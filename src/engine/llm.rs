@@ -65,27 +65,27 @@ struct OllamaShow {
 
 impl OllamaShow {
     fn extract_context_length(&self) -> Option<usize> {
-        let param_ctx = self.parameters.as_deref().and_then(|params| {
-            params.lines().find_map(|line| {
-                line.trim_start()
-                    .strip_prefix("num_ctx")
-                    .and_then(|rest| rest.trim().parse::<usize>().ok())
-                    .filter(|&v| v > 0)
-            })
-        });
-        param_ctx.or_else(|| {
-            self.model_info.as_ref().and_then(|map| {
-                map.iter().find_map(|(k, v)| {
-                    (k == "context_length" || k.ends_with(".context_length"))
-                        .then(|| {
-                            v.as_u64()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .filter(|&n| n > 0)
-                        })
-                        .flatten()
+        self.parameters
+            .as_deref()
+            .and_then(|p| {
+                p.lines().find_map(|l| {
+                    l.trim_start()
+                        .strip_prefix("num_ctx")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&v| v > 0)
                 })
             })
-        })
+            .or_else(|| {
+                self.model_info.as_ref()?.iter().find_map(|(k, v)| {
+                    if k == "context_length" || k.ends_with(".context_length") {
+                        usize::try_from(v.as_u64()?).ok().filter(|&n| n > 0)
+                    } else {
+                        None
+                    }
+                })
+            })
     }
 }
 
@@ -322,20 +322,19 @@ impl LlmClient {
                 crate::system::text_util::url_encode(&self.model)
             )
         });
-        for path in model_path
-            .as_deref()
-            .into_iter()
-            .chain(std::iter::once("/props"))
-        {
+        let props_ctx = |p: &LlamaProps| {
+            p.default_generation_settings
+                .as_ref()?
+                .n_ctx
+                .filter(|&n| n > 0)
+        };
+        for path in model_path.as_deref().into_iter().chain(["/props"]) {
             let (status, res) = self
                 .fetch_root::<LlamaProps, _>(path, |c, u| {
                     c.get(u).timeout(Duration::from_millis(1500))
                 })
                 .await;
-            let has_ctx = res
-                .as_ref()
-                .and_then(|p| p.default_generation_settings.as_ref()?.n_ctx)
-                .is_some_and(|n| n > 0);
+            let has_ctx = res.as_ref().and_then(props_ctx).is_some();
             if res.is_some() {
                 props = res;
             }
@@ -346,14 +345,12 @@ impl LlmClient {
 
         if let Some(props_val) = props {
             caps.backend_kind = "llama.cpp".to_string();
-            if let Some(n_ctx) = props_val
-                .default_generation_settings
-                .and_then(|s| s.n_ctx)
-                .filter(|&v| v > 0)
-            {
-                caps.n_ctx = clamp_context_window(n_ctx);
-            } else if let Some(ctx) = self.lookup_model_ctx().await {
-                caps.n_ctx = clamp_context_window(ctx);
+            let ctx = match props_ctx(&props_val) {
+                Some(n) => Some(n),
+                None => self.lookup_model_ctx().await,
+            };
+            if let Some(n) = ctx {
+                caps.n_ctx = clamp_context_window(n);
             }
             return caps;
         }
@@ -769,14 +766,10 @@ impl LlmClient {
         if let Some(err) = state_ref.upstream_error.take() {
             anyhow::bail!("LLM stream returned error: {err}");
         }
-        if !state_ref.saw_done
-            && !state_ref.saw_finish_reason
-            && state_ref.content_buf.is_empty()
-            && state_ref.reasoning_buf.is_empty()
-        {
-            anyhow::bail!("LLM SSE stream ended unexpectedly without output or [DONE]");
-        }
         if !state_ref.saw_done && !state_ref.saw_finish_reason {
+            if state_ref.content_buf.is_empty() && state_ref.reasoning_buf.is_empty() {
+                anyhow::bail!("LLM SSE stream ended unexpectedly without output or [DONE]");
+            }
             state_ref.truncated = true;
         }
 
@@ -1139,22 +1132,11 @@ mod tests {
 
         let suggested = f(StatusCode::BAD_REQUEST, nf, "gemma-2", Some(&sim));
         assert!(suggested.contains("Did you mean 'gemma-2-9b-it'?") && !suggested.contains('\x1b'));
-        assert!(
-            f(StatusCode::BAD_REQUEST, nf, "gemma-4", Some(&[][..]))
-                .contains("No models are currently loaded")
-        );
-        assert!(
-            f(StatusCode::TEMPORARY_REDIRECT, "", "m", None).contains("redirects are disabled")
-        );
-        assert!(
-            f(
-                StatusCode::BAD_REQUEST,
-                "exceeds the available context size",
-                "m",
-                None
-            )
-            .contains("--context-window")
-        );
+        let empty = &[][..];
+        assert!(f(StatusCode::BAD_REQUEST, nf, "gemma-4", Some(empty)).contains("No models"));
+        assert!(f(StatusCode::TEMPORARY_REDIRECT, "", "m", None).contains("redirects"));
+        let ctx = "exceeds the available context size";
+        assert!(f(StatusCode::BAD_REQUEST, ctx, "m", None).contains("--context-window"));
         assert!(!LlmClient::is_model_not_found_error(
             StatusCode::TOO_MANY_REQUESTS,
             Some("Rate limit"),
@@ -1199,21 +1181,24 @@ mod tests {
 
     #[test]
     fn test_feed_sse_chunk_framing_and_bounds() {
-        let pb = crate::ui::ProgressBar::hidden();
-        let mut st = SseStreamState::default();
-        let (mut buf, mut tot) = (Vec::new(), 0usize);
-        let f = |s: &mut _, b: &mut _, t: &mut _, c| {
-            feed_sse_chunk(s, b, t, c, &pb, "", StreamMode::Buffered)
-        };
-
-        let p1 = br#"data: {"choices":[{"delta":{"content":"Hi"#;
-        assert!(!f(&mut st, &mut buf, &mut tot, p1).unwrap());
-        assert!(f(&mut st, &mut buf, &mut tot, b"\"}}]}\ndata: [DONE]\n").unwrap());
+        fn feed(
+            st: &mut SseStreamState,
+            buf: &mut Vec<u8>,
+            tot: &mut usize,
+            c: &[u8],
+        ) -> Result<bool> {
+            let pb = crate::ui::ProgressBar::hidden();
+            feed_sse_chunk(st, buf, tot, c, &pb, "", StreamMode::Buffered)
+        }
+        let (mut st, mut buf, mut tot) = (SseStreamState::default(), Vec::new(), 0usize);
+        let part1 = br#"data: {"choices":[{"delta":{"content":"Hi"#;
+        assert!(!feed(&mut st, &mut buf, &mut tot, part1).unwrap());
+        assert!(feed(&mut st, &mut buf, &mut tot, b"\"}}]}\ndata: [DONE]\n").unwrap());
         assert!(st.saw_done && st.content_buf == "Hi");
 
         let huge = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
         assert!(
-            f(
+            feed(
                 &mut SseStreamState::default(),
                 &mut Vec::new(),
                 &mut 0,
@@ -1221,10 +1206,9 @@ mod tests {
             )
             .is_err()
         );
-
         let mut cap = MAX_SSE_STREAM_BYTES;
         assert!(
-            f(
+            feed(
                 &mut SseStreamState::default(),
                 &mut Vec::new(),
                 &mut cap,
@@ -1237,51 +1221,43 @@ mod tests {
     #[tokio::test]
     async fn test_llm_http_sse_eof_missing_ct_and_fallback() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        async fn call(c: &LlmClient) -> Result<LlmOutput> {
-            c.complete_streaming("", "hi", "", "", StreamMode::Buffered)
-                .await
-        }
-
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
             return;
         };
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            for response in [
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\n\n",
-                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Bad request\"}}",
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            for (hdr, body) in [
+                ("Content-Type: text/event-stream\r\n", ": ping\n\n"),
+                ("", r#"{"error":{"message":"Bad request"}}"#),
+                (
+                    "Content-Type: text/event-stream\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
             ] {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.read(&mut [0u8; 1024]);
-                    let _ = stream.write_all(response.as_bytes());
+                    let resp = format!("HTTP/1.1 200 OK\r\n{hdr}Connection: close\r\n\r\n{body}");
+                    let _ = stream.write_all(resp.as_bytes());
                 }
             }
         });
 
         let direct = LlmClient::new(&format!("http://127.0.0.1:{port}/v1"), "m", "", 256).unwrap();
-        assert!(
-            call(&direct)
+        for needle in ["without output or [DONE]", "Bad request"] {
+            let err = direct
+                .complete_streaming("", "hi", "", "", StreamMode::Buffered)
                 .await
                 .err()
-                .unwrap()
-                .to_string()
-                .contains("without output or [DONE]")
-        );
-        assert!(
-            call(&direct)
-                .await
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("Bad request")
-        );
+                .unwrap();
+            assert!(err.to_string().contains(needle), "{err}");
+        }
 
-        let localhost =
-            LlmClient::new(&format!("http://localhost:{port}/v1"), "m", "", 256).unwrap();
-        assert_eq!(call(&localhost).await.unwrap().content, "ok");
+        let local = LlmClient::new(&format!("http://localhost:{port}/v1"), "m", "", 256).unwrap();
+        let out = local
+            .complete_streaming("", "hi", "", "", StreamMode::Buffered)
+            .await
+            .unwrap();
+        assert_eq!(out.content, "ok");
         let _ = server.join();
     }
 }

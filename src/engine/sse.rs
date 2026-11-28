@@ -335,6 +335,14 @@ impl SseStreamState {
         false
     }
 
+    fn hold_trailing_tag<'a>(&mut self, rest: &'a str, tag: &str) -> &'a str {
+        let hold = trailing_tag_prefix(rest, tag);
+        if hold > 0 {
+            self.pending_tag.push_str(&rest[rest.len() - hold..]);
+        }
+        &rest[..rest.len() - hold]
+    }
+
     fn process_content_delta(
         &mut self,
         delta_text: &str,
@@ -371,11 +379,7 @@ impl SseStreamState {
                     offset += end_idx + 8;
                     continue;
                 }
-                let hold = trailing_tag_prefix(rest, "</think>");
-                let emit = &rest[..rest.len() - hold];
-                if hold > 0 {
-                    self.pending_tag.push_str(&rest[rest.len() - hold..]);
-                }
+                let emit = self.hold_trailing_tag(rest, "</think>");
                 if !emit.is_empty() && self.append_reasoning_delta(emit, true, pb) {
                     return true;
                 }
@@ -402,11 +406,7 @@ impl SseStreamState {
                     offset += tag_idx + 7;
                     continue;
                 }
-                let hold = trailing_tag_prefix(rest, "<think>");
-                let emit = &rest[..rest.len() - hold];
-                if hold > 0 {
-                    self.pending_tag.push_str(&rest[rest.len() - hold..]);
-                }
+                let emit = self.hold_trailing_tag(rest, "<think>");
                 if !emit.is_empty() && self.try_append_content_delta(emit, pb, spinner_label, mode)
                 {
                     return true;
@@ -670,6 +670,8 @@ mod tests {
     fn test_sse_stream_lifecycle_leading_ws_think_error_and_ping_cap() {
         let mut state = SseStreamState::default();
         let pb = crate::ui::ProgressBar::hidden();
+        let feed =
+            |st: &mut SseStreamState, b: &[u8]| st.process_line(b, &pb, "T", StreamMode::Buffered);
 
         // Leading whitespace before `<think>` must NOT disable think-tag detection
         for line in [
@@ -680,11 +682,11 @@ mod tests {
             br#"data: {"choices":[{"delta":{"content":"World!"}}]}"#,
             br#"data: {"choices":[{"finish_reason":"length","delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}"#,
         ] {
-            assert!(!state.process_line(line, &pb, "T", StreamMode::Buffered));
+            assert!(!feed(&mut state, line));
         }
-        assert!(state.process_line(b"data: [DONE]", &pb, "T", StreamMode::Buffered));
-        assert!(!state.process_line(b": ping", &pb, "T", StreamMode::Buffered));
-        assert!(!state.process_line(b"data: {bad json", &pb, "T", StreamMode::Buffered));
+        assert!(feed(&mut state, b"data: [DONE]"));
+        assert!(!feed(&mut state, b": ping"));
+        assert!(!feed(&mut state, b"data: {bad json"));
 
         state.finish_stream(&pb, "T", StreamMode::Buffered);
         assert_eq!(state.reasoning_buf, "Step 1 & done");
@@ -693,31 +695,27 @@ mod tests {
 
         // `<think>` appearing after visible content in the same delta stays literal content
         let mut mid = SseStreamState::default();
-        assert!(!mid.process_line(
-            br#"data: {"choices":[{"delta":{"content":"Say <think>x</think>"}}]}"#,
-            &pb,
-            "T",
-            StreamMode::Buffered
+        assert!(!feed(
+            &mut mid,
+            br#"data: {"choices":[{"delta":{"content":"Say <think>x</think>"}}]}"#
         ));
         mid.finish_stream(&pb, "T", StreamMode::Buffered);
         assert_eq!(mid.content_buf, "Say <think>x</think>");
         assert!(mid.reasoning_buf.is_empty());
 
         let mut err_state = SseStreamState::default();
-        assert!(err_state.process_line(
-            br#"data: {"error":{"message":"Context full"}}"#,
-            &pb,
-            "T",
-            StreamMode::Buffered
+        assert!(feed(
+            &mut err_state,
+            br#"data: {"error":{"message":"Context full"}}"#
         ));
         assert_eq!(err_state.upstream_error.as_deref(), Some("Context full"));
 
         // Infinite ping flood stops at MAX_SSE_IGNORED_LINES
         let mut ping_state = SseStreamState::default();
         for _ in 0..MAX_SSE_IGNORED_LINES {
-            assert!(!ping_state.process_line(b": ping", &pb, "T", StreamMode::Buffered));
+            assert!(!feed(&mut ping_state, b": ping"));
         }
-        assert!(ping_state.process_line(b": ping", &pb, "T", StreamMode::Buffered));
+        assert!(feed(&mut ping_state, b": ping"));
         assert!(ping_state.upstream_error.is_some());
     }
 

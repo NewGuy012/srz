@@ -248,15 +248,11 @@ struct Segment<'a> {
 }
 
 fn parse_heading_level(raw_line: &str) -> Option<u8> {
-    if raw_line.starts_with('\t') {
-        return None;
-    }
-    let spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
-    if spaces >= 4 {
+    if raw_line.starts_with('\t') || raw_line.starts_with("    ") {
         return None;
     }
 
-    let mut line = raw_line[spaces..].trim_end();
+    let mut line = raw_line.trim_start_matches(' ').trim_end();
     if let Some(rest) = line.strip_prefix('[')
         && let Some((ts, after)) = rest.split_once(']')
         && !ts.is_empty()
@@ -664,40 +660,37 @@ mod tests {
         assert_eq!(parse_heading_level("[1] ## Footnote"), None);
 
         let doc = "# Real H1\n\n```py\n# fake comment\n```\n\n    ```bash\n\n## Real H2 After Indented Backticks";
-        let segs = parse_document_segments(doc, 256, TokenizerKind::Cl100k);
-        let headings: Vec<&str> = segs
-            .iter()
+        let headings: Vec<&str> = parse_document_segments(doc, 256, TokenizerKind::Cl100k)
+            .into_iter()
             .filter(|s| s.heading_level.is_some())
             .map(|s| s.text)
             .collect();
         assert_eq!(
             headings,
-            vec!["# Real H1", "## Real H2 After Indented Backticks"]
+            ["# Real H1", "## Real H2 After Indented Backticks"]
         );
     }
 
     #[test]
     fn test_compress_skeleton_salient_findings_and_timestamps() {
         let mut parts = vec![
-            "# Systems Report".to_string(),
-            "Opening summary introducing distributed database storage latency.".to_string(),
-            "[00:00] ## Architecture".to_string(),
+            "# Systems Report".into(),
+            "Opening summary introducing distributed database storage latency.".into(),
+            "[00:00] ## Architecture".into(),
         ];
         parts
             .extend((0..15).map(|i| {
                 format!("Administrative catering update {i}: parking permits and desks.")
             }));
-        parts.push("[05:12] ## Benchmarks".to_string());
-        parts.push("Core finding: distributed database storage latency dropped by 47 percent across replication clusters.".to_string());
+        parts.push("[05:12] ## Benchmarks".into());
+        parts.push("Core finding: distributed database storage latency dropped by 47 percent across replication clusters.".into());
         parts.extend(
             (0..15).map(|i| {
                 format!("Quarterly travel reimbursement memo {i}: hotel shuttle schedules.")
             }),
         );
-        parts.push("## Conclusion".to_string());
-        parts.push(
-            "In conclusion, distributed database replication met latency targets.".to_string(),
-        );
+        parts.push("## Conclusion".into());
+        parts.push("In conclusion, distributed database replication met latency targets.".into());
 
         let doc = parts.join("\n\n");
         let compressed = compress_document_stratified(&doc, 110, TokenizerKind::Cl100k);
