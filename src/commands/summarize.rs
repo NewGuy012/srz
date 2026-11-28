@@ -937,6 +937,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_openlibrary_work_url_validation() {
+        assert_eq!(
+            openlibrary_work_url("/works/OL45804W").as_deref(),
+            Some("https://openlibrary.org/works/OL45804W")
+        );
+        for bad in [
+            "authors/OL1A",
+            "works/",
+            "works/../etc/passwd",
+            "works/OL1?x=1",
+            "works/OL1#frag",
+            "works/OL1 two",
+        ] {
+            assert_eq!(openlibrary_work_url(bad), None, "{bad}");
+        }
+    }
+
     #[tokio::test]
     async fn test_fetch_url_content_blocks_private_remote_pdf() {
         let tmp = crate::fs_util::tempdir().unwrap();

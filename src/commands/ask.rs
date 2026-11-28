@@ -682,6 +682,12 @@ struct AskSessionContext<'a> {
     single_turn_paging: Option<PagingMode>,
 }
 
+impl AskSessionContext<'_> {
+    fn initial_context<'b>(&'b self, turn_context: &'b str) -> &'b str {
+        self.first_turn_context.as_deref().unwrap_or(turn_context)
+    }
+}
+
 async fn record_and_ask_turn(
     ctx: &mut AskSessionContext<'_>,
     history: &mut Vec<(String, String)>,
@@ -696,7 +702,7 @@ async fn record_and_ask_turn(
         ctx.doc_budget,
         llm.tokenizer_kind(),
     );
-    let initial_context = ctx.first_turn_context.as_deref().unwrap_or(&turn_context);
+    let initial_context = ctx.initial_context(&turn_context);
     let (ans, turn_toks) = ask_turn(
         ctx,
         initial_context,
@@ -762,6 +768,31 @@ mod tests {
             diff_ctx[3].content.starts_with("Ctx2")
                 && diff_ctx[3].content.ends_with("Question: Q2")
         );
+
+        // Simulated `ask -i` (question=None): turn 1 initializes first_turn_context for turn 2.
+        let args = <Cli as clap::Parser>::parse_from(["srz", "stats"]);
+        let mut ctx = AskSessionContext {
+            title: "Doc",
+            safe_title: "Doc",
+            content: "Body",
+            first_turn_context: None,
+            doc_budget: 1000,
+            chat_id: None,
+            db: None,
+            args: &args,
+            single_turn_paging: None,
+        };
+        assert_eq!(ctx.initial_context("Turn1Ctx"), "Turn1Ctx");
+        ctx.first_turn_context = Some("Turn1Ctx".to_string());
+        let turn2 = build_chat_messages(
+            ctx.initial_context("Turn2Ctx"),
+            "Turn2Ctx",
+            &history,
+            "Q2",
+            &mut first,
+            &mut last,
+        );
+        assert_eq!(turn2[1].content, "Turn1Ctx\n\nQuestion: Q1");
     }
 
     #[tokio::test]
@@ -801,7 +832,6 @@ mod tests {
         assert_eq!(title, "notes.txt");
         assert_eq!(content, "Cached full document body.");
 
-        // Explicit AskSource routing: Document, missing Document, LibraryId, LibraryQuery, Latest
         let args = <Cli as clap::Parser>::parse_from(["srz", "stats"]);
         let (doc_title, doc_content, doc_type, _) = resolve_document_context(
             &AskSource::Document(file_path.clone()),
@@ -812,10 +842,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(doc_title, "notes.txt");
-        assert_eq!(doc_content, "Cached full document body.");
-        assert_eq!(doc_type, "file");
-
+        assert_eq!(
+            (doc_title.as_str(), doc_content.as_str(), doc_type.as_str()),
+            ("notes.txt", "Cached full document body.", "file")
+        );
         assert!(
             resolve_document_context(
                 &AskSource::Document(tmp.path().join("missing.txt")),
@@ -850,36 +880,47 @@ mod tests {
         .unwrap();
         let news_id = db.get_latest_summary().unwrap().unwrap().meta.id;
 
-        let (lib_title, lib_content, lib_type, _) = resolve_document_context(
-            &AskSource::LibraryId(news_id),
-            &scraper,
-            &cache,
-            &args,
-            Some(&db),
-        )
-        .await
-        .unwrap();
-        assert_eq!(lib_title, "News: rust");
-        assert_eq!(lib_content, "Rust 2024 news briefing summary.");
-        assert_eq!(lib_type, "news");
+        for source in [
+            AskSource::LibraryId(news_id),
+            AskSource::LibraryQuery("rust".to_string()),
+            AskSource::Latest,
+        ] {
+            let (title, content, target_type, _) =
+                resolve_document_context(&source, &scraper, &cache, &args, Some(&db))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (title.as_str(), content.as_str(), target_type.as_str()),
+                ("News: rust", "Rust 2024 news briefing summary.", "news")
+            );
+        }
 
-        let (q_title, q_content, _, _) = resolve_document_context(
-            &AskSource::LibraryQuery("rust".to_string()),
-            &scraper,
-            &cache,
-            &args,
-            Some(&db),
-        )
-        .await
-        .unwrap();
-        assert_eq!(q_title, "News: rust");
-        assert_eq!(q_content, "Rust 2024 news briefing summary.");
-
-        let (latest_title, latest_content, _, _) =
-            resolve_document_context(&AskSource::Latest, &scraper, &cache, &args, Some(&db))
-                .await
-                .unwrap();
-        assert_eq!(latest_title, "News: rust");
-        assert_eq!(latest_content, "Rust 2024 news briefing summary.");
+        let make_session = |title: &str, url: Option<&str>| crate::db::ChatSession {
+            id: 1,
+            title: title.to_string(),
+            target_type: "web".to_string(),
+            target_url: url.map(str::to_string),
+            model: "gemma-4".to_string(),
+            message_count: 0,
+            last_question: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            messages: Vec::new(),
+        };
+        // Overlapping words ("Rust Async Guide" vs "News: rust") must not false-match another summary.
+        assert_eq!(
+            find_session_fallback_summary(
+                &db,
+                &make_session("Rust Async Guide", Some("https://example.com/async")),
+            ),
+            "Rust Async Guide"
+        );
+        assert_eq!(
+            find_session_fallback_summary(
+                &db,
+                &make_session("News: rust", Some("https://news.google.com/search?q=rust")),
+            ),
+            "Rust 2024 news briefing summary."
+        );
     }
 }
