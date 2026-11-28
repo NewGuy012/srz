@@ -121,7 +121,11 @@ const SHARED_THEME_CSS: &str = r#"    :root {
         --card-hover: #1e2229;
       }
     }
-    * { box-sizing: border-box; }"#;
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }"#;
 
 fn render_html_page(title: &str, csp: &str, extra_css: &str, body_html: &str) -> String {
     format!(
@@ -167,11 +171,7 @@ pub(crate) fn render_html_document_with_reasoning(
         _ => String::new(),
     };
 
-    const DOC_CSS: &str = r#"    body {
-      margin: 0; padding: 3rem 1.25rem 5rem; background: var(--bg); color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      line-height: 1.72; font-size: 1.05rem; -webkit-font-smoothing: antialiased;
-    }
+    const DOC_CSS: &str = r#"    body { padding: 3rem 1.25rem 5rem; line-height: 1.72; font-size: 1.05rem; -webkit-font-smoothing: antialiased; }
     main {
       max-width: 760px; margin: 0 auto; background: var(--surface); padding: 2.75rem 3.25rem;
       border-radius: 14px; border: 1px solid var(--border); box-shadow: 0 8px 30px rgba(0, 0, 0, 0.06);
@@ -305,7 +305,9 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
                 .tokens_per_second
                 .map(|s| format!("{s:.1} tok/s"))
                 .unwrap_or_else(|| "-".to_string());
-            let time_str = format!("{:.1}s", entry.duration_ms as f64 / 1000.0);
+            let time_str = super::terminal::format_duration_short(
+                std::time::Duration::from_millis(entry.duration_ms),
+            );
             let search_data = format!(
                 "{} {} {} {}",
                 entry.title,
@@ -357,11 +359,7 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
         );
     }
 
-    const INDEX_CSS: &str = r#"    body {
-      margin: 0; padding: 2.5rem 1.25rem 5rem; background: var(--bg); color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      line-height: 1.6;
-    }
+    const INDEX_CSS: &str = r#"    body { padding: 2.5rem 1.25rem 5rem; line-height: 1.6; }
     .container { max-width: 900px; margin: 0 auto; }
     header.hero { margin-bottom: 2rem; }
     header.hero h1 { font-size: 2.2rem; margin: 0 0 0.5rem; letter-spacing: -0.02em; }

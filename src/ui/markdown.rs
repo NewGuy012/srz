@@ -70,15 +70,15 @@ fn is_block_start(lines: &[&str], i: usize) -> bool {
 }
 
 fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
-    let lines: Vec<&str> = md.lines().collect();
     if depth >= MAX_DEPTH {
-        for line in lines {
-            push_escaped(out, line, html);
+        push_escaped(out, md, html);
+        if !md.is_empty() && !md.ends_with('\n') {
             out.push('\n');
         }
         return;
     }
 
+    let lines: Vec<&str> = md.lines().collect();
     let mut i = 0;
 
     while i < lines.len() {
@@ -90,7 +90,6 @@ fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
             continue;
         }
 
-        // 1. Fenced code block (``` or ~~~)
         if let Some((fence_char, fence_len, info)) = parse_fence_open(trimmed) {
             i += 1;
             let code_start = i;
@@ -126,7 +125,6 @@ fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
             continue;
         }
 
-        // 2. Thematic break (---, ***, ___)
         if is_thematic_break(trimmed) {
             i += 1;
             out.push_str(if html {
@@ -137,7 +135,6 @@ fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
             continue;
         }
 
-        // 3. ATX Heading (# .. ######)
         if let Some((level, heading_text)) = parse_heading(trimmed) {
             i += 1;
             if html {
@@ -157,7 +154,6 @@ fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
             continue;
         }
 
-        // 4. GFM Table
         if i + 1 < lines.len()
             && line.contains('|')
             && let Some(alignments) = parse_table_separator(lines[i + 1])
@@ -177,7 +173,6 @@ fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
             continue;
         }
 
-        // 5. Blockquote (> ...)
         if line.trim_start().starts_with('>') {
             let mut quote_buf = String::new();
             while let Some(rest) = lines.get(i).and_then(|l| l.trim_start().strip_prefix('>')) {
@@ -202,13 +197,11 @@ fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
             continue;
         }
 
-        // 6. Ordered / Unordered List
         if parse_list_marker(line).is_some() {
             i = render_list(&lines, i, out, html, depth + 1);
             continue;
         }
 
-        // 7. Paragraph
         let para_start = i;
         while i < lines.len() && !is_block_start(&lines, i) {
             i += 1;
@@ -236,7 +229,7 @@ fn render_blocks(md: &str, out: &mut String, html: bool, depth: usize) {
     }
 }
 
-pub(super) fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, &str)> {
+pub(crate) fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, &str)> {
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -252,21 +245,20 @@ pub(super) fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, &str)> {
     Some((first, count, info))
 }
 
-pub(super) fn is_fence_close(trimmed: &str, fence_char: u8, min_len: usize) -> bool {
+pub(crate) fn is_fence_close(trimmed: &str, fence_char: u8, min_len: usize) -> bool {
     let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
 fn is_thematic_break(trimmed: &str) -> bool {
-    let Some(marker) = trimmed.bytes().find(|&b| b != b' ' && b != b'\t') else {
+    let mut non_ws = trimmed.bytes().filter(|&b| b != b' ' && b != b'\t');
+    let Some(m) = non_ws.next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
         return false;
     };
-    matches!(marker, b'-' | b'*' | b'_')
-        && trimmed
-            .bytes()
-            .filter(|&b| b != b' ' && b != b'\t')
-            .all(|b| b == marker)
-        && trimmed.bytes().filter(|&b| b == marker).count() >= 3
+    1 + non_ws
+        .try_fold(0usize, |n, b| (b == m).then_some(n + 1))
+        .unwrap_or(0)
+        >= 3
 }
 
 fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
@@ -530,14 +522,12 @@ fn render_inlines(text: &str, out: &mut String, html: bool, active_ansi: &str, d
     let mut i = 0;
 
     while i < len {
-        // 1. Backslash escape for ASCII punctuation
         if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
             push_escaped(out, &text[i + 1..i + 2], html);
             i += 2;
             continue;
         }
 
-        // 2. Inline code span (`...` / ``...``)
         if bytes[i] == b'`' {
             let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
             if let Some(close_rel) = find_closing_backticks(&text[i + ticks..], ticks) {
@@ -571,7 +561,6 @@ fn render_inlines(text: &str, out: &mut String, html: bool, active_ansi: &str, d
             continue;
         }
 
-        // 3. Images ![alt](url) and Links [text](url)
         if (bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') || bytes[i] == b'[')
             && let Some((is_img, label, dest, end_idx)) = parse_link_or_image(text, i)
         {
@@ -603,32 +592,24 @@ fn render_inlines(text: &str, out: &mut String, html: bool, active_ansi: &str, d
             continue;
         }
 
-        // 4. Strikethrough ~~...~~
-        if bytes[i] == b'~'
+        let span = if bytes[i] == b'~'
             && bytes.get(i + 1) == Some(&b'~')
             && let Some(close_rel) = find_delim_close(&text[i + 2..], "~~")
             && close_rel > 0
         {
-            let inner = &text[i + 2..i + 2 + close_rel];
-            if html {
-                out.push_str("<del>");
-                render_inlines(inner, out, true, "", depth + 1);
-                out.push_str("</del>");
-            } else {
-                out.push_str("\x1b[9m");
-                render_inlines(inner, out, false, "\x1b[9m", depth + 1);
-                out.push_str("\x1b[0m");
-                out.push_str(active_ansi);
-            }
-            i += 2 + close_rel + 2;
-            continue;
-        }
-
-        // 5. Bold / Italic (*, **, ***, _, __, ___)
-        if (bytes[i] == b'*' || bytes[i] == b'_')
-            && let Some((open_tag, close_tag, ansi_seq, inner, next_idx)) =
-                try_parse_emphasis(text, i)
-        {
+            Some((
+                "<del>",
+                "</del>",
+                "\x1b[9m",
+                &text[i + 2..i + 2 + close_rel],
+                i + 4 + close_rel,
+            ))
+        } else if bytes[i] == b'*' || bytes[i] == b'_' {
+            try_parse_emphasis(text, i)
+        } else {
+            None
+        };
+        if let Some((open_tag, close_tag, ansi_seq, inner, next_idx)) = span {
             if html {
                 out.push_str(open_tag);
                 render_inlines(inner, out, true, "", depth + 1);
@@ -643,10 +624,9 @@ fn render_inlines(text: &str, out: &mut String, html: bool, active_ansi: &str, d
             continue;
         }
 
-        let ch = text[i..].chars().next().unwrap_or('\0');
-        let mut buf = [0u8; 4];
-        push_escaped(out, ch.encode_utf8(&mut buf), html);
-        i += ch.len_utf8();
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        push_escaped(out, &text[i..i + ch_len], html);
+        i += ch_len;
     }
 }
 
