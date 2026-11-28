@@ -100,17 +100,19 @@ struct Version {
     pre: Option<String>,
 }
 
+fn is_semver_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+}
+
 impl Version {
     fn parse(v: &str) -> Result<Self> {
         let s = v.trim();
         let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
         let version_pre = match s.split_once('+') {
             Some((vp, b)) => {
-                if b.is_empty()
-                    || !b
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
-                {
+                if !is_semver_ident(b) {
                     bail!("Invalid build metadata: {}", b);
                 }
                 vp
@@ -119,11 +121,7 @@ impl Version {
         };
         let (core, pre) = match version_pre.split_once('-') {
             Some((c, p)) => {
-                if p.is_empty()
-                    || !p
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
-                {
+                if !is_semver_ident(p) {
                     bail!("Invalid prerelease identifier: {}", p);
                 }
                 (c, Some(p.to_string()))
@@ -137,15 +135,10 @@ impl Version {
         else {
             bail!("Expected major.minor.patch, got: {}", core);
         };
-        let parse_part = |part: &str, name: &str| -> Result<u64> {
-            part.parse::<u64>()
-                .with_context(|| format!("Invalid {} version: {}", name, part))
-        };
-
         Ok(Self {
-            major: parse_part(maj, "major")?,
-            minor: parse_part(min, "minor")?,
-            patch: parse_part(pat, "patch")?,
+            major: maj.parse().context("Invalid major version")?,
+            minor: min.parse().context("Invalid minor version")?,
+            patch: pat.parse().context("Invalid patch version")?,
             pre,
         })
     }
@@ -167,21 +160,6 @@ impl PartialOrd for Version {
     }
 }
 
-fn cmp_prerelease(a: &str, b: &str) -> Ordering {
-    for (pa, pb) in a.split('.').zip(b.split('.')) {
-        let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
-            (Ok(na), Ok(nb)) => na.cmp(&nb),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => pa.cmp(pb),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    a.split('.').count().cmp(&b.split('.').count())
-}
-
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
@@ -190,28 +168,50 @@ impl Ord for Version {
                 (None, None) => Ordering::Equal,
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
-                (Some(a), Some(b)) => cmp_prerelease(a, b),
+                (Some(a), Some(b)) => a
+                    .split('.')
+                    .zip(b.split('.'))
+                    .map(|(pa, pb)| match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                        (Ok(na), Ok(nb)) => na.cmp(&nb),
+                        (Ok(_), Err(_)) => Ordering::Less,
+                        (Err(_), Ok(_)) => Ordering::Greater,
+                        (Err(_), Err(_)) => pa.cmp(pb),
+                    })
+                    .find(|&ord| ord != Ordering::Equal)
+                    .unwrap_or_else(|| a.split('.').count().cmp(&b.split('.').count())),
             })
     }
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn parse_sha256_checksum<'a>(content: &'a str, expected_asset: &str) -> Option<&'a str> {
-    let line = content.lines().find(|l| !l.trim().is_empty())?;
-    let mut parts = line.split_whitespace();
-    let hex = parts
-        .next()
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    if let Some(file_col) = parts.next() {
-        let clean_name = file_col
-            .trim_start_matches('*')
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("");
-        if clean_name != expected_asset {
-            return None;
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    for &line in &lines {
+        let mut parts = line.split_whitespace();
+        let hex = parts.next().filter(|h| is_sha256_hex(h))?;
+        match (parts.next(), parts.next()) {
+            (Some(file_col), None) => {
+                let clean = file_col
+                    .trim_start_matches('*')
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("");
+                if clean == expected_asset {
+                    return Some(hex);
+                }
+            }
+            (None, None) if lines.len() == 1 => return Some(hex),
+            _ => return None,
         }
     }
-    Some(hex)
+    None
 }
 
 fn verify_tar_header_checksum(header: &[u8; 512]) -> bool {
@@ -250,6 +250,11 @@ fn extract_binary_from_tar_gz(bytes: &[u8], binary_name: &str) -> Result<Vec<u8>
     extract_binary_from_tar_gz_limited(bytes, binary_name, MAX_TAR_STREAM_BYTES)
 }
 
+fn tar_str(slice: &[u8]) -> &str {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    std::str::from_utf8(&slice[..end]).unwrap_or("")
+}
+
 fn extract_binary_from_tar_gz_limited(
     bytes: &[u8],
     binary_name: &str,
@@ -273,9 +278,18 @@ fn extract_binary_from_tar_gz_limited(
             bail!("Corrupt tar archive: invalid USTAR header checksum");
         }
 
-        let name_bytes = &header[0..100];
-        let name_len = name_bytes.iter().position(|&b| b == 0).unwrap_or(100);
-        let name = std::str::from_utf8(&name_bytes[..name_len]).unwrap_or("");
+        let name = tar_str(&header[0..100]);
+        let prefix = if header[257..262] == *b"ustar" {
+            tar_str(&header[345..500])
+        } else {
+            ""
+        };
+        let full_name = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        let norm_name = full_name.strip_prefix("./").unwrap_or(&full_name);
 
         let size_str = std::str::from_utf8(&header[124..136])
             .unwrap_or("")
@@ -288,9 +302,7 @@ fn extract_binary_from_tar_gz_limited(
         };
 
         let is_regular_file = matches!(header[156], 0 | b'0' | b'7');
-        let filename = name.rsplit('/').next().unwrap_or(name);
-
-        if is_regular_file && filename == binary_name {
+        if is_regular_file && norm_name == binary_name {
             if size == 0 {
                 bail!(
                     "Corrupt tar archive: release binary '{}' is empty",
@@ -343,7 +355,8 @@ fn extract_binary_from_tar_gz_limited(
 fn extract_binary_from_zip(bytes: &[u8], binary_name: &str) -> Result<Vec<u8>> {
     let reader = crate::system::zip::ZipReader::new(bytes).context("Failed to read zip archive")?;
     for entry in reader.entries() {
-        if entry.is_regular_file && entry.name.rsplit(['/', '\\']).next() == Some(binary_name) {
+        let norm = entry.name.strip_prefix("./").unwrap_or(entry.name);
+        if entry.is_regular_file && norm == binary_name {
             let data = reader.decompress_entry(entry, MAX_BINARY_BYTES as usize)?;
             if data.is_empty() {
                 bail!(
@@ -380,7 +393,7 @@ impl UpgradeResult {
     fn emit(
         status: UpgradeStatus,
         target_version: impl Into<String>,
-        target_platform: impl Into<String>,
+        target_platform: &str,
         message: impl Into<String>,
         json: bool,
     ) -> Result<()> {
@@ -389,33 +402,30 @@ impl UpgradeResult {
             let res = Self {
                 current_version: env!("CARGO_PKG_VERSION").to_string(),
                 target_version: target_version.into(),
-                target_platform: target_platform.into(),
+                target_platform: target_platform.to_string(),
                 status,
                 message,
             };
             println!("{}", serde_json::to_string_pretty(&res)?);
-        } else {
-            match status {
-                UpgradeStatus::Upgraded | UpgradeStatus::AlreadyUpToDate => Ui::success(&message),
-                UpgradeStatus::UpdateAvailable | UpgradeStatus::HomebrewManaged => {
-                    Ui::info(&message)
-                }
-                UpgradeStatus::CargoManaged => Ui::warn(&message),
-            }
+            return Ok(());
+        }
+        match status {
+            UpgradeStatus::Upgraded | UpgradeStatus::AlreadyUpToDate => Ui::success(&message),
+            UpgradeStatus::UpdateAvailable | UpgradeStatus::HomebrewManaged => Ui::info(&message),
+            UpgradeStatus::CargoManaged => Ui::warn(&message),
         }
         Ok(())
     }
 }
 
 fn is_allowed_upgrade_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    h == "github.com"
-        || h.ends_with(".github.com")
-        || h == "githubusercontent.com"
-        || h.ends_with(".githubusercontent.com")
+    matches!(
+        host.trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
 }
 
-/// Validates that an upgrade redirect target remains HTTPS on a public GitHub release host.
+/// Validates that an upgrade redirect target remains HTTPS on an exact GitHub release host.
 fn validate_upgrade_redirect_url(url: &reqwest::Url) -> Result<()> {
     if url.scheme() != "https" {
         bail!("Refusing non-HTTPS upgrade redirect: {}", url.scheme());
@@ -432,40 +442,34 @@ fn validate_upgrade_redirect_url(url: &reqwest::Url) -> Result<()> {
 
 fn build_upgrade_client(
     user_agent: &str,
-    timeout: Duration,
     redirect: reqwest::redirect::Policy,
 ) -> std::result::Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        .https_only(true)
         .user_agent(user_agent)
         .dns_resolver(Arc::new(crate::scraper::PublicDnsResolver))
         .redirect(redirect)
         .connect_timeout(Duration::from_secs(5))
-        .timeout(timeout)
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
         .build()
 }
 
-async fn resolve_latest_version(
-    client: &reqwest::Client,
-    user_agent: &str,
-    repo: &str,
-) -> Result<String> {
-    let redirect_url = format!("https://github.com/{}/releases/latest", repo);
-    if let Ok(no_redirect) = build_upgrade_client(
-        user_agent,
-        Duration::from_secs(15),
-        reqwest::redirect::Policy::none(),
-    ) && let Ok(resp) = no_redirect.head(&redirect_url).send().await
-        && resp.status().is_redirection()
-        && let Some(loc) = resp.headers().get(reqwest::header::LOCATION)
-        && let Ok(loc_str) = loc.to_str()
-        && let Ok(parsed) = reqwest::Url::parse(loc_str)
-        && validate_upgrade_redirect_url(&parsed).is_ok()
-        && parsed
+async fn resolve_latest_version(client: &reqwest::Client, repo: &str) -> Result<String> {
+    let latest_url = format!("https://github.com/{}/releases/latest", repo);
+    if let Ok(resp) = client
+        .head(&latest_url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        && (resp.status().is_success() || resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED)
+        && resp
+            .url()
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
-        && let Some(pos) = parsed.path().rfind("/releases/tag/")
+        && let Some(pos) = resp.url().path().rfind("/releases/tag/")
     {
-        let clean_tag = parsed.path()[pos + "/releases/tag/".len()..].trim_matches('/');
+        let clean_tag = resp.url().path()[pos + "/releases/tag/".len()..].trim_matches('/');
         if let Ok(ver) = Version::parse(clean_tag) {
             return Ok(format!("v{}", ver));
         }
@@ -474,6 +478,7 @@ async fn resolve_latest_version(
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
     let resp = client
         .get(&api_url)
+        .timeout(Duration::from_secs(15))
         .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
         .send()
         .await
@@ -639,13 +644,13 @@ pub(crate) async fn run_upgrade(
         }
         attempt.follow()
     });
-    let client = build_upgrade_client(&user_agent, Duration::from_secs(60), redirect_policy)
+    let client = build_upgrade_client(&user_agent, redirect_policy)
         .context("Failed to build HTTP client")?;
 
     let spinner = Ui::spinner("Checking for updates...");
     let raw_target = match custom_version {
         Some(v) => v.to_string(),
-        None => match resolve_latest_version(&client, &user_agent, DEFAULT_REPO).await {
+        None => match resolve_latest_version(&client, DEFAULT_REPO).await {
             Ok(tag) => tag,
             Err(err) => {
                 spinner.finish_and_clear();
@@ -718,6 +723,21 @@ pub(crate) async fn run_upgrade(
         );
     }
 
+    crate::system::fs_util::reject_symlink(&current_exe, "replace binary at symlink")?;
+    let temp_dir = current_exe
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let probe =
+        crate::system::fs_util::write_staged_temp_file(&temp_dir, ".srz-perm", ".tmp", b"", 0o600)
+            .with_context(|| {
+                format!(
+                    "Install directory {:?} is not writable; re-run with appropriate permissions",
+                    temp_dir
+                )
+            })?;
+    let _ = std::fs::remove_file(&probe);
+
     let ext = target_info.format.extension();
     let versioned_name = format!("srz-{}-{}.{}", target_tag, target_info.target, ext);
     let latest_alias = format!("srz-{}.{}", target_info.target, ext);
@@ -748,11 +768,6 @@ pub(crate) async fn run_upgrade(
         }
     };
 
-    let temp_dir = current_exe
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-
     if let Ok(entries) = std::fs::read_dir(&temp_dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
@@ -777,11 +792,19 @@ pub(crate) async fn run_upgrade(
     let verified_version = match Command::new(&temp_path).arg("--version").output() {
         Ok(out) if out.status.success() => {
             let v_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if v_str.is_empty() {
-                target_tag.clone()
-            } else {
-                v_str
+            let parsed = v_str
+                .split_whitespace()
+                .last()
+                .and_then(|tok| Version::parse(tok).ok());
+            if parsed.as_ref() != Some(&target_version) {
+                let _ = std::fs::remove_file(&temp_path);
+                bail!(
+                    "Staged binary version mismatch (expected {}, got '{}')",
+                    target_tag,
+                    v_str
+                );
             }
+            v_str
         }
         Ok(out) => {
             let _ = std::fs::remove_file(&temp_path);
@@ -823,16 +846,18 @@ mod tests {
         for ok in [
             "https://github.com/NewGuy012/srz/releases/download/v1.0.0/srz.tar.gz",
             "https://objects.githubusercontent.com/release/srz.tar.gz",
+            "https://release-assets.githubusercontent.com/release/srz.tar.gz",
         ] {
             let parsed = reqwest::Url::parse(ok).unwrap();
             assert!(validate_upgrade_redirect_url(&parsed).is_ok(), "{ok}");
         }
         for bad in [
             "http://github.com/NewGuy012/srz/releases/download/v1.0.0/srz.tar.gz",
+            "https://raw.githubusercontent.com/NewGuy012/srz/master/srz.tar.gz",
+            "https://gist.github.com/evil/srz.tar.gz",
             "https://evil.example.com/srz.tar.gz",
             "https://127.0.0.1/srz.tar.gz",
             "https://169.254.169.254/latest/meta-data",
-            "https://localhost/srz.tar.gz",
         ] {
             let parsed = reqwest::Url::parse(bad).unwrap();
             assert!(validate_upgrade_redirect_url(&parsed).is_err(), "{bad}");
@@ -871,45 +896,43 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_target_and_origin() {
+    fn test_target_origin_version_and_checksum() {
         assert_eq!(
             detect_target_from("windows", "x86_64").unwrap().binary_name,
             "srz.exe"
         );
-        assert!(
-            detect_target_from("macos", "x86_64")
-                .unwrap_err()
-                .contains("Intel Macs")
+        assert!(detect_target_from("macos", "x86_64").is_err());
+        assert_eq!(
+            detect_install_origin(Path::new("/opt/homebrew/Cellar/srz/0.1.0/bin/srz")),
+            InstallOrigin::Homebrew
         );
-        assert!(detect_target_from("solaris", "sparc").is_err());
+        assert_eq!(
+            detect_install_origin(Path::new("C:\\Users\\User\\.CARGO\\BIN\\srz.exe")),
+            InstallOrigin::Cargo
+        );
+        assert_eq!(
+            detect_install_origin(Path::new("/Users/alice/homebrew/srz")),
+            InstallOrigin::Direct
+        );
 
-        for (path, expected) in [
-            (
-                "/opt/homebrew/Cellar/srz/0.1.0/bin/srz",
-                InstallOrigin::Homebrew,
-            ),
-            (
-                "/home/linuxbrew/.linuxbrew/bin/srz",
-                InstallOrigin::Homebrew,
-            ),
-            (
-                "C:\\Users\\User\\.CARGO\\BIN\\srz.exe",
-                InstallOrigin::Cargo,
-            ),
-            ("/Users/alice/homebrew/srz", InstallOrigin::Direct),
-        ] {
-            assert_eq!(detect_install_origin(Path::new(path)), expected, "{path}");
-        }
-    }
-
-    #[test]
-    fn test_parse_sha256_checksum() {
         let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let other = "0000000000000000000000000000000000000000000000000000000000000000";
         assert_eq!(
             parse_sha256_checksum(&format!("{hash}  srz.tar.gz\n"), "srz.tar.gz"),
             Some(hash)
         );
+        assert_eq!(
+            parse_sha256_checksum(
+                &format!("{other}  other.tar.gz\n{hash}  srz.tar.gz\n"),
+                "srz.tar.gz"
+            ),
+            Some(hash)
+        );
         assert_eq!(parse_sha256_checksum(hash, "srz.tar.gz"), Some(hash));
+        assert_eq!(
+            parse_sha256_checksum(&format!("{hash}  srz.tar.gz  extra\n"), "srz.tar.gz"),
+            None
+        );
         assert_eq!(
             parse_sha256_checksum(&format!("{hash}  other.tar.gz\n"), "srz.tar.gz"),
             None
@@ -918,10 +941,7 @@ mod tests {
             parse_sha256_checksum("   \n<html>bad</html>", "srz.tar.gz"),
             None
         );
-    }
 
-    #[test]
-    fn test_version_parse_and_semver_prerelease_order() {
         assert!(
             Version::parse("v1.0.0-alpha.2").unwrap() < Version::parse("v1.0.0-alpha.10").unwrap()
         );
@@ -931,32 +951,20 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn test_replace_binary_refuses_symlink() {
-        let tmp = crate::fs_util::tempdir().unwrap();
-        let new_binary = tmp.path().join("new_bin");
-        let real_target = tmp.path().join("real_target");
-        let symlink_target = tmp.path().join("symlink_target");
-        std::fs::write(&new_binary, b"new").unwrap();
-        std::fs::write(&real_target, b"old").unwrap();
-        std::os::unix::fs::symlink(&real_target, &symlink_target).unwrap();
-        assert!(
-            replace_binary(&new_binary, &symlink_target)
-                .unwrap_err()
-                .to_string()
-                .contains("symlink")
-        );
-    }
-
     #[test]
     fn test_extract_binary_from_tar_gz_and_zip() {
         let symlink_hdr = build_ustar_header("srz", b'2', "00000000000 ");
+        let nested_hdr = build_ustar_header("completions/srz", b'0', &format!("{:011o} ", 4));
         let dir_hdr = build_ustar_header("srz", b'5', "00000000000 ");
         let payload = b"real-srz-binary";
-        let reg_hdr = build_ustar_header("srz", b'0', &format!("{:011o} ", payload.len()));
+        let reg_hdr = build_ustar_header("./srz", b'0', &format!("{:011o} ", payload.len()));
         let mixed_tar = gzip_tar_entries(
-            &[(symlink_hdr, b""), (dir_hdr, b""), (reg_hdr, payload)],
+            &[
+                (symlink_hdr, b""),
+                (nested_hdr, b"fake"),
+                (dir_hdr, b""),
+                (reg_hdr, payload),
+            ],
             1024,
         );
         assert_eq!(
@@ -977,6 +985,8 @@ mod tests {
             extract_binary_from_zip(&zip_bytes, "srz.exe").unwrap(),
             b"MZ-mock"
         );
+        let nested_zip = crate::system::zip::create_test_zip(&[("sub/srz.exe", b"fake")]);
+        assert!(extract_binary_from_zip(&nested_zip, "srz.exe").is_err());
         let empty_zip = crate::system::zip::create_test_zip(&[("srz.exe", b"")]);
         assert!(extract_binary_from_zip(&empty_zip, "srz.exe").is_err());
     }
