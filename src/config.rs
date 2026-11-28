@@ -473,6 +473,37 @@ pub enum ResolvedAction<'a> {
     Subcommand(&'a Commands),
 }
 
+fn validate_http_url<'a>(label: &str, url: &'a str) -> Result<&'a str> {
+    let trimmed = url.trim();
+    if !crate::system::text_util::is_http_url(trimmed) {
+        anyhow::bail!("{label} requires an http:// or https:// URL (got '{trimmed}')");
+    }
+    Ok(trimmed)
+}
+
+fn validate_doc_path(flag: &str, url_flag: &str, path: &str) -> Result<PathBuf> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{flag} path must not be empty");
+    }
+    if crate::system::text_util::is_http_url(trimmed) {
+        anyhow::bail!("{flag} only accepts local file paths; use {url_flag} for URLs");
+    }
+    Ok(expand_tilde(trimmed))
+}
+
+fn validate_non_empty<'a>(label: &str, value: &'a str) -> Result<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{label} must not be empty");
+    }
+    Ok(trimmed)
+}
+
+fn trim_non_empty(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
 impl Cli {
     /// Returns the explicit `--max-tokens` / config value or the active `--style` default.
     pub fn effective_max_tokens(&self) -> u32 {
@@ -489,6 +520,8 @@ impl Cli {
     }
 
     pub fn resolve_action(&self) -> Result<ResolvedAction<'_>> {
+        validate_non_empty("--base-url", &self.base_url)?;
+        validate_non_empty("--model", &self.model)?;
         if self.max_tokens == Some(0) {
             anyhow::bail!("--max-tokens must be greater than 0");
         }
@@ -496,46 +529,23 @@ impl Cli {
             anyhow::bail!("--context-window must be greater than 0");
         }
         match &self.command {
-            Commands::Web { url } => {
-                let trimmed = url.trim();
-                if !crate::system::text_util::is_http_url(trimmed) {
-                    anyhow::bail!(
-                        "`srz web` requires an http:// or https:// URL (got '{trimmed}')"
-                    );
-                }
-                Ok(ResolvedAction::Web { url: trimmed })
-            }
-            Commands::Document { path } => {
-                let trimmed = path.trim();
-                if trimmed.is_empty() {
-                    anyhow::bail!("Document path must not be empty");
-                }
-                if crate::system::text_util::is_http_url(trimmed) {
-                    anyhow::bail!(
-                        "`srz document` only accepts local file paths; use `srz web` for URLs"
-                    );
-                }
-                Ok(ResolvedAction::Document {
-                    path: expand_tilde(trimmed),
-                })
-            }
-            Commands::Book { title, author } => {
-                let trimmed = title.trim();
-                if trimmed.is_empty() {
-                    anyhow::bail!("Book title must not be empty");
-                }
-                let clean_author = author.as_deref().map(str::trim).filter(|a| !a.is_empty());
-                Ok(ResolvedAction::Book {
-                    title: trimmed,
-                    author: clean_author,
-                })
-            }
+            Commands::Web { url } => Ok(ResolvedAction::Web {
+                url: validate_http_url("`srz web`", url)?,
+            }),
+            Commands::Document { path } => Ok(ResolvedAction::Document {
+                path: validate_doc_path("`srz document`", "`srz web`", path)?,
+            }),
+            Commands::Book { title, author } => Ok(ResolvedAction::Book {
+                title: validate_non_empty("Book title", title)?,
+                author: trim_non_empty(author.as_deref()),
+            }),
             Commands::Stdin => Ok(ResolvedAction::Stdin),
             Commands::History { limit } if *limit == 0 => {
                 anyhow::bail!("--limit must be greater than 0");
             }
-            Commands::Find { query } if query.trim().is_empty() => {
-                anyhow::bail!("Search query must not be empty");
+            Commands::Find { query } => {
+                validate_non_empty("Search query", query)?;
+                Ok(ResolvedAction::Subcommand(&self.command))
             }
             Commands::Ask {
                 question,
@@ -566,11 +576,7 @@ impl Cli {
                         "Source flags (--web, --document, --book, --library) cannot be combined with session management flags"
                     );
                 }
-                let clean_question = question
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|q| !q.is_empty())
-                    .map(str::to_string);
+                let clean_question = trim_non_empty(question.as_deref()).map(str::to_string);
                 if clean_question.is_some() && mgmt_count > 0 {
                     anyhow::bail!(
                         "A question cannot be combined with --chats, --show-chat, or --delete-chat"
@@ -578,44 +584,18 @@ impl Cli {
                 }
 
                 let source = if let Some(url) = web {
-                    let trimmed = url.trim();
-                    if !crate::system::text_util::is_http_url(trimmed) {
-                        anyhow::bail!(
-                            "`--web` requires an http:// or https:// URL (got '{trimmed}')"
-                        );
-                    }
-                    AskSource::Web(trimmed.to_string())
+                    AskSource::Web(validate_http_url("`--web`", url)?.to_string())
                 } else if let Some(path) = document {
-                    let trimmed = path.trim();
-                    if trimmed.is_empty() {
-                        anyhow::bail!("`--document` path must not be empty");
-                    }
-                    if crate::system::text_util::is_http_url(trimmed) {
-                        anyhow::bail!(
-                            "`--document` only accepts local file paths; use `--web` for URLs"
-                        );
-                    }
-                    AskSource::Document(expand_tilde(trimmed))
+                    AskSource::Document(validate_doc_path("`--document`", "`--web`", path)?)
                 } else if let Some(title) = book {
-                    let trimmed = title.trim();
-                    if trimmed.is_empty() {
-                        anyhow::bail!("`--book` title must not be empty");
-                    }
-                    let clean_author = author
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|a| !a.is_empty())
-                        .map(str::to_string);
                     AskSource::Book {
-                        title: trimmed.to_string(),
-                        author: clean_author,
+                        title: validate_non_empty("`--book` title", title)?.to_string(),
+                        author: trim_non_empty(author.as_deref()).map(str::to_string),
                     }
                 } else if let Some(query) = library {
-                    let trimmed = query.trim();
-                    if trimmed.is_empty() {
-                        anyhow::bail!("`--library` query must not be empty");
-                    }
-                    AskSource::LibraryQuery(trimmed.to_string())
+                    AskSource::LibraryQuery(
+                        validate_non_empty("`--library` query", query)?.to_string(),
+                    )
                 } else {
                     AskSource::Latest
                 };
@@ -639,13 +619,12 @@ impl Cli {
                 if *limit == 0 || *limit > max_limit {
                     anyhow::bail!("--limit must be between 1 and {max_limit}");
                 }
-                if topic.trim().is_empty() {
-                    anyhow::bail!("News topic or feed URL must not be empty");
-                }
-                let clean_topic = if crate::sources::news::GoogleNewsClient::is_direct_feed(topic) {
-                    topic.trim().to_string()
+                let trimmed = validate_non_empty("News topic or feed URL", topic)?;
+                let clean_topic = if crate::sources::news::GoogleNewsClient::is_direct_feed(trimmed)
+                {
+                    trimmed.to_string()
                 } else {
-                    clean_news_query(topic)
+                    clean_news_query(trimmed)
                 };
                 Ok(ResolvedAction::News {
                     topic: clean_topic,
@@ -696,13 +675,15 @@ impl Cli {
         macro_rules! apply_cfg {
             ($field:ident, env: $env_key:literal) => {
                 if !was_provided(stringify!($field)) {
-                    if let Some(val) = env_get($env_key).filter(|v| !v.trim().is_empty()) {
-                        self.$field = val;
-                    } else if let Some(val) = profile
-                        .and_then(|p| p.$field.clone())
-                        .or_else(|| config.settings.$field.clone())
+                    if let Some(val) = profile.and_then(|p| p.$field.as_deref()) {
+                        self.$field = val.to_string();
+                    } else if let Some(val) = env_get($env_key)
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
                     {
                         self.$field = val;
+                    } else if let Some(val) = config.settings.$field.as_deref() {
+                        self.$field = val.to_string();
                     }
                 }
             };
@@ -738,6 +719,9 @@ impl Cli {
         apply_cfg!(stream);
         apply_cfg!(show_thinking);
         apply_cfg!(opt context_window);
+
+        self.base_url = validate_non_empty("base_url", &self.base_url)?.to_string();
+        self.model = validate_non_empty("model", &self.model)?.to_string();
         Ok(())
     }
 }
@@ -763,7 +747,7 @@ pub(crate) fn expand_tilde(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-pub fn clean_news_query(s: &str) -> String {
+fn clean_news_query(s: &str) -> String {
     const STOP_WORDS: &[&str] = &[
         "current",
         "latest",
@@ -840,24 +824,25 @@ pub struct CacheConfig {
 impl CacheConfig {
     pub fn to_policy(&self) -> crate::cache::CachePolicy {
         let mut policy = crate::cache::CachePolicy::default();
+        let days_ttl =
+            |days: u64| std::time::Duration::from_secs(days.saturating_mul(SECS_PER_DAY));
         if let Some(mb) = self.max_size_mb {
             policy.max_bytes = mb.saturating_mul(1024).saturating_mul(1024);
         }
         if let Some(days) = self.pages_ttl_days {
-            policy.pages_ttl = std::time::Duration::from_secs(days.saturating_mul(SECS_PER_DAY));
+            policy.pages_ttl = days_ttl(days);
         }
         if let Some(hours) = self.news_ttl_hours {
             policy.news_ttl = std::time::Duration::from_secs(hours.saturating_mul(3600));
         }
         if let Some(days) = self.search_ttl_days {
-            policy.search_ttl = std::time::Duration::from_secs(days.saturating_mul(SECS_PER_DAY));
+            policy.search_ttl = days_ttl(days);
         }
         if let Some(days) = self.summaries_ttl_days {
-            policy.summaries_ttl =
-                std::time::Duration::from_secs(days.saturating_mul(SECS_PER_DAY));
+            policy.summaries_ttl = days_ttl(days);
         }
         if let Some(days) = self.views_ttl_days {
-            policy.views_ttl = std::time::Duration::from_secs(days.saturating_mul(SECS_PER_DAY));
+            policy.views_ttl = days_ttl(days);
         }
         if let Some(false) = self.auto_prune {
             policy.auto_prune_interval = std::time::Duration::MAX;
@@ -895,13 +880,17 @@ fn sanitize_toml_scalar(s: &str) -> String {
 }
 
 impl Config {
-    /// Returns the default path for `config.toml` (`$SRZ_CONFIG`, `$SRZ_CONFIG_PATH`, `$XDG_CONFIG_HOME/srz/config.toml`, `~/.config/srz/config.toml`, or `%APPDATA%\srz\config.toml`).
     pub fn default_config_path() -> PathBuf {
         crate::fs_util::default_config_path()
     }
 
     /// Loads configuration from `path` (refusing symlinks and files larger than 1 MB).
     pub fn load_from_path(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        let file_mode = std::fs::symlink_metadata(path).ok().map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode()
+        });
         let bytes =
             crate::fs_util::read_file_bytes_limited(path, MAX_CONFIG_BYTES, true, "Config")?;
         let content = std::str::from_utf8(&bytes)
@@ -910,17 +899,12 @@ impl Config {
             .with_context(|| format!("Failed to parse TOML configuration from {:?}", path))?;
 
         #[cfg(unix)]
-        if has_configured_api_key(&cfg)
-            && let Ok(meta) = std::fs::symlink_metadata(path)
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if (meta.permissions().mode() & 0o077) != 0 {
-                crate::ui::Ui::warn(&format!(
-                    "Config file {:?} stores an API key with overly broad permissions; run `chmod 600 {}`",
-                    path,
-                    path.display()
-                ));
-            }
+        if has_configured_api_key(&cfg) && file_mode.is_some_and(|mode| (mode & 0o077) != 0) {
+            crate::ui::Ui::warn(&format!(
+                "Config file {} stores an API key with overly broad permissions; run `chmod 600 {}`",
+                path.display(),
+                path.display()
+            ));
         }
 
         Ok(cfg)
@@ -958,8 +942,8 @@ api_key = ""
 # Default summary style: concise (default), detailed, bullets
 style = "concise"
 
-# Maximum completion tokens (thinking + summary tokens)
-max_tokens = 8192
+# Maximum completion tokens (defaults to active style preset if unset)
+# max_tokens = 8192
 
 # Auto-open generated HTML view in your browser (default: false)
 open = false
@@ -989,6 +973,7 @@ model = "gpt-4o-mini"
 [profiles.fast]
 base_url = "http://localhost:9931/v1"
 model = "{model}"
+api_key = ""
 style = "concise"
 context_window = 8192
 
@@ -996,6 +981,7 @@ context_window = 8192
 [profiles.deep]
 base_url = "http://localhost:9931/v1"
 model = "{model}"
+api_key = ""
 style = "detailed"
 context_window = {}
 max_tokens = 8192
@@ -1025,7 +1011,7 @@ mod tests {
         );
         assert!(cfg.settings.model.is_some());
         assert_eq!(cfg.settings.style, Some(SummaryStyle::Concise));
-        assert_eq!(cfg.settings.max_tokens, Some(8192));
+        assert_eq!(cfg.settings.max_tokens, None);
         assert!(
             cfg.profiles
                 .get("openai")
@@ -1094,28 +1080,67 @@ mod tests {
                 .contains("OPENAI_API_KEY=")
         );
 
-        let matches =
-            Cli::command().get_matches_from(["srz", "book", "Dune", "--model", "cli-model"]);
-        let mut cli = Cli::from_arg_matches(&matches).unwrap();
-        let cfg = Config {
-            settings: ProfileConfig {
-                base_url: Some("http://cfg/v1".into()),
-                api_key: Some("cfg-key".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        cli.apply_config_with(&cfg, Some(&matches), |k| match k {
-            "OPENAI_API_KEY" => Some("sk-env-secret".into()),
-            "OPENAI_MODEL" => Some("env-model".into()),
-            _ => None,
-        })
+        let cfg: Config = toml::from_str(
+            r#"
+base_url = "http://cfg/v1"
+api_key = "cfg-key"
+[profiles.local]
+base_url = "http://localhost:11434/v1"
+model = "local-model"
+api_key = ""
+[profiles.cloud]
+base_url = "https://api.example.com/v1"
+"#,
+        )
         .unwrap();
-        assert_eq!(cli.model, "cli-model");
-        assert_eq!(cli.api_key, "sk-env-secret");
-        assert_eq!(cli.base_url, "http://cfg/v1");
+        let apply = |argv: &[&str], c: &Config, with_base_env: bool| {
+            let m = Cli::command().get_matches_from(argv);
+            let mut cli = Cli::from_arg_matches(&m).unwrap();
+            cli.apply_config_with(c, Some(&m), |k| match k {
+                "OPENAI_API_KEY" => Some("sk-env-secret".into()),
+                "OPENAI_MODEL" => Some("env-model".into()),
+                "OPENAI_BASE_URL" if with_base_env => Some("http://env/v1".into()),
+                _ => None,
+            })
+            .map(|()| cli)
+        };
+
+        let cli = apply(
+            &["srz", "book", "Dune", "--model", "cli-model"],
+            &cfg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (&*cli.model, &*cli.api_key, &*cli.base_url),
+            ("cli-model", "sk-env-secret", "http://cfg/v1")
+        );
+
+        // Explicit --profile beats ambient env vars (including api_key = ""); unset profile field falls back to env.
+        let pcli = apply(&["srz", "book", "Dune", "--profile", "local"], &cfg, true).unwrap();
+        assert_eq!(
+            (&*pcli.base_url, &*pcli.model, &*pcli.api_key),
+            ("http://localhost:11434/v1", "local-model", "")
+        );
+        assert_eq!(
+            apply(&["srz", "book", "Dune", "--profile", "cloud"], &cfg, false)
+                .unwrap()
+                .api_key,
+            "sk-env-secret"
+        );
+        let bad_cfg: Config = toml::from_str("[profiles.bad]\nmodel = \"   \"\n").unwrap();
+        assert!(
+            apply(
+                &["srz", "book", "Dune", "--profile", "bad"],
+                &bad_cfg,
+                false
+            )
+            .is_err()
+        );
 
         for invalid in [
+            &["srz", "book", "Dune", "--model", "   "][..],
+            &["srz", "book", "Dune", "--base-url", "   "][..],
             &["srz", "book", "Dune", "--max-tokens", "0"][..],
             &["srz", "book", "Dune", "--context-window", "0"][..],
             &["srz", "web", "not-a-url"][..],
