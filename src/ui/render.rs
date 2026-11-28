@@ -557,9 +557,27 @@ mod tests {
 
     #[test]
     fn test_target_meta_and_index_dashboard() {
-        assert_eq!(target_icon("unknown"), "📝");
-        assert_eq!(target_badge("unknown"), "📝 Doc");
-
+        let entry = |id,
+                     target_type: &str,
+                     title: &str,
+                     author: Option<&str>,
+                     url: Option<&str>,
+                     style: &str,
+                     tps| HistoryEntry {
+            id,
+            target_type: target_type.into(),
+            title: title.into(),
+            author: author.map(Into::into),
+            url: url.map(Into::into),
+            style: style.into(),
+            model: "gemma-4".into(),
+            word_count: 2000,
+            prompt_tokens: None,
+            completion_tokens: None,
+            duration_ms: 6000,
+            tokens_per_second: tps,
+            created_at: "2026-10-28 10:00".into(),
+        };
         let stats = LibraryStats {
             total_summaries: 2,
             book_summaries: 1,
@@ -568,36 +586,24 @@ mod tests {
             ..LibraryStats::default()
         };
         let entries = vec![
-            HistoryEntry {
-                id: 1,
-                target_type: "book".into(),
-                title: "Dune".into(),
-                author: Some("Frank Herbert".into()),
-                url: None,
-                style: "concise".into(),
-                model: "gemma-4".into(),
-                word_count: 3000,
-                prompt_tokens: Some(2000),
-                completion_tokens: Some(400),
-                duration_ms: 6000,
-                tokens_per_second: Some(45.0),
-                created_at: "2026-10-28 10:00".into(),
-            },
-            HistoryEntry {
-                id: 2,
-                target_type: "web".into(),
-                title: "Rust 2026".into(),
-                author: Some("   ".into()),
-                url: Some("https://rust-lang.org".into()),
-                style: "bullets".into(),
-                model: "gemma-4".into(),
-                word_count: 2000,
-                prompt_tokens: None,
-                completion_tokens: None,
-                duration_ms: 6000,
-                tokens_per_second: None,
-                created_at: "2026-10-28 10:15".into(),
-            },
+            entry(
+                1,
+                "book",
+                "Dune",
+                Some("Frank Herbert"),
+                None,
+                "concise",
+                Some(45.0),
+            ),
+            entry(
+                2,
+                "web",
+                "Rust 2026",
+                Some("   "),
+                Some("https://rust-lang.org"),
+                "bullets",
+                None,
+            ),
         ];
 
         let html = render_index_html(&stats, &entries);

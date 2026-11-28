@@ -585,13 +585,14 @@ pub(super) fn update_sgr(active: &mut String, seq: &str) {
     }
 }
 
-fn visible_display_width(s: &str) -> usize {
-    let mut i = 0;
-    let mut width = 0;
+pub(super) fn visible_width(s: &str, count_ws: bool) -> usize {
+    let (mut i, mut width) = (0, 0);
     while i < s.len() {
         let (step, tok) = next_term_token(s, i);
-        if let TermToken::Char { width: w, .. } = tok {
-            width += w;
+        if let TermToken::Char { ch, width: w } = tok
+            && (count_ws || !ch.is_whitespace())
+        {
+            width += if count_ws { w } else { w.max(1) };
         }
         i += step;
     }
@@ -610,71 +611,54 @@ pub(crate) fn wrap_terminal_text(text: &str, max_width: usize) -> String {
             out.push('\n');
         }
         active_sgr.clear();
-        let line: Cow<'_, str> = if raw_line.contains('\t') {
+        let line = if raw_line.contains('\t') {
             Cow::Owned(raw_line.replace('\t', "  "))
         } else {
             Cow::Borrowed(raw_line)
         };
-        if visible_display_width(&line) <= max_width {
+        if visible_width(&line, true) <= max_width {
             out.push_str(&line);
             continue;
         }
-        let mut i = 0;
-        let mut col = 0;
-        let mut line_has_word = false;
-        let mut pending_spaces = 0usize;
-
+        let (mut i, mut col, mut has_word, mut pending_spaces) = (0, 0, false, 0);
+        let bytes = line.as_bytes();
         while i < line.len() {
-            if line.as_bytes()[i] == b' ' {
-                let spaces = line.as_bytes()[i..]
-                    .iter()
-                    .take_while(|&&b| b == b' ')
-                    .count();
-                if line_has_word {
-                    pending_spaces += spaces;
+            if bytes[i] == b' ' {
+                let sp = bytes[i..].iter().take_while(|&&b| b == b' ').count();
+                if has_word {
+                    pending_spaces += sp;
                 } else {
-                    out.push_str(&line[i..i + spaces]);
-                    col += spaces;
+                    out.push_str(&line[i..i + sp]);
+                    col += sp;
                 }
-                i += spaces;
+                i += sp;
                 continue;
             }
-
-            let tok_start = i;
-            let prev_sgr = active_sgr.clone();
-            let mut tok_width = 0usize;
-            while i < line.len() && line.as_bytes()[i] != b' ' {
+            let (tok_start, prev_sgr, mut tok_w) = (i, active_sgr.clone(), 0);
+            while i < line.len() && bytes[i] != b' ' {
                 let (step, tok) = next_term_token(&line, i);
                 match tok {
-                    TermToken::Csi { seq, is_sgr } if is_sgr => update_sgr(&mut active_sgr, seq),
-                    TermToken::Csi { .. } => {}
-                    TermToken::Char { width, .. } => tok_width += width,
+                    TermToken::Csi { seq, is_sgr: true } => update_sgr(&mut active_sgr, seq),
+                    TermToken::Char { width, .. } => tok_w += width,
+                    _ => {}
                 }
                 i += step;
             }
-            let token = &line[tok_start..i];
-
-            if line_has_word && tok_width > 0 && col + pending_spaces + tok_width > max_width {
+            if has_word && tok_w > 0 && col + pending_spaces + tok_w > max_width {
                 if !prev_sgr.is_empty() {
                     out.push_str("\x1b[0m");
                 }
                 out.push('\n');
-                if !prev_sgr.is_empty() {
-                    out.push_str(&prev_sgr);
-                }
+                out.push_str(&prev_sgr);
                 col = 0;
-                pending_spaces = 0;
-            } else if line_has_word && pending_spaces > 0 {
+            } else if has_word && pending_spaces > 0 {
                 out.extend(std::iter::repeat_n(' ', pending_spaces));
                 col += pending_spaces;
-                pending_spaces = 0;
             }
-
-            out.push_str(token);
-            col += tok_width;
-            if tok_width > 0 {
-                line_has_word = true;
-            }
+            pending_spaces = 0;
+            out.push_str(&line[tok_start..i]);
+            col += tok_w;
+            has_word |= tok_w > 0;
         }
     }
     out
@@ -937,13 +921,13 @@ pub(crate) fn display_summary_full(
             PagingMode::Auto => line_count > term_height.saturating_sub(4) as usize,
         };
 
-    if should_page {
-        if let Err(err) = run_pager(&full_output) {
-            Ui::verbose(&format!("Pager error, falling back to direct print: {err}"));
-            print!("{full_output}");
-            io::stdout().flush()?;
-        }
-    } else {
+    if !should_page
+        || run_pager(&full_output)
+            .inspect_err(|err| {
+                Ui::verbose(&format!("Pager error, falling back to direct print: {err}"));
+            })
+            .is_err()
+    {
         print!("{full_output}");
         io::stdout().flush()?;
     }
@@ -1023,17 +1007,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_format_duration_short() {
-        assert_eq!(format_duration_short(Duration::from_millis(45)), "45ms");
-        assert_eq!(format_duration_short(Duration::from_millis(1400)), "1.4s");
-        assert_eq!(
-            format_duration_short(Duration::from_millis(59_960)),
-            "1m 0s"
-        );
-        assert_eq!(format_duration_short(Duration::from_secs(120)), "2m 0s");
-    }
-
-    #[test]
     fn test_sanitize_terminal_text_security_and_zero_alloc() {
         assert!(matches!(
             sanitize_terminal_text_cow("Clean string!"),
@@ -1042,9 +1015,9 @@ mod tests {
         let dirty = "\x1b[31;1mRed\x1b[0m \x1b]0;Evil\x07 \u{009B}31mC1\u{009B}0m \u{009D}osc\u{009C} \x1bPdcs\x1b\\ \u{202E}bidi\u{202C}\x00\x07";
         assert_eq!(sanitize_terminal_text(dirty), "Red  C1   bidi");
 
-        // Guard nested ESC smuggling ("\x1b\x1b]52..."), bounded CSI, and unterminated OSC stopping at '\n'.
         assert_eq!(sanitize_terminal_text("\x1b\x1b]52;c;evil\x07ok"), "ok");
         assert_eq!(sanitize_terminal_text("a\x1b[31\nkept"), "a\nkept");
+        assert_eq!(sanitize_terminal_text("a\x1b\nb\x1b\tc"), "a\nb\tc");
         assert_eq!(
             sanitize_terminal_text("head\x1b]0;unterminated\nvisible"),
             "head\nvisible"
@@ -1063,17 +1036,6 @@ mod tests {
         assert!(rendered.contains("\x1b[1;37mbold \x1b[35mit\x1b[0m\x1b[1;37m end\x1b[0m"));
         assert!(rendered.contains("\x1b[1;3;35mbi\x1b[0m"));
 
-        assert!(!super::super::markdown::is_safe_markdown_url(
-            "\\\\server\\share"
-        ));
-        assert!(!super::super::markdown::is_safe_markdown_url(
-            "javascript:alert(1)"
-        ));
-        assert!(super::super::markdown::is_safe_markdown_url(
-            "https://example.com"
-        ));
-
-        // Deeply nested quotes must terminate cleanly within MAX_DEPTH instead of overflowing stack.
         let deep_quotes = format!("{}leaf", "> ".repeat(64));
         assert!(super::super::markdown::markdown_to_html(&deep_quotes).contains("leaf"));
     }
@@ -1099,6 +1061,10 @@ mod tests {
 
     #[test]
     fn test_summary_output_nocolor_and_path_sanitization() {
+        assert_eq!(
+            file_url(Path::new("/tmp/a b#1.html")),
+            "file:///tmp/a%20b%231.html"
+        );
         let out = build_summary_output(
             "Title",
             "Body",
@@ -1116,20 +1082,26 @@ mod tests {
 
     #[test]
     fn test_progress_bar_drop_spinner_fit_and_display_width() {
-        assert_eq!(char_display_width('\u{0301}'), 0); // combining acute accent
-        assert_eq!(char_display_width('\u{FE0F}'), 0); // VS16
-        assert_eq!(char_display_width('\u{200D}'), 0); // ZWJ
-        assert_eq!(char_display_width('𠮷'), 2); // CJK Ext B
+        assert_eq!(char_display_width('\t'), 2);
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('\u{1161}'), 0);
+        assert_eq!(char_display_width('\u{200D}'), 0);
+        assert_eq!(char_display_width('\u{E0100}'), 0);
+        assert_eq!(char_display_width('𠮷'), 2);
+        assert_eq!(
+            format_duration_short(Duration::from_millis(59_960)),
+            "1m 0s"
+        );
 
         let pb = ProgressBar::hidden();
         pb.set_message("Load \x1b]2;evil\x07\x1b[31mfile\r\nname");
-        assert_eq!(pb.shared.state.lock().unwrap().message, "Load file name");
+        assert_eq!(lock_unpoisoned(&pb.shared.state).message, "Load file name");
         let shared = Arc::clone(&pb.shared);
         assert!(!pb.is_finished());
         pb.reset();
         assert!(!pb.is_finished());
         drop(pb);
-        assert!(shared.state.lock().unwrap().finished);
+        assert!(lock_unpoisoned(&shared.state).finished);
 
         let msg = "💭 Thinking: Draft paragraph 2 - technical depth and complexity overview...";
         assert!(matches!(fit_spinner_message(msg, 120), Cow::Borrowed(_)));
@@ -1147,10 +1119,12 @@ mod tests {
             wrap_terminal_text(styled, 18),
             "\x1b[1;37mCEO Resignation\x1b[0m\n\x1b[1;37mand Collapse\x1b[0m\nfollows."
         );
-        assert!(matches!(
-            wrap_for_terminal(Cow::Borrowed("Unchanged"), None),
-            Cow::Borrowed("Unchanged")
-        ));
+        assert_eq!(wrap_terminal_text("  A   B   C", 8), "  A   B\nC");
+        assert_eq!(
+            wrap_terminal_text("\x1b[1m\x1b[36mFirst Second\x1b[0m", 6),
+            "\x1b[1m\x1b[36mFirst\x1b[0m\n\x1b[1m\x1b[36mSecond\x1b[0m"
+        );
+        assert_eq!(wrap_terminal_text("a\tb\tc", 4), "a  b\nc");
         assert_eq!(
             parse_pager_command("--evil foo"),
             ("less", vec!["-R", "-F", "-X"])

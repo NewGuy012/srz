@@ -16,7 +16,8 @@ use crate::cache::Cache;
 use crate::render;
 use crate::storage::db::{Database, LibraryItem};
 use crate::ui::terminal::{
-    TermToken, fit_prefix_cols, is_bidi_control, next_term_token, update_sgr, wrap_terminal_text,
+    TermToken, fit_prefix_cols, is_bidi_control, next_term_token, update_sgr, visible_width,
+    wrap_terminal_text,
 };
 
 const MAX_FILTER_QUERY_BYTES: usize = 256;
@@ -51,15 +52,17 @@ struct AppState {
 impl AppState {
     fn new(mut items: Vec<LibraryItem>, views_dir: PathBuf) -> Self {
         for item in &mut items {
-            item.title = crate::ui::sanitize_title(&item.title);
-            item.model = crate::ui::sanitize_title(&item.model);
-            item.style = crate::ui::sanitize_title(&item.style);
-            item.created_at = crate::ui::sanitize_title(&item.created_at);
-            if let Some(ref mut author) = item.author {
-                *author = crate::ui::sanitize_title(author);
+            let meta = &mut item.meta;
+            for field in [
+                &mut meta.title,
+                &mut meta.model,
+                &mut meta.style,
+                &mut meta.created_at,
+            ] {
+                *field = crate::ui::sanitize_title(field);
             }
-            if let Some(ref mut url) = item.url {
-                *url = crate::ui::sanitize_title(url);
+            for opt in [&mut meta.author, &mut meta.url].into_iter().flatten() {
+                *opt = crate::ui::sanitize_title(opt);
             }
             item.summary = crate::ui::sanitize_terminal_text(&item.summary);
         }
@@ -380,20 +383,6 @@ fn run_loop(out: &mut Stdout, state: &mut AppState, db: &Database) -> Result<Tui
     }
 }
 
-fn has_visible_non_ws(s: &str) -> bool {
-    let mut i = 0;
-    while i < s.len() {
-        let (step, tok) = next_term_token(s, i);
-        if let TermToken::Char { ch, .. } = tok
-            && !ch.is_whitespace()
-        {
-            return true;
-        }
-        i += step;
-    }
-    false
-}
-
 /// Formats `text` (preserving CSI SGR escapes) to fit cleanly within `max_cols` display columns,
 /// truncating with `…` on overflow, padding trailing spaces, and resetting styles at line end.
 fn fit_padded_line(text: &str, max_cols: usize, row_bg: Option<&str>) -> String {
@@ -445,7 +434,7 @@ fn fit_padded_line(text: &str, max_cols: usize, row_bg: Option<&str>) -> String 
                         trunc_has_sgr = !active_sgr.is_empty();
                     }
                     i += step;
-                } else if ch.is_whitespace() && !has_visible_non_ws(&text[i..]) {
+                } else if ch.is_whitespace() && visible_width(&text[i..], false) == 0 {
                     break;
                 } else {
                     overflowed = true;
@@ -820,6 +809,12 @@ mod tests {
             |_| true,
         );
         assert_eq!(state.filter_query, "missing");
+
+        state.set_status("⚠ Failed: \x1b]0;evil\x07\n\u{202E}bad");
+        assert_eq!(
+            state.status_message.as_ref().map(|(m, _)| m.as_str()),
+            Some("⚠ Failed: bad")
+        );
     }
 
     #[test]
@@ -827,7 +822,10 @@ mod tests {
         let fitted = fit_padded_line("\x1b[36mHello 世界\x1b[0m", 8, None);
         assert!(fitted.ends_with("\x1b[0m") && fitted.contains('…'));
 
-        // Reset SGR even when "\x1b[0m" occurred immediately after the truncation cutoff.
+        assert_eq!(
+            fit_padded_line("\x1b[36mHello\x1b[0m", 5, None),
+            "\x1b[36mHello\x1b[0m"
+        );
         let cut_before_reset = fit_padded_line("\x1b[36mHello\x1b[0m world", 6, None);
         assert!(cut_before_reset.ends_with("\x1b[0m"));
 
