@@ -1,6 +1,6 @@
 use crate::cache::Cache;
 use crate::chunker::TokenizerKind;
-use crate::commands::{file_url, print_execution_error, print_json, read_line_bounded};
+use crate::commands::{print_dim_line, print_execution_error, print_json, read_line_bounded};
 use crate::config::{AskSource, Cli, PagingMode};
 use crate::db::Database;
 use crate::engine::compressor::select_relevant_context_bm25;
@@ -11,8 +11,8 @@ use crate::scraper::WebScraper;
 use crate::search::{BookSearcher, rank_candidates};
 use crate::system::text_util::is_http_url;
 use crate::ui::{
-    Ui, display_summary_full, render_markdown, sanitize_terminal_text, sanitize_terminal_text_cow,
-    sanitize_title,
+    Ui, display_summary_full, file_url, render_markdown, sanitize_terminal_text,
+    sanitize_terminal_text_cow, sanitize_title,
 };
 use anyhow::{Context, Result};
 use std::borrow::Cow;
@@ -359,16 +359,6 @@ pub(super) struct AskArgs {
     pub question: Option<String>,
     pub interactive: bool,
     pub resume: Option<i64>,
-}
-
-fn print_dim_line(plain: bool, msg: &str) {
-    if !plain {
-        if Ui::use_stdout_color() {
-            println!("\x1b[2m{msg}\x1b[0m");
-        } else {
-            println!("{msg}");
-        }
-    }
 }
 
 pub(super) async fn handle_ask(

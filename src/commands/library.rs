@@ -1,12 +1,12 @@
 use crate::cache::Cache;
-use crate::commands::{file_url, print_json};
+use crate::commands::print_json;
 use crate::db::Database;
 use crate::render;
-use crate::ui::{Ui, sanitize_terminal_text, sanitize_title};
+use crate::ui::{Ui, file_url, sanitize_terminal_text, sanitize_title};
 use anyhow::Result;
 use std::path::PathBuf;
 
-pub(crate) fn handle_history(db: &Database, limit: usize, as_json: bool) -> Result<()> {
+pub(super) fn handle_history(db: &Database, limit: usize, as_json: bool) -> Result<()> {
     let entries = db.get_history(limit)?;
     if as_json {
         return print_json(&entries);
@@ -49,7 +49,7 @@ pub(crate) fn handle_history(db: &Database, limit: usize, as_json: bool) -> Resu
     Ok(())
 }
 
-pub(crate) fn handle_stats(db: &Database, as_json: bool) -> Result<()> {
+pub(super) fn handle_stats(db: &Database, as_json: bool) -> Result<()> {
     let stats = db.get_stats()?;
     if as_json {
         return print_json(&stats);
@@ -148,7 +148,7 @@ pub(crate) fn handle_stats(db: &Database, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn handle_find(db: &Database, query: &str, cache: &Cache, as_json: bool) -> Result<()> {
+pub(super) fn handle_find(db: &Database, query: &str, cache: &Cache, as_json: bool) -> Result<()> {
     let results = db.search(query)?;
     if as_json {
         return print_json(&results);
@@ -192,14 +192,14 @@ pub(crate) fn handle_find(db: &Database, query: &str, cache: &Cache, as_json: bo
     Ok(())
 }
 
-pub(crate) fn update_index_dashboard(db: &Database, cache: &Cache) -> Result<PathBuf> {
+pub(super) fn update_index_dashboard(db: &Database, cache: &Cache) -> Result<PathBuf> {
     let stats = db.get_stats()?;
     let entries = db.get_history(usize::MAX)?;
     let index_path = render::ensure_index_file(&cache.views_dir(), &stats, &entries)?;
     Ok(index_path)
 }
 
-pub(crate) fn handle_index(db: &Database, cache: &Cache, open_browser: bool) -> Result<()> {
+pub(super) fn handle_index(db: &Database, cache: &Cache, open_browser: bool) -> Result<()> {
     let index_path = update_index_dashboard(db, cache)?;
     Ui::success(&format!(
         "Library dashboard generated: {}",
@@ -215,7 +215,7 @@ pub(crate) fn handle_index(db: &Database, cache: &Cache, open_browser: bool) -> 
     Ok(())
 }
 
-pub(crate) fn handle_export(
+pub(super) fn handle_export(
     db: &Database,
     format: crate::config::ExportFormat,
     output: &std::path::Path,

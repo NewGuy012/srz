@@ -6,7 +6,7 @@ use crate::ui::{Ui, sanitize_terminal_text, sanitize_title};
 use anyhow::Result;
 use std::path::Path;
 
-pub(crate) async fn handle_models(args: &Cli, as_json: bool) -> Result<()> {
+pub(super) async fn handle_models(args: &Cli, as_json: bool) -> Result<()> {
     let llm = init_llm(args)?;
 
     let pb = Ui::spinner("Querying LLM server for available models...");
@@ -57,7 +57,7 @@ pub(crate) async fn handle_models(args: &Cli, as_json: bool) -> Result<()> {
     }
 }
 
-pub(crate) async fn handle_doctor(
+pub(super) async fn handle_doctor(
     args: &Cli,
     config: &Config,
     config_path: Option<&Path>,
@@ -77,7 +77,8 @@ pub(crate) async fn handle_doctor(
             match llm.list_models().await {
                 Ok(models) => {
                     endpoint_ok = true;
-                    latency_ms = Some(start.elapsed().as_millis() as u64);
+                    latency_ms =
+                        Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
                     available_models = models.iter().map(|m| m.id.clone()).collect();
                     model_found = models.iter().any(|m| m.matches_model_id(&args.model));
                     let caps = llm.probe_server_capabilities().await;
@@ -98,6 +99,8 @@ pub(crate) async fn handle_doctor(
     let cache_ok = cache_dir.is_dir();
     let cache_stats = cache.stats();
     let policy = cache.policy();
+    let days = |d: std::time::Duration| d.as_secs() / SECS_PER_DAY;
+    let news_hours = policy.news_ttl.as_secs() / 3600;
 
     if as_json {
         let report = serde_json::json!({
@@ -124,11 +127,11 @@ pub(crate) async fn handle_doctor(
                 "files_count": cache_stats.total_files,
                 "size_bytes": cache_stats.total_bytes,
                 "policy": {
-                    "pages_ttl_days": policy.pages_ttl.as_secs() / SECS_PER_DAY,
-                    "news_ttl_hours": policy.news_ttl.as_secs() / 3600,
-                    "search_ttl_days": policy.search_ttl.as_secs() / SECS_PER_DAY,
-                    "summaries_ttl_days": policy.summaries_ttl.as_secs() / SECS_PER_DAY,
-                    "views_ttl_days": policy.views_ttl.as_secs() / SECS_PER_DAY,
+                    "pages_ttl_days": days(policy.pages_ttl),
+                    "news_ttl_hours": news_hours,
+                    "search_ttl_days": days(policy.search_ttl),
+                    "summaries_ttl_days": days(policy.summaries_ttl),
+                    "views_ttl_days": days(policy.views_ttl),
                     "max_budget_bytes": policy.max_bytes,
                 },
             },
@@ -231,10 +234,10 @@ pub(crate) async fn handle_doctor(
         );
         println!(
             "  ✓ Retention: {}d pages · {}h news · {}d search · {}d summaries (max {})",
-            policy.pages_ttl.as_secs() / SECS_PER_DAY,
-            policy.news_ttl.as_secs() / 3600,
-            policy.search_ttl.as_secs() / SECS_PER_DAY,
-            policy.summaries_ttl.as_secs() / SECS_PER_DAY,
+            days(policy.pages_ttl),
+            news_hours,
+            days(policy.search_ttl),
+            days(policy.summaries_ttl),
             Cache::format_bytes(policy.max_bytes)
         );
     } else {
@@ -283,7 +286,7 @@ fn print_host_device_info(hw: &crate::system::hardware::HardwareProfile) {
     );
 }
 
-pub(crate) fn handle_recommend(as_json: bool) -> Result<()> {
+pub(super) fn handle_recommend(as_json: bool) -> Result<()> {
     let hw = crate::system::hardware::HardwareProfile::detect();
 
     if as_json {

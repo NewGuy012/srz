@@ -1,7 +1,5 @@
 use crate::cache::{Cache, CachedSummary};
-use crate::commands::{
-    file_url, open_db_or_warn, print_json, read_line_bounded, update_index_dashboard,
-};
+use crate::commands::{open_db_or_warn, print_json, read_line_bounded, update_index_dashboard};
 use crate::config::{Cli, NewsTimeframe};
 use crate::db::NewSummaryRecord;
 use crate::engine::prompts::truncate_words_preserving_lines;
@@ -15,7 +13,7 @@ use crate::search::{BookSearcher, SearchResult, extract_wikipedia_synopsis, rank
 use crate::sources::document::{DocumentLoader, MAX_FILE_BYTES, PdfExtractor};
 use crate::sources::news::GoogleNewsClient;
 use crate::sources::youtube::fetch_youtube_transcript;
-use crate::ui::{Ui, display_summary_full, sanitize_terminal_text_cow, sanitize_title};
+use crate::ui::{Ui, display_summary_full, file_url, sanitize_terminal_text_cow, sanitize_title};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::io::{self, IsTerminal, Read, Write};
