@@ -195,6 +195,29 @@ pub(crate) fn damerau_levenshtein(a: &str, b: &str) -> usize {
     prev[b_len]
 }
 
+fn scan_tag_close(bytes: &[u8], start: usize) -> (Option<usize>, bool) {
+    let mut i = start;
+    let mut quote = 0u8;
+    let mut saw_gt = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'>' {
+                saw_gt = true;
+            }
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' || b == b'<' {
+            return ((b == b'>').then_some(i), false);
+        }
+        i += 1;
+    }
+    (None, !saw_gt)
+}
+
 /// Strips `<...>` HTML tags while preserving unclosed `<` literals and quoted `>`.
 pub(crate) fn strip_html_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
@@ -203,28 +226,13 @@ pub(crate) fn strip_html_tags(html: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            let mut j = i + 1;
-            let mut quote = 0u8;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if quote != 0 {
-                    if b == quote {
-                        quote = 0;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = b;
-                } else if b == b'>' || b == b'<' {
-                    break;
-                }
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'>' {
+            if let (Some(gt), _) = scan_tag_close(bytes, i + 1) {
                 out.push(' ');
-                i = j + 1;
-                continue;
+                i = gt + 1;
+            } else {
+                out.push('<');
+                i += 1;
             }
-            out.push('<');
-            i += 1;
             continue;
         }
         let next = bytes[i..]
@@ -253,15 +261,26 @@ pub(crate) fn find_subslice_ignore_case(haystack: &[u8], needle: &[u8]) -> Optio
         .position(|w| w.eq_ignore_ascii_case(needle))
 }
 
-pub(crate) fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+/// Finds the byte offset of `needle` inside `haystack` using case-insensitive matching.
+pub(crate) fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
-        return true;
+        return Some(0);
     }
     if needle.is_ascii() {
-        find_subslice_ignore_case(haystack.as_bytes(), needle.as_bytes()).is_some()
-    } else {
-        haystack.to_lowercase().contains(&needle.to_lowercase())
+        return find_ascii_case_insensitive(haystack, needle);
     }
+    let lower_needle: Vec<char> = needle.to_lowercase().chars().collect();
+    haystack.char_indices().find_map(|(idx, _)| {
+        let mut hay = haystack[idx..].chars().flat_map(char::to_lowercase);
+        lower_needle
+            .iter()
+            .all(|&nc| hay.next() == Some(nc))
+            .then_some(idx)
+    })
+}
+
+pub(crate) fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    find_case_insensitive(haystack, needle).is_some()
 }
 
 pub(crate) fn ends_with_ascii_case_insensitive(haystack: &str, lowercase_suffix: &str) -> bool {
@@ -269,6 +288,17 @@ pub(crate) fn ends_with_ascii_case_insensitive(haystack: &str, lowercase_suffix:
     let s_bytes = lowercase_suffix.as_bytes();
     h_bytes.len() >= s_bytes.len()
         && h_bytes[h_bytes.len() - s_bytes.len()..].eq_ignore_ascii_case(s_bytes)
+}
+
+#[allow(dead_code)] // Reused across modules (sources/ in Wave 2)
+pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    let d = domain.trim_end_matches('.');
+    !d.is_empty()
+        && (h.eq_ignore_ascii_case(d)
+            || (h.len() > d.len()
+                && h.as_bytes()[h.len() - d.len() - 1] == b'.'
+                && h[h.len() - d.len()..].eq_ignore_ascii_case(d)))
 }
 
 pub(crate) fn is_http_url(s: &str) -> bool {
@@ -303,13 +333,9 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 pub(crate) fn is_stop_word(word: &str) -> bool {
-    if word.bytes().any(|b| b.is_ascii_uppercase()) {
-        STOP_WORDS
-            .binary_search(&word.to_ascii_lowercase().as_str())
-            .is_ok()
-    } else {
-        STOP_WORDS.binary_search(&word).is_ok()
-    }
+    STOP_WORDS
+        .binary_search_by(|w| w.bytes().cmp(word.bytes().map(|b| b.to_ascii_lowercase())))
+        .is_ok()
 }
 
 pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
@@ -495,39 +521,15 @@ impl<'a> XmlScanner<'a> {
                 return Some(XmlEvent::Text("<"));
             }
 
-            let bytes = rest.as_bytes();
-            let mut i = 1;
-            let mut quote = 0u8;
-            let mut saw_gt = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if quote != 0 {
-                    if b == b'>' {
-                        saw_gt = true;
-                    }
-                    if b == quote {
-                        quote = 0;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = b;
-                } else if b == b'>' || b == b'<' {
-                    break;
-                }
-                i += 1;
-            }
-
-            if i >= bytes.len() {
-                if !saw_gt {
+            let (gt_pos, eof_without_gt) = scan_tag_close(rest.as_bytes(), 1);
+            let Some(i) = gt_pos else {
+                if eof_without_gt {
                     self.pos = self.src.len();
                     return Some(XmlEvent::Text(rest));
                 }
                 self.pos += 1;
                 return Some(XmlEvent::Text("<"));
-            }
-            if bytes[i] != b'>' {
-                self.pos += 1;
-                return Some(XmlEvent::Text("<"));
-            }
+            };
 
             self.pos += i + 1;
             let raw_inner = rest[1..i].trim();
@@ -698,23 +700,27 @@ mod tests {
     }
 
     #[test]
-    fn test_ascii_case_insensitive_and_http_url() {
+    fn test_case_insensitive_domain_and_url_helpers() {
         for (haystack, needle, expected) in [
             ("Hello World", "world", Some(6)),
             ("Hello World", "WORLD", Some(6)),
+            ("Les Misérables", "MISÉRABLES", Some(4)),
             ("Hello", "xyz", None),
             ("Short", "LongerPattern", None),
         ] {
-            assert_eq!(find_ascii_case_insensitive(haystack, needle), expected);
+            assert_eq!(find_case_insensitive(haystack, needle), expected);
         }
         assert!(ends_with_ascii_case_insensitive("test.RSS", ".rss"));
         assert!(!ends_with_ascii_case_insensitive("rss", ".rss"));
+        assert!(host_matches_domain(
+            "objects.githubusercontent.com.",
+            "githubusercontent.com"
+        ));
+        assert!(host_matches_domain("GITHUB.COM", "github.com"));
+        assert!(!host_matches_domain("evilgithub.com", "github.com"));
         assert!(is_http_url("HTTPS://Example.Com/path"));
         assert!(!is_http_url("ftp://example.com"));
-    }
 
-    #[test]
-    fn test_url_encode_and_decode() {
         assert!(matches!(url_encode("simple"), Cow::Borrowed("simple")));
         assert_eq!(url_encode("Dune (novel)!"), "Dune%20%28novel%29%21");
         assert!(matches!(

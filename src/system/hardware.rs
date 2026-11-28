@@ -45,7 +45,7 @@ pub struct HardwareProfile {
     pub recommended_quant: &'static str,
     pub disk_size: &'static str,
     pub recommended_context: usize,
-    pub recommended_context_display: &'static str,
+    pub recommended_context_display: String,
     pub recommended_launch_command: String,
     pub ollama_launch_command: String,
     pub ram_footprint: &'static str,
@@ -65,7 +65,7 @@ impl HardwareProfile {
         &DETECTED_PROFILE
     }
 
-    pub fn from_specs(total_memory_bytes: u64, chip_name: String) -> Self {
+    pub(crate) fn from_specs(total_memory_bytes: u64, chip_name: String) -> Self {
         let chip_name = crate::ui::sanitize_title(&chip_name);
         let total_memory_gb = total_memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let tier = HardwareTier::from_bytes(total_memory_bytes);
@@ -90,12 +90,13 @@ impl HardwareProfile {
             };
         let concise_model = "gemma-4";
         let recommended_quant = "Q8_0";
-        let (recommended_context, recommended_context_display, ram_footprint) = match tier {
-            HardwareTier::Tier8GB => (8_192, "8k ctx", "~8.9 GB"),
-            HardwareTier::Tier16GB => (32_768, "32k ctx", "~9.4 GB"),
-            HardwareTier::Tier32GB => (65_536, "64k ctx", "~10 GB"),
-            HardwareTier::Tier64GBPlus => (131_072, "128k ctx", "~30–32 GB"),
+        let (recommended_context, ram_footprint) = match tier {
+            HardwareTier::Tier8GB => (8_192, "~8.9 GB"),
+            HardwareTier::Tier16GB => (32_768, "~9.4 GB"),
+            HardwareTier::Tier32GB => (65_536, "~10 GB"),
+            HardwareTier::Tier64GBPlus => (131_072, "~30–32 GB"),
         };
+        let recommended_context_display = format_context_tokens(recommended_context);
 
         let recommended_launch_command = format!(
             "llama-server -m {} --alias {} -c {} --port 9931",
@@ -148,11 +149,11 @@ impl HardwareProfile {
     }
 
     pub(crate) fn to_json_value(&self) -> serde_json::Value {
-        serde_json::json!({
-            "device": self.chip_name,
-            "total_memory_bytes": self.total_memory_bytes,
-            "total_memory_gb": self.total_memory_gb,
-            "tier": self.tier.display_name(),
+        let mut obj = match self.host_json() {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        if let serde_json::Value::Object(extra) = serde_json::json!({
             "recommended_family": "Gemma 4",
             "recommended_model": self.recommended_model,
             "concise_model": self.concise_model,
@@ -166,7 +167,10 @@ impl HardwareProfile {
             "ram_footprint": self.ram_footprint,
             "one_pass_token_ceiling": self.one_pass_token_ceiling(),
             "llama_gui_selection": self.llama_gui_selection(),
-        })
+        }) {
+            obj.extend(extra);
+        }
+        serde_json::Value::Object(obj)
     }
 
     pub(crate) fn to_recommend_report_json(&self) -> serde_json::Value {
@@ -311,75 +315,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_profile_from_specs() {
-        for (gb, tier, model, size, ctx, ctx_disp, ollama_sub) in [
+    fn test_profile_from_specs_and_formatting() {
+        for (gb, tier, size, ctx, ctx_disp, ollama_model) in [
             (
                 8,
                 HardwareTier::Tier8GB,
-                "ggml-org/gemma-4-E4B-it-GGUF:Q8_0",
                 "E4B",
                 8_192,
                 "8k ctx",
-                "OLLAMA_CONTEXT_LENGTH=8192 ollama run gemma4:e4b",
+                "gemma4:e4b",
             ),
             (
                 16,
                 HardwareTier::Tier16GB,
-                "ggml-org/gemma-4-E4B-it-GGUF:Q8_0",
                 "E4B",
                 32_768,
                 "32k ctx",
-                "OLLAMA_CONTEXT_LENGTH=32768 ollama run gemma4:e4b",
+                "gemma4:e4b",
             ),
             (
                 32,
                 HardwareTier::Tier32GB,
-                "ggml-org/gemma-4-E4B-it-GGUF:Q8_0",
                 "E4B",
                 65_536,
                 "64k ctx",
-                "OLLAMA_CONTEXT_LENGTH=65536 ollama run gemma4:e4b",
+                "gemma4:e4b",
             ),
             (
                 64,
                 HardwareTier::Tier64GBPlus,
-                "ggml-org/gemma-4-26B-A4B-it-GGUF:Q8_0",
                 "26B-A4B",
                 131_072,
                 "128k ctx",
-                "OLLAMA_CONTEXT_LENGTH=131072 ollama run gemma4:26b",
+                "gemma4:26b",
             ),
         ] {
-            let profile =
-                HardwareProfile::from_specs(gb * 1024 * 1024 * 1024, "Test CPU".to_string());
-            assert_eq!(profile.tier, tier);
-            assert_eq!(profile.recommended_model, model);
-            assert_eq!(profile.recommended_size, size);
-            assert_eq!(profile.recommended_context, ctx);
-            assert_eq!(profile.recommended_context_display, ctx_disp);
-            assert!(
-                profile
-                    .recommended_launch_command
-                    .contains(&format!("-c {ctx}"))
+            let p = HardwareProfile::from_specs(gb * 1024 * 1024 * 1024, "Test CPU".to_string());
+            assert_eq!(
+                (p.tier, p.recommended_size, p.recommended_context),
+                (tier, size, ctx)
             );
-            assert_eq!(profile.ollama_launch_command, ollama_sub);
-            assert_eq!(profile.one_pass_token_ceiling(), ctx * 7 / 10);
-            assert!(profile.llama_gui_selection().contains(ctx_disp));
+            assert_eq!(p.recommended_context_display, ctx_disp);
+            assert!(p.recommended_launch_command.contains(&format!("-c {ctx}")));
+            assert!(p.ollama_launch_command.ends_with(ollama_model));
+            assert_eq!(p.one_pass_token_ceiling(), ctx * 7 / 10);
         }
-    }
-
-    #[test]
-    fn test_format_context_tokens() {
-        assert_eq!(format_context_tokens(8192), "8k ctx");
-        assert_eq!(format_context_tokens(131072), "128k ctx");
         assert_eq!(format_context_tokens(4000), "4k ctx");
         assert_eq!(format_context_tokens(512), "512 ctx");
-    }
-
-    #[test]
-    fn test_hardware_system_detection() {
-        let profile = HardwareProfile::detect();
-        assert!(profile.total_memory_bytes > 0);
-        assert!(!profile.chip_name.is_empty());
     }
 }

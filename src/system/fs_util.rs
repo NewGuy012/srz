@@ -48,7 +48,7 @@ fn resolve_app_path(
     )
 }
 
-/// Returns the default persistent data directory (`$SRZ_DATA_DIR`, `$XDG_DATA_HOME/srz`, `~/.local/share/srz`, or `%LOCALAPPDATA%/srz/data`).
+/// Default persistent data directory.
 pub(crate) fn default_data_dir() -> PathBuf {
     resolve_app_path(
         &["SRZ_DATA_DIR"],
@@ -60,7 +60,7 @@ pub(crate) fn default_data_dir() -> PathBuf {
     )
 }
 
-/// Returns the default cache directory (`$SRZ_CACHE_DIR`, `$XDG_CACHE_HOME/srz`, `~/.cache/srz`, `%LOCALAPPDATA%/srz/cache`).
+/// Default cache directory.
 pub(crate) fn default_cache_dir() -> PathBuf {
     resolve_app_path(
         &["SRZ_CACHE_DIR"],
@@ -72,7 +72,7 @@ pub(crate) fn default_cache_dir() -> PathBuf {
     )
 }
 
-/// Returns the default config path (`$SRZ_CONFIG`, `$SRZ_CONFIG_PATH`, `$XDG_CONFIG_HOME/srz/config.toml`, `~/.config/srz/config.toml`, or `%APPDATA%/srz/config.toml`).
+/// Default config file path.
 pub(crate) fn default_config_path() -> PathBuf {
     resolve_app_path(
         &["SRZ_CONFIG", "SRZ_CONFIG_PATH"],
@@ -124,12 +124,24 @@ pub(crate) fn reject_symlink(path: &Path, action: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Creates a directory (and parents) with owner-only `0700` permissions on Unix, rejecting symlinks.
+/// Creates a directory (and parents) with owner-only `0700` on Unix if missing, rejecting symlinks.
 pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
-    reject_symlink(path, "create directory at symlink path")?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to create directory at symlink path: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(m) if m.is_dir() => return Ok(()),
+        _ => {}
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -140,16 +152,21 @@ pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     fs::create_dir_all(path)?;
+    reject_symlink(path, "create directory at symlink path")?;
     set_unix_mode(path, 0o700)
 }
 
-pub(crate) fn write_staged_temp_file(
-    dir: &Path,
-    prefix: &str,
-    suffix: &str,
-    contents: &[u8],
-    unix_mode: u32,
-) -> std::io::Result<PathBuf> {
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        create_private_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn create_new_file(path: &Path, contents: &[u8], unix_mode: u32) -> std::io::Result<()> {
     let mut open_opts = fs::OpenOptions::new();
     open_opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -160,46 +177,53 @@ pub(crate) fn write_staged_temp_file(
     #[cfg(not(unix))]
     let _ = unix_mode;
 
+    let mut file = open_opts.open(path)?;
+    let write_res = file
+        .write_all(contents)
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_all());
+    #[cfg(unix)]
+    let write_res = write_res.and_then(|_| {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(unix_mode))
+    });
+
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_staged_temp_file(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    contents: &[u8],
+    unix_mode: u32,
+) -> std::io::Result<PathBuf> {
     let mut attempt = 0;
-    let (temp_path, mut temp_file) = loop {
+    loop {
         let candidate = create_temp_file_path(dir, prefix, suffix);
-        match open_opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
+        match create_new_file(&candidate, contents, unix_mode) {
+            Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 7 => {
                 attempt += 1;
             }
             Err(err) => return Err(err),
         }
-    };
-
-    let write_res = temp_file
-        .write_all(contents)
-        .and_then(|_| temp_file.flush())
-        .and_then(|_| temp_file.sync_all());
-    #[cfg(unix)]
-    let write_res = write_res.and_then(|_| {
-        use std::os::unix::fs::PermissionsExt;
-        temp_file.set_permissions(fs::Permissions::from_mode(unix_mode))
-    });
-
-    if let Err(err) = write_res {
-        drop(temp_file);
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
     }
-    drop(temp_file);
-    Ok(temp_path)
 }
 
 /// Writes `contents` atomically with `0600` permissions on Unix, rejecting symlinks.
 pub(crate) fn write_private_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     reject_symlink(path, "write to symlink")?;
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() && !parent.exists() {
-        create_private_dir_all(parent)?;
-    }
-
+    ensure_parent_dir(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let temp_path = write_staged_temp_file(parent, ".srz-tmp", ".tmp", contents.as_ref(), 0o600)?;
     if let Err(err) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
@@ -209,43 +233,19 @@ pub(crate) fn write_private_file(path: &Path, contents: impl AsRef<[u8]>) -> std
 }
 
 /// Creates a new file exclusively (`0600` on Unix) without overwriting an existing file or symlink.
-/// Returns `Ok(true)` if created, or `Ok(false)` if the destination already existed.
 pub(crate) fn write_private_file_exclusive(
     path: &Path,
     contents: impl AsRef<[u8]>,
 ) -> std::io::Result<bool> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        create_private_dir_all(parent)?;
+    ensure_parent_dir(path)?;
+    match create_new_file(path, contents.as_ref(), 0o600) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = match opts.open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if let Err(err) = file
-        .write_all(contents.as_ref())
-        .and_then(|_| file.flush())
-        .and_then(|_| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(err);
-    }
-    set_unix_mode(path, 0o600)?;
-    Ok(true)
 }
 
-/// Reads at most `max_bytes` from a regular file, validating type and size before and after open.
+/// Reads at most `max_bytes` from a regular file, validating type and size via the opened handle.
 pub(crate) fn read_file_bytes_limited(
     path: &Path,
     max_bytes: u64,
@@ -256,12 +256,6 @@ pub(crate) fn read_file_bytes_limited(
 
     if reject_symlinks {
         reject_symlink(path, &format!("read {label} from symlink"))?;
-    }
-    if fs::metadata(path).is_ok_and(|m| !m.is_file()) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!("{label} path is not a regular file: {path:?}"),
-        ));
     }
 
     let file = fs::File::open(path).map_err(|err| {
@@ -344,12 +338,29 @@ mod tests {
         write_private_file(&file_path, b"test private content").unwrap();
         assert_eq!(fs::read(&file_path).unwrap(), b"test private content");
 
+        let excl = dir.join("excl.txt");
+        assert!(write_private_file_exclusive(&excl, b"first").unwrap());
+        assert!(!write_private_file_exclusive(&excl, b"second").unwrap());
+        assert_eq!(fs::read(&excl).unwrap(), b"first");
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 fs::metadata(&file_path).unwrap().permissions().mode() & 0o777,
                 0o600
+            );
+            assert_eq!(
+                fs::metadata(&excl).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let existing = tmp.path().join("existing");
+            fs::create_dir(&existing).unwrap();
+            set_unix_mode(&existing, 0o755).unwrap();
+            create_private_dir_all(&existing).unwrap();
+            assert_eq!(
+                fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+                0o755
             );
         }
     }
@@ -368,7 +379,6 @@ mod tests {
         let link = dir.join("symlink_file.txt");
         symlink(&target, &link).unwrap();
 
-        // Atomic write to symlink must be rejected
         let atomic_res = write_private_file(&link, b"hijack attempt");
         assert!(atomic_res.is_err());
         assert_eq!(
@@ -376,7 +386,6 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
 
-        // Creating private dir at symlink must be rejected
         let link_dir = dir.join("symlink_dir");
         symlink(&target, &link_dir).unwrap();
         let dir_res = create_private_dir_all(&link_dir);
