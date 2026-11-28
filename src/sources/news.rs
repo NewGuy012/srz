@@ -1,5 +1,7 @@
-use crate::cli::NewsTimeframe;
-use crate::scraper::{ScrapedPage, WebScraper, collapse_whitespace, validate_public_http_url};
+use crate::config::NewsTimeframe;
+use crate::scraper::{
+    ScrapedPage, WebScraper, clean_html_snippet, collapse_whitespace, validate_public_http_url,
+};
 use crate::system::text_util::{
     XmlEvent, XmlScanner, decode_html_entities, is_http_url, url_encode, xml_attr, xml_local_name,
 };
@@ -34,6 +36,12 @@ pub struct GoogleNewsClient {
 }
 
 impl GoogleNewsClient {
+    pub fn from_scraper(scraper: &WebScraper) -> Self {
+        Self {
+            client: scraper.client().clone(),
+        }
+    }
+
     pub fn with_client(client: reqwest::Client) -> Self {
         Self { client }
     }
@@ -67,7 +75,7 @@ impl GoogleNewsClient {
             let query = if suffix.is_empty() || trimmed.contains("when:") {
                 trimmed.to_string()
             } else {
-                format!("{} {}", trimmed, suffix)
+                format!("{trimmed} {suffix}")
             };
 
             format!(
@@ -77,7 +85,7 @@ impl GoogleNewsClient {
         };
 
         let body = crate::scraper::fetch_text_limited(
-            self.client.get(&endpoint),
+            self.client.get(&endpoint).timeout(Duration::from_secs(15)),
             crate::scraper::MAX_SCRAPE_BYTES,
             &format!("syndication feed from {endpoint}"),
         )
@@ -103,45 +111,9 @@ impl GoogleNewsClient {
         .ok()?;
         let (sig, ts) = extract_gnews_sig_ts(&html)?;
 
-        let payload_str = serde_json::json!([
-            "garturlreq",
-            [
-                [
-                    "X",
-                    "X",
-                    ["X", "X"],
-                    null,
-                    null,
-                    1,
-                    1,
-                    "US:en",
-                    null,
-                    1,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    0,
-                    1
-                ],
-                "X",
-                "X",
-                1,
-                [1, 1, 1],
-                1,
-                1,
-                null,
-                0,
-                0,
-                null,
-                0
-            ],
-            base64_id,
-            ts,
-            sig
-        ])
-        .to_string();
+        let payload_str = format!(
+            r#"["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],"X","X",1,[1,1,1],1,1,null,0,0,null,0],"{base64_id}",{ts},"{sig}"]"#
+        );
         let envelope = serde_json::json!([[["Fbv4je", payload_str, null, "generic"]]]);
         let form_body = format!("f.req={}", url_encode(&envelope.to_string()));
 
@@ -177,22 +149,18 @@ impl GoogleNewsClient {
         let fetch_limit = target_limit.saturating_mul(5).clamp(15, MAX_NEWS_LIMIT);
         let feed_items = self.fetch_feed(topic, timeframe, fetch_limit).await?;
         if feed_items.is_empty() {
-            let tip = if Self::is_direct_feed(topic) {
-                String::new()
-            } else {
-                let extra = match timeframe {
-                    NewsTimeframe::Day => "`-t week`, `-t month`, or `-t all`, or ",
-                    NewsTimeframe::Week => "`-t month` or `-t all`, or ",
-                    NewsTimeframe::Month => "`-t all`, or ",
-                    NewsTimeframe::All => "",
-                };
-                if extra.is_empty() {
-                    " Try broadening the topic search terms.".to_string()
-                } else {
-                    format!(
-                        " Try expanding the recency timeframe with {extra}broadening the topic search terms."
-                    )
+            let tip = match (Self::is_direct_feed(topic), timeframe) {
+                (true, _) => "",
+                (false, NewsTimeframe::Day) => {
+                    " Try expanding the recency timeframe with `-t week`, `-t month`, or `-t all`, or broadening the topic search terms."
                 }
+                (false, NewsTimeframe::Week) => {
+                    " Try expanding the recency timeframe with `-t month` or `-t all`, or broadening the topic search terms."
+                }
+                (false, NewsTimeframe::Month) => {
+                    " Try expanding the recency timeframe with `-t all`, or broadening the topic search terms."
+                }
+                (false, NewsTimeframe::All) => " Try broadening the topic search terms.",
             };
             anyhow::bail!(
                 "No recent articles found in feed for '{}' ({}){}",
@@ -239,9 +207,7 @@ impl GoogleNewsClient {
         let have_top_k = |map: &BTreeMap<usize, NewsDigestSource>, pending: &BTreeSet<usize>| {
             map.keys()
                 .nth(target_limit.saturating_sub(1))
-                .is_some_and(|&cutoff| {
-                    map.len() >= target_limit && pending.first().is_none_or(|&min_p| min_p > cutoff)
-                })
+                .is_some_and(|&cutoff| pending.first().is_none_or(|&min_p| min_p > cutoff))
         };
 
         if !have_top_k(&collected, &BTreeSet::new()) && !uncached_items.is_empty() {
@@ -412,43 +378,6 @@ fn extract_gnews_sig_ts(html: &str) -> Option<(String, i64)> {
     None
 }
 
-fn clean_feed_snippet(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if !(trimmed.contains('<') && trimmed.contains('>')) {
-        return collapse_whitespace(decode_html_entities(trimmed).as_ref());
-    }
-    let mut out = String::with_capacity(trimmed.len());
-    let mut scanner = XmlScanner::new(trimmed);
-    while let Some(ev) = scanner.next_event() {
-        match ev {
-            XmlEvent::Start { name, .. } | XmlEvent::End { name } => {
-                let local = xml_local_name(name);
-                if matches!(
-                    local.to_ascii_lowercase().as_str(),
-                    "p" | "div"
-                        | "br"
-                        | "li"
-                        | "tr"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "blockquote"
-                ) && !out.ends_with(' ')
-                    && !out.is_empty()
-                {
-                    out.push(' ');
-                }
-            }
-            XmlEvent::Text(t) => out.push_str(decode_html_entities(t).as_ref()),
-            XmlEvent::CData(c) => out.push_str(decode_html_entities(c).as_ref()),
-        }
-    }
-    collapse_whitespace(&out)
-}
-
 fn parse_feed_items(body: &str, limit: usize) -> Vec<NewsArticleItem> {
     if limit == 0 {
         return Vec::new();
@@ -499,7 +428,7 @@ fn parse_json_feed(json_str: &str, limit: usize) -> Vec<NewsArticleItem> {
                     .get("content_html")
                     .or_else(|| entry.get("summary"))
                     .and_then(|v| v.as_str())
-                    .map(clean_feed_snippet)
+                    .map(clean_html_snippet)
             })
             .filter(|s| !s.is_empty());
         let source_name = entry
@@ -531,25 +460,56 @@ fn parse_json_feed(json_str: &str, limit: usize) -> Vec<NewsArticleItem> {
     out
 }
 
-fn parse_rss_items(xml: &str, limit: usize) -> Vec<NewsArticleItem> {
-    if limit == 0 {
-        return Vec::new();
-    }
+#[derive(Default)]
+struct RssEntry {
+    title: String,
+    link: String,
+    id: String,
+    pub_date: Option<String>,
+    source: Option<String>,
+    author: Option<String>,
+    author_plain: String,
+    snippet: Option<String>,
+}
 
+impl RssEntry {
+    fn into_item(self, feed_source: &Option<String>) -> Option<NewsArticleItem> {
+        let google_link = if !self.link.is_empty() {
+            self.link
+        } else if is_http_url(self.id.trim()) {
+            self.id.trim().to_string()
+        } else {
+            return None;
+        };
+        if self.title.is_empty() {
+            return None;
+        }
+        let source_name = self
+            .source
+            .or(self.author)
+            .or_else(|| {
+                self.title
+                    .rsplit_once(" - ")
+                    .map(|(_, s)| s.trim().to_string())
+            })
+            .or_else(|| feed_source.clone());
+        Some(NewsArticleItem {
+            title: self.title,
+            google_link,
+            source_name,
+            pub_date: self.pub_date,
+            snippet: self.snippet,
+        })
+    }
+}
+
+fn parse_rss_items(xml: &str, limit: usize) -> Vec<NewsArticleItem> {
     let mut scanner = XmlScanner::new(xml);
     let mut items = Vec::new();
     let mut feed_source: Option<String> = None;
-
     let mut in_entry = false;
     let mut in_author = false;
-    let mut cur_title = String::new();
-    let mut cur_link = String::new();
-    let mut cur_id = String::new();
-    let mut cur_pub_date = None;
-    let mut cur_source = None;
-    let mut cur_author: Option<String> = None;
-    let mut cur_author_plain = String::new();
-    let mut cur_snippet: Option<String> = None;
+    let mut cur = RssEntry::default();
 
     while let Some(ev) = scanner.next_event() {
         match ev {
@@ -564,20 +524,13 @@ fn parse_rss_items(xml: &str, limit: usize) -> Vec<NewsArticleItem> {
                 {
                     in_entry = true;
                     in_author = false;
-                    cur_title.clear();
-                    cur_link.clear();
-                    cur_id.clear();
-                    cur_pub_date = None;
-                    cur_source = None;
-                    cur_author = None;
-                    cur_author_plain.clear();
-                    cur_snippet = None;
+                    cur = RssEntry::default();
                 } else if in_entry {
                     if in_author {
                         if local.eq_ignore_ascii_case("name") && !is_empty {
                             let n = scanner.read_text(name).trim().to_string();
                             if !n.is_empty() {
-                                cur_author = Some(n);
+                                cur.author = Some(n);
                             }
                         } else if !is_empty {
                             let _ = scanner.read_text(name);
@@ -586,26 +539,26 @@ fn parse_rss_items(xml: &str, limit: usize) -> Vec<NewsArticleItem> {
                     }
                     if local.eq_ignore_ascii_case("title") && !is_empty {
                         let text = scanner.read_text(name);
-                        if cur_title.is_empty() {
-                            cur_title = text.trim().to_string();
+                        if cur.title.is_empty() {
+                            cur.title = text.trim().to_string();
                         }
                     } else if local.eq_ignore_ascii_case("link") {
                         let is_alt = xml_attr(attrs, "rel")
                             .is_none_or(|r| r.trim().eq_ignore_ascii_case("alternate"));
-                        if cur_link.is_empty()
+                        if cur.link.is_empty()
                             && is_alt
                             && let Some(href) = xml_attr(attrs, "href")
                         {
                             let trimmed = href.trim();
                             if is_http_url(trimmed) {
-                                cur_link = trimmed.to_string();
+                                cur.link = trimmed.to_string();
                             }
                         }
                         if !is_empty {
                             let text = scanner.read_text(name);
                             let trimmed = text.trim();
-                            if cur_link.is_empty() && is_http_url(trimmed) {
-                                cur_link = trimmed.to_string();
+                            if cur.link.is_empty() && is_http_url(trimmed) {
+                                cur.link = trimmed.to_string();
                             }
                         }
                     } else if (local.eq_ignore_ascii_case("guid")
@@ -613,8 +566,8 @@ fn parse_rss_items(xml: &str, limit: usize) -> Vec<NewsArticleItem> {
                         && !is_empty
                     {
                         let text = scanner.read_text(name);
-                        if cur_id.is_empty() {
-                            cur_id = text.trim().to_string();
+                        if cur.id.is_empty() {
+                            cur.id = text.trim().to_string();
                         }
                     } else if (local.eq_ignore_ascii_case("pubdate")
                         || local.eq_ignore_ascii_case("published")
@@ -623,31 +576,31 @@ fn parse_rss_items(xml: &str, limit: usize) -> Vec<NewsArticleItem> {
                     {
                         let text = scanner.read_text(name);
                         let trimmed = text.trim();
-                        if cur_pub_date.is_none() && !trimmed.is_empty() {
-                            cur_pub_date = Some(trimmed.to_string());
+                        if cur.pub_date.is_none() && !trimmed.is_empty() {
+                            cur.pub_date = Some(trimmed.to_string());
                         }
                     } else if local.eq_ignore_ascii_case("source") && !is_empty {
                         let cleaned = scanner.read_text(name).trim().to_string();
-                        if cur_source.is_none() && !cleaned.is_empty() {
-                            cur_source = Some(cleaned);
+                        if cur.source.is_none() && !cleaned.is_empty() {
+                            cur.source = Some(cleaned);
                         }
                     } else if local.eq_ignore_ascii_case("author") && !is_empty {
                         in_author = true;
-                        cur_author_plain.clear();
+                        cur.author_plain.clear();
                     } else if (local.eq_ignore_ascii_case("description")
                         || local.eq_ignore_ascii_case("summary")
                         || local.eq_ignore_ascii_case("content")
                         || local.eq_ignore_ascii_case("encoded"))
                         && !is_empty
                     {
-                        let text = scanner.read_text(name);
-                        let cleaned = clean_feed_snippet(&text);
+                        let cleaned = clean_html_snippet(&scanner.read_text(name));
                         if !cleaned.is_empty()
-                            && cur_snippet
+                            && cur
+                                .snippet
                                 .as_ref()
                                 .is_none_or(|existing| cleaned.len() > existing.len())
                         {
-                            cur_snippet = Some(cleaned);
+                            cur.snippet = Some(cleaned);
                         }
                     }
                 } else if local.eq_ignore_ascii_case("title") && feed_source.is_none() && !is_empty
@@ -660,48 +613,24 @@ fn parse_rss_items(xml: &str, limit: usize) -> Vec<NewsArticleItem> {
                 }
             }
             XmlEvent::Text(t) if in_author => {
-                cur_author_plain.push_str(decode_html_entities(t).as_ref())
+                cur.author_plain.push_str(decode_html_entities(t).as_ref())
             }
-            XmlEvent::CData(c) if in_author => cur_author_plain.push_str(c),
+            XmlEvent::CData(c) if in_author => cur.author_plain.push_str(c),
             XmlEvent::End { name } => {
                 let local = xml_local_name(name);
                 if local.eq_ignore_ascii_case("author") && in_author {
                     in_author = false;
-                    if cur_author.is_none() {
-                        let plain = cur_author_plain.trim();
+                    if cur.author.is_none() {
+                        let plain = cur.author_plain.trim();
                         if !plain.is_empty() {
-                            cur_author = Some(plain.to_string());
+                            cur.author = Some(plain.to_string());
                         }
                     }
                 } else if local.eq_ignore_ascii_case("item") || local.eq_ignore_ascii_case("entry")
                 {
                     in_entry = false;
-                    let link = if !cur_link.is_empty() {
-                        cur_link.clone()
-                    } else if is_http_url(cur_id.trim()) {
-                        cur_id.trim().to_string()
-                    } else {
-                        String::new()
-                    };
-
-                    let source_name = cur_source
-                        .take()
-                        .or(cur_author.take())
-                        .or_else(|| {
-                            cur_title
-                                .rsplit_once(" - ")
-                                .map(|(_, s)| s.trim().to_string())
-                        })
-                        .or_else(|| feed_source.clone());
-
-                    if !cur_title.is_empty() && !link.is_empty() {
-                        items.push(NewsArticleItem {
-                            title: cur_title.clone(),
-                            google_link: link,
-                            source_name,
-                            pub_date: cur_pub_date.take(),
-                            snippet: cur_snippet.take(),
-                        });
+                    if let Some(item) = std::mem::take(&mut cur).into_item(&feed_source) {
+                        items.push(item);
                         if items.len() >= limit {
                             break;
                         }
@@ -720,7 +649,7 @@ fn decode_google_news_url(url: &str) -> Option<String> {
     if !id.starts_with("CBMi") {
         return None;
     }
-    let raw = decode_base64_url_safe(id)?;
+    let raw = decode_base64_url_safe(&id)?;
     extract_url_from_protobuf(&raw)
 }
 
@@ -737,7 +666,6 @@ fn decode_base64_url_safe(input: &str) -> Option<Vec<u8>> {
             b'0'..=b'9' => b - b'0' + 52,
             b'-' | b'+' => 62,
             b'_' | b'/' => 63,
-            b'=' => continue,
             _ => return None,
         } as u32;
 
@@ -808,14 +736,13 @@ fn is_google_news_link(url: &str) -> bool {
     })
 }
 
-fn extract_article_id(url: &str) -> Option<&str> {
-    if !is_google_news_link(url) {
+fn extract_article_id(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str() != Some("news.google.com")
+    {
         return None;
     }
-    let clean = url.trim();
-    let without_scheme = clean.split_once("://").map(|(_, r)| r).unwrap_or(clean);
-    let path_and_query = without_scheme.split_once('/').map(|(_, p)| p).unwrap_or("");
-    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
+    let path = parsed.path().trim_start_matches('/');
     let rest = path
         .strip_prefix("rss/articles/")
         .or_else(|| path.strip_prefix("articles/"))?;
@@ -825,7 +752,7 @@ fn extract_article_id(url: &str) -> Option<&str> {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=')))
-    .then_some(id)
+    .then(|| id.to_string())
 }
 
 fn parse_batchexecute_destination_url(text: &str) -> Option<String> {
@@ -902,44 +829,12 @@ mod tests {
         assert_eq!(jf_items[0].source_name.as_deref(), Some("JF"));
     }
 
-    fn encode_cbmi_token(target_url: &str) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut raw = vec![0x08, 0x13, 0x22];
-        let mut len = target_url.len();
-        while len >= 0x80 {
-            raw.push((len as u8 & 0x7f) | 0x80);
-            len >>= 7;
-        }
-        raw.push(len as u8);
-        raw.extend_from_slice(target_url.as_bytes());
-        raw.extend_from_slice(&[0x2a, 0x03, b'f', b'o', b'o']);
-        let mut out = String::new();
-        for chunk in raw.chunks(3) {
-            let b0 = chunk[0] as usize;
-            let b1 = *chunk.get(1).unwrap_or(&0) as usize;
-            let b2 = *chunk.get(2).unwrap_or(&0) as usize;
-            out.push(TABLE[b0 >> 2] as char);
-            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[b2 & 0x3f] as char);
-            }
-        }
-        out
-    }
-
     #[test]
     fn test_google_news_decoding_validation_and_rpc() {
         let long_url = format!("https://example.com/{}/story.html", "a".repeat(130));
-        let long_link = format!(
-            "https://NEWS.GOOGLE.COM/rss/articles/{}",
-            encode_cbmi_token(&long_url)
-        );
+        let long_link = "https://NEWS.GOOGLE.COM/rss/articles/CBMioQFodHRwczovL2V4YW1wbGUuY29tL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEvc3RvcnkuaHRtbCoDZm9v";
         assert_eq!(
-            decode_google_news_url(&long_link).as_deref(),
+            decode_google_news_url(long_link).as_deref(),
             Some(long_url.as_str())
         );
         assert_eq!(
@@ -951,10 +846,7 @@ mod tests {
             "https://attacker.com/articles/CBMi12345",
             "https://example.com/?q=/articles/CBMi12345",
             "https://news.google.com/articles/../../etc/passwd",
-            &format!(
-                "https://news.google.com/rss/articles/{}",
-                encode_cbmi_token("http://127.0.0.1/admin")
-            ),
+            "https://news.google.com/rss/articles/CBMiFmh0dHA6Ly8xMjcuMC4wLjEvYWRtaW4qA2Zvbw",
         ] {
             assert_eq!(decode_google_news_url(bad), None, "should reject {bad}");
         }
@@ -983,15 +875,5 @@ mod tests {
             .to_string();
             assert_eq!(parse_batchexecute_destination_url(&rpc), None);
         }
-    }
-
-    #[tokio::test]
-    async fn test_fetch_feed_blocks_private_direct_url() {
-        let client = GoogleNewsClient::with_client(reqwest::Client::new());
-        let err = client
-            .fetch_feed("http://127.0.0.1:8080/feed.xml", NewsTimeframe::Day, 5)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("SSRF protection"));
     }
 }

@@ -1,9 +1,9 @@
 use crate::scraper::{
-    collapse_whitespace, fetch_bytes_limited, fetch_text_limited, validate_public_http_url,
+    WebScraper, clean_html_snippet, collapse_whitespace, fetch_bytes_limited, fetch_text_limited,
+    validate_public_http_url,
 };
 use crate::system::text_util::{
-    XmlEvent, XmlScanner, decode_html_entities, find_ascii_case_insensitive, strip_html_tags,
-    url_decode, url_encode, xml_attr,
+    XmlEvent, XmlScanner, find_ascii_case_insensitive, url_decode, url_encode, xml_attr,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -47,19 +47,26 @@ pub struct BookSearcher {
 }
 
 impl BookSearcher {
+    pub fn from_scraper(scraper: &WebScraper) -> Self {
+        Self {
+            client: scraper.client().clone(),
+        }
+    }
+
     pub fn with_client(client: reqwest::Client) -> Self {
         Self { client }
     }
 
-    async fn fetch_bytes(&self, url: &str, timeout_secs: u64, max_bytes: usize) -> Result<Vec<u8>> {
-        fetch_bytes_limited(
+    async fn fetch_json(&self, url: &str, timeout_secs: u64, max_bytes: usize) -> Result<Value> {
+        let bytes = fetch_bytes_limited(
             self.client
                 .get(url)
                 .timeout(Duration::from_secs(timeout_secs)),
             max_bytes,
             url,
         )
-        .await
+        .await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Queries Open Library to resolve canonical book title, author, and first publication year.
@@ -81,8 +88,7 @@ impl BookSearcher {
             endpoint.push_str(&url_encode(auth));
         }
 
-        let bytes = self.fetch_bytes(&endpoint, 3, 5 * 1024 * 1024).await.ok()?;
-        let json: Value = serde_json::from_slice(&bytes).ok()?;
+        let json = self.fetch_json(&endpoint, 3, 5 * 1024 * 1024).await.ok()?;
         let docs = json.get("docs")?.as_array()?;
 
         for doc in docs {
@@ -101,7 +107,7 @@ impl BookSearcher {
                 let first_publish_year = doc
                     .get("first_publish_year")
                     .and_then(|y| y.as_u64())
-                    .map(|y| y as u32);
+                    .and_then(|y| u32::try_from(y).ok());
 
                 let work_key = doc
                     .get("key")
@@ -127,8 +133,8 @@ impl BookSearcher {
             return None;
         }
         let endpoint = format!("https://openlibrary.org/{clean_key}.json");
-        let bytes = self.fetch_bytes(&endpoint, 3, 2 * 1024 * 1024).await.ok()?;
-        parse_work_description(&bytes)
+        let json = self.fetch_json(&endpoint, 3, 2 * 1024 * 1024).await.ok()?;
+        extract_work_description(&json)
     }
 
     async fn fetch_candidates(
@@ -164,7 +170,7 @@ impl BookSearcher {
         (unique, prepared)
     }
 
-    /// Searches Wikipedia and DuckDuckGo concurrently without final sorting.
+    /// Searches Wikipedia concurrently (with conditional DuckDuckGo fallback) without final sorting.
     pub async fn search_raw_candidates(
         &self,
         title: &str,
@@ -173,7 +179,7 @@ impl BookSearcher {
         self.fetch_candidates(title, author).await.0
     }
 
-    /// Searches Wikipedia and DuckDuckGo concurrently and returns ranked, deduplicated candidates.
+    /// Searches Wikipedia concurrently (with conditional DuckDuckGo fallback) and returns ranked, deduplicated candidates.
     pub async fn search_candidates(&self, title: &str, author: Option<&str>) -> Vec<SearchResult> {
         let (mut unique, prepared) = self.fetch_candidates(title, author).await;
         score_with_prepared(&prepared, &mut unique);
@@ -186,8 +192,7 @@ impl BookSearcher {
             url_encode(title)
         );
 
-        let bytes = self.fetch_bytes(&endpoint, 4, 5 * 1024 * 1024).await?;
-        let json: Value = serde_json::from_slice(&bytes)?;
+        let json = self.fetch_json(&endpoint, 4, 5 * 1024 * 1024).await?;
         let mut results = Vec::new();
 
         let descriptions = json.get(2).and_then(|v| v.as_array());
@@ -232,17 +237,17 @@ impl BookSearcher {
             url_encode(&query)
         );
 
-        let bytes = self.fetch_bytes(&endpoint, 4, 5 * 1024 * 1024).await?;
-        let json: Value = serde_json::from_slice(&bytes)?;
+        let json = self.fetch_json(&endpoint, 4, 5 * 1024 * 1024).await?;
         let mut results = Vec::new();
 
         if let Some(items) = json.pointer("/query/search").and_then(|v| v.as_array()) {
             for item in items.iter().take(3) {
                 if let Some(page_title) = item.get("title").and_then(|t| t.as_str()) {
-                    let snippet = item.get("snippet").and_then(|s| s.as_str()).map(|raw| {
-                        let stripped = strip_html_tags(raw);
-                        decode_html_entities(stripped.trim()).into_owned()
-                    });
+                    let snippet = item
+                        .get("snippet")
+                        .and_then(|s| s.as_str())
+                        .map(clean_html_snippet)
+                        .filter(|s| !s.is_empty());
 
                     let url_title = page_title.replace(' ', "_");
                     let url = format!("https://en.wikipedia.org/wiki/{}", url_encode(&url_title));
@@ -378,8 +383,7 @@ fn is_valid_work_key(work_key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn parse_work_description(json_bytes: &[u8]) -> Option<String> {
-    let json: Value = serde_json::from_slice(json_bytes).ok()?;
+fn extract_work_description(json: &Value) -> Option<String> {
     let desc_val = json.get("description")?;
     let s = desc_val
         .as_str()
@@ -425,25 +429,16 @@ const DERIVATIVE_MARKERS: &[&str] = &[
 
 struct PreparedQuery {
     norm_req: String,
-    novel_variant: String,
-    book_variant: String,
     norm_author: Option<String>,
 }
 
 impl PreparedQuery {
     fn new(title_query: &str, author_query: Option<&str>) -> Self {
-        let norm_req = normalize_title_for_comparison(title_query);
-        let novel_variant = format!("{norm_req} (novel)");
-        let book_variant = format!("{norm_req} (book)");
-        let norm_author = author_query
-            .map(|a| a.trim().to_lowercase())
-            .filter(|a| !a.is_empty());
-
         Self {
-            norm_req,
-            novel_variant,
-            book_variant,
-            norm_author,
+            norm_req: normalize_title_for_comparison(title_query),
+            norm_author: author_query
+                .map(|a| a.trim().to_lowercase())
+                .filter(|a| !a.is_empty()),
         }
     }
 
@@ -453,11 +448,11 @@ impl PreparedQuery {
 
         if norm_cand == self.norm_req {
             score += 100;
-        } else if norm_cand == self.novel_variant || norm_cand == self.book_variant {
-            score += 95;
         } else if let Some(stripped) = norm_cand.strip_prefix(&self.norm_req) {
             let remainder = stripped.trim();
-            if remainder.starts_with('(') && remainder.ends_with(')') {
+            if matches!(remainder, "(novel)" | "(book)") {
+                score += 95;
+            } else if remainder.starts_with('(') && remainder.ends_with(')') {
                 score += 85;
             } else {
                 score += 40;
@@ -633,14 +628,23 @@ mod tests {
             assert!(!is_valid_work_key(invalid), "expected invalid: {invalid}");
         }
         assert_eq!(
-            parse_work_description(br#"{"description": "Dune is a sci-fi novel."}"#).as_deref(),
+            extract_work_description(
+                &serde_json::json!({"description": "Dune is a sci-fi novel."})
+            )
+            .as_deref(),
             Some("Dune is a sci-fi novel.")
         );
         assert_eq!(
-            parse_work_description(br#"{"description": {"value": "Orwell classic."}}"#).as_deref(),
+            extract_work_description(
+                &serde_json::json!({"description": {"value": "Orwell classic."}})
+            )
+            .as_deref(),
             Some("Orwell classic.")
         );
-        assert_eq!(parse_work_description(br#"{"description": ""}"#), None);
+        assert_eq!(
+            extract_work_description(&serde_json::json!({"description": ""})),
+            None
+        );
     }
 
     #[test]

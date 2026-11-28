@@ -1,4 +1,6 @@
-use crate::system::text_util::{XmlEvent, XmlScanner, find_subslice_ignore_case, xml_local_name};
+use crate::system::text_util::{
+    XmlEvent, XmlScanner, decode_html_entities, find_subslice_ignore_case, xml_local_name,
+};
 use anyhow::{Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -653,6 +655,43 @@ pub(super) fn collapse_whitespace(s: &str) -> String {
         out.push_str(word);
     }
     out
+}
+
+pub(super) fn clean_html_snippet(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !(trimmed.contains('<') && trimmed.contains('>')) {
+        return collapse_whitespace(decode_html_entities(trimmed).as_ref());
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut scanner = XmlScanner::new(trimmed);
+    while let Some(ev) = scanner.next_event() {
+        match ev {
+            XmlEvent::Start { name, .. } | XmlEvent::End { name } => {
+                if matches!(
+                    xml_local_name(name).to_ascii_lowercase().as_str(),
+                    "p" | "div"
+                        | "br"
+                        | "li"
+                        | "tr"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "blockquote"
+                ) && !out.ends_with(' ')
+                    && !out.is_empty()
+                {
+                    out.push(' ');
+                }
+            }
+            XmlEvent::Text(t) | XmlEvent::CData(t) => {
+                out.push_str(decode_html_entities(t).as_ref())
+            }
+        }
+    }
+    collapse_whitespace(&out)
 }
 
 pub(super) fn extract_title_from_html(html: &str) -> Option<String> {
