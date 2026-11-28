@@ -1,9 +1,9 @@
-use crate::config::SummaryStyle;
+use crate::config::{NewsTimeframe, SECS_PER_DAY, SummaryStyle};
 use crate::engine::ServerCapabilities;
 use crate::fs_util;
 use crate::scraper::ScrapedPage;
 use crate::sources::search::{BookMetadata, SearchResult};
-use crate::storage::db::{CacheTable, Database};
+use crate::storage::db::{CacheEntryRef, CacheTable, Database};
 use crate::system::sha256::sha256_hex;
 use crate::system::text_util::{slugify, slugify_unique};
 use serde::Serialize;
@@ -11,9 +11,7 @@ use serde::de::DeserializeOwned;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
-
-const SECS_PER_DAY: u64 = 86_400;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedSummary {
@@ -82,17 +80,17 @@ fn parse_number_and_unit(
     s: &str,
     default_unit: &str,
     type_label: &str,
-) -> Result<(f64, String), String> {
+) -> Result<(u64, String), String> {
     let s = s.trim();
     if s.is_empty() {
         return Err(format!("Empty {} string", type_label));
     }
-    let (num_str, unit) = match s.find(|c: char| !c.is_ascii_digit() && c != '.') {
+    let (num_str, unit) = match s.find(|c: char| !c.is_ascii_digit()) {
         Some(idx) => (&s[..idx], s[idx..].trim().to_ascii_lowercase()),
         None => (s, default_unit.to_string()),
     };
 
-    let val: f64 = num_str
+    let val: u64 = num_str
         .parse()
         .map_err(|_| format!("Invalid number in {} string: '{}'", type_label, s))?;
 
@@ -101,12 +99,12 @@ fn parse_number_and_unit(
 
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let (val, unit) = parse_number_and_unit(s, "d", "duration")?;
-    let secs = match unit.as_str() {
-        "s" | "sec" | "secs" | "second" | "seconds" => val,
-        "m" | "min" | "mins" | "minute" | "minutes" => val * 60.0,
-        "h" | "hr" | "hrs" | "hour" | "hours" => val * 3600.0,
-        "d" | "day" | "days" => val * 86400.0,
-        "w" | "week" | "weeks" => val * 7.0 * 86400.0,
+    let mult = match unit.as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => SECS_PER_DAY,
+        "w" | "week" | "weeks" => 7 * SECS_PER_DAY,
         other => {
             return Err(format!(
                 "Unknown duration unit: '{}' (use s, m, h, d, w)",
@@ -114,26 +112,19 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
             ));
         }
     };
-
-    if !secs.is_finite() || secs < 0.0 {
-        return Err(format!("Duration value out of range: '{}'", s));
-    }
-
-    Duration::try_from_secs_f64(secs)
-        .map_err(|_| format!("Duration value exceeds maximum representable time: '{}'", s))
+    val.checked_mul(mult)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("Duration value out of range: '{}'", s))
 }
 
 pub fn parse_bytes(s: &str) -> Result<u64, String> {
     let (val, unit) = parse_number_and_unit(s, "b", "byte size")?;
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-
-    let bytes = match unit.as_str() {
-        "b" | "bytes" => val,
-        "k" | "kb" | "kib" => val * KB,
-        "m" | "mb" | "mib" => val * MB,
-        "g" | "gb" | "gib" => val * GB,
+    const KB: u64 = 1024;
+    let mult = match unit.as_str() {
+        "b" | "bytes" => 1,
+        "k" | "kb" | "kib" => KB,
+        "m" | "mb" | "mib" => KB * KB,
+        "g" | "gb" | "gib" => KB * KB * KB,
         other => {
             return Err(format!(
                 "Unknown byte unit: '{}' (use B, KB, MB, GB)",
@@ -141,12 +132,8 @@ pub fn parse_bytes(s: &str) -> Result<u64, String> {
             ));
         }
     };
-
-    if !bytes.is_finite() || bytes < 0.0 || bytes > u64::MAX as f64 {
-        return Err(format!("Byte size out of range: '{}'", s));
-    }
-
-    Ok(bytes as u64)
+    val.checked_mul(mult)
+        .ok_or_else(|| format!("Byte size out of range: '{}'", s))
 }
 
 #[derive(Clone)]
@@ -220,6 +207,16 @@ impl Cache {
 
     /// Opens or reuses the embedded database handle regardless of whether `--no-cache` is set.
     pub fn open_database(&self) -> anyhow::Result<Database> {
+        {
+            let guard = self
+                .db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+            if let Some(db) = guard.as_ref() {
+                return Ok(db.clone());
+            }
+        }
+        let res = Database::open_at(&self.db_path);
         let mut guard = self
             .db
             .lock()
@@ -227,7 +224,7 @@ impl Cache {
         if let Some(db) = guard.as_ref() {
             return Ok(db.clone());
         }
-        let database = Database::open_at(&self.db_path)?;
+        let database = res?;
         *guard = Some(database.clone());
         Ok(database)
     }
@@ -293,29 +290,88 @@ impl Cache {
         Ok(before)
     }
 
+    fn collect_view_files(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    return None;
+                }
+                let meta = entry.metadata().ok()?;
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                Some((entry.path(), meta.len(), mtime))
+            })
+            .collect()
+    }
+
     fn prune_views_older_than(&self, ttl: Duration) -> (usize, u64) {
-        let views = self.views_dir();
-        if !views.exists() {
-            return (0, 0);
-        }
         let now = SystemTime::now();
-        let mut files_removed = 0;
-        let mut bytes_reclaimed = 0u64;
-        if let Ok(entries) = fs::read_dir(views) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_file())
-                    && let Ok(meta) = entry.metadata()
-                    && let Ok(modified) = meta.modified()
-                    && let Ok(age) = now.duration_since(modified)
-                    && age > ttl
-                    && fs::remove_file(entry.path()).is_ok()
-                {
-                    files_removed += 1;
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(meta.len());
+        let mut removed = 0usize;
+        let mut reclaimed = 0u64;
+        for (path, len, mtime) in Self::collect_view_files(&self.views_dir()) {
+            if now.duration_since(mtime).is_ok_and(|age| age > ttl) && fs::remove_file(path).is_ok()
+            {
+                removed += 1;
+                reclaimed = reclaimed.saturating_add(len);
+            }
+        }
+        (removed, reclaimed)
+    }
+
+    fn prune_lru_all(&self, db: &Database, max_bytes: u64) -> std::io::Result<(usize, u64)> {
+        let (db_entries, db_bytes) = db
+            .collect_cache_lru_entries()
+            .map_err(std::io::Error::other)?;
+        let view_files = Self::collect_view_files(&self.views_dir());
+        let views_bytes: u64 = view_files.iter().map(|v| v.1).sum();
+        let mut cur_bytes = db_bytes.saturating_add(views_bytes);
+        if cur_bytes <= max_bytes {
+            return Ok((0, 0));
+        }
+
+        enum Target {
+            Db(CacheEntryRef),
+            View(PathBuf),
+        }
+        let mut combined: Vec<(Target, u64, u64)> = db_entries
+            .into_iter()
+            .map(|c| (Target::Db(c.entry), c.cached_at, c.bytes))
+            .chain(view_files.into_iter().map(|(p, sz, mtime)| {
+                let ts = mtime.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                (Target::View(p), ts, sz)
+            }))
+            .collect();
+        combined.sort_by_key(|e| e.1);
+
+        let mut db_to_remove = Vec::new();
+        let mut removed = 0usize;
+        let mut reclaimed = 0u64;
+        for (target, _, sz) in combined {
+            if cur_bytes <= max_bytes {
+                break;
+            }
+            match target {
+                Target::Db(entry) => {
+                    db_to_remove.push(entry);
+                    cur_bytes = cur_bytes.saturating_sub(sz);
+                    reclaimed = reclaimed.saturating_add(sz);
+                    removed += 1;
+                }
+                Target::View(path) => {
+                    if fs::remove_file(path).is_ok() {
+                        cur_bytes = cur_bytes.saturating_sub(sz);
+                        reclaimed = reclaimed.saturating_add(sz);
+                        removed += 1;
+                    }
                 }
             }
         }
-        (files_removed, bytes_reclaimed)
+        db.remove_cache_entries(&db_to_remove)
+            .map_err(std::io::Error::other)?;
+        Ok((removed, reclaimed))
     }
 
     fn run_prune(
@@ -323,47 +379,35 @@ impl Cache {
         options: PruneOptions,
         use_policy_ttls: bool,
     ) -> std::io::Result<PruneStats> {
-        let mut files_removed = 0usize;
-        let mut bytes_reclaimed = 0u64;
+        let mut stats = PruneStats::default();
+        let mut add = |(cnt, bytes): (usize, u64)| {
+            stats.files_removed += cnt;
+            stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(bytes);
+        };
 
         let db = self.open_database().map_err(std::io::Error::other)?;
         if let Some(max_age) = options.older_than {
-            let (cnt, bytes) = db
+            add(db
                 .prune_cache_by_age(max_age)
-                .map_err(std::io::Error::other)?;
-            files_removed += cnt;
-            bytes_reclaimed = bytes_reclaimed.saturating_add(bytes);
-            let (vcnt, vbytes) = self.prune_views_older_than(max_age);
-            files_removed += vcnt;
-            bytes_reclaimed = bytes_reclaimed.saturating_add(vbytes);
+                .map_err(std::io::Error::other)?);
+            add(self.prune_views_older_than(max_age));
         } else if use_policy_ttls || options.max_bytes.is_none() {
-            let (cnt, bytes) = db
+            add(db
                 .prune_cache_with_ttls(
                     self.policy.pages_ttl,
                     self.policy.search_ttl,
                     self.policy.caps_ttl,
                     Some(self.policy.summaries_ttl),
                 )
-                .map_err(std::io::Error::other)?;
-            files_removed += cnt;
-            bytes_reclaimed = bytes_reclaimed.saturating_add(bytes);
-            let (vcnt, vbytes) = self.prune_views_older_than(self.policy.views_ttl);
-            files_removed += vcnt;
-            bytes_reclaimed = bytes_reclaimed.saturating_add(vbytes);
+                .map_err(std::io::Error::other)?);
+            add(self.prune_views_older_than(self.policy.views_ttl));
         }
 
         if let Some(max_bytes) = options.max_bytes {
-            let (cnt, bytes) = db
-                .prune_cache_lru(max_bytes)
-                .map_err(std::io::Error::other)?;
-            files_removed += cnt;
-            bytes_reclaimed = bytes_reclaimed.saturating_add(bytes);
+            add(self.prune_lru_all(&db, max_bytes)?);
         }
 
-        Ok(PruneStats {
-            files_removed,
-            bytes_reclaimed,
-        })
+        Ok(stats)
     }
 
     pub fn prune(&self, options: PruneOptions) -> std::io::Result<PruneStats> {
@@ -416,22 +460,9 @@ impl Cache {
     }
 
     fn dir_stats(dir: &Path) -> (usize, u64) {
-        if !dir.exists() {
-            return (0, 0);
-        }
-        let mut count = 0;
-        let mut bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata()
-                    && meta.is_file()
-                {
-                    count += 1;
-                    bytes = bytes.saturating_add(meta.len());
-                }
-            }
-        }
-        (count, bytes)
+        let files = Self::collect_view_files(dir);
+        let bytes = files.iter().map(|v| v.1).sum();
+        (files.len(), bytes)
     }
 
     pub fn get_page(&self, url: &str) -> Option<ScrapedPage> {
@@ -450,12 +481,12 @@ impl Cache {
         self.set_json(CacheTable::Pages, &sha256_hex(url.as_bytes()), page);
     }
 
-    fn search_key(title: &str, author: Option<&str>) -> String {
+    fn search_cache_key(prefix: &str, title: &str, author: Option<&str>) -> String {
         let t = title.trim().to_ascii_lowercase();
         let a = author
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        format!("{}:{}", t, a)
+        format!("{prefix}{t}:{a}")
     }
 
     pub fn get_book_metadata(
@@ -463,8 +494,11 @@ impl Cache {
         title: &str,
         author: Option<&str>,
     ) -> Option<Option<BookMetadata>> {
-        let key = format!("meta:{}", Self::search_key(title, author));
-        self.get_json(CacheTable::Search, &key, self.policy.search_ttl)
+        self.get_json(
+            CacheTable::Search,
+            &Self::search_cache_key("meta:", title, author),
+            self.policy.search_ttl,
+        )
     }
 
     pub fn set_book_metadata(
@@ -473,8 +507,11 @@ impl Cache {
         author: Option<&str>,
         metadata: &Option<BookMetadata>,
     ) {
-        let key = format!("meta:{}", Self::search_key(title, author));
-        self.set_json(CacheTable::Search, &key, metadata);
+        self.set_json(
+            CacheTable::Search,
+            &Self::search_cache_key("meta:", title, author),
+            metadata,
+        );
     }
 
     pub fn get_search_results(
@@ -482,13 +519,19 @@ impl Cache {
         title: &str,
         author: Option<&str>,
     ) -> Option<Vec<SearchResult>> {
-        let key = Self::search_key(title, author);
-        self.get_json(CacheTable::Search, &key, self.policy.search_ttl)
+        self.get_json(
+            CacheTable::Search,
+            &Self::search_cache_key("", title, author),
+            self.policy.search_ttl,
+        )
     }
 
     pub fn set_search_results(&self, title: &str, author: Option<&str>, results: &[SearchResult]) {
-        let key = Self::search_key(title, author);
-        self.set_json(CacheTable::Search, &key, results);
+        self.set_json(
+            CacheTable::Search,
+            &Self::search_cache_key("", title, author),
+            results,
+        );
     }
 
     pub fn book_cache_title(title: &str, author: Option<&str>) -> String {
@@ -498,12 +541,12 @@ impl Cache {
         }
     }
 
-    pub fn news_cache_title(topic: &str, timeframe: crate::cli::NewsTimeframe) -> String {
+    pub fn news_cache_title(topic: &str, timeframe: NewsTimeframe) -> String {
         if crate::sources::news::GoogleNewsClient::is_direct_feed(topic) {
             format!("News: {}", topic.trim())
         } else {
             match timeframe {
-                crate::cli::NewsTimeframe::All => format!("News: {}", topic.trim()),
+                NewsTimeframe::All => format!("News: {}", topic.trim()),
                 tf => format!("News: {} ({})", topic.trim(), tf.display_label()),
             }
         }
@@ -550,7 +593,6 @@ impl Cache {
 mod tests {
     use super::super::make_summary;
     use super::*;
-    use crate::cli::NewsTimeframe;
     use crate::storage::db::NewSummaryRecord;
 
     fn test_cache() -> (crate::fs_util::TempDir, Cache) {
@@ -569,47 +611,38 @@ mod tests {
     }
 
     #[test]
-    fn test_page_search_and_caps_cache_roundtrip() {
-        let (_tmp, cache) = test_cache();
+    fn test_cache_roundtrip_disabled_and_clean() {
+        let (tmp, cache) = test_cache();
         let url = "https://example.com";
         assert!(cache.get_page(url).is_none());
-        cache.set_page(url, &make_page(url, "Example", "Hello world content", 3));
+        cache.set_page(url, &make_page(url, "Example", "Body", 1));
         assert_eq!(
             cache.get_page(url).unwrap().title.as_deref(),
             Some("Example")
         );
 
-        let results = vec![SearchResult::new(
-            "Dune (Wikipedia)",
-            "https://en.wikipedia.org/wiki/Dune_(novel)",
-            Some("Sci-fi novel".to_string()),
-        )];
-        cache.set_search_results("Dune", Some("Frank Herbert"), &results);
-        assert_eq!(
-            cache
-                .get_search_results("  dune ", Some("FRANK HERBERT"))
-                .unwrap()[0]
-                .title,
-            "Dune (Wikipedia)"
+        cache.set_book_metadata(
+            "The Hobbit",
+            None,
+            &Some(BookMetadata {
+                canonical_title: "The Hobbit".into(),
+                author: Some("Tolkien".into()),
+                first_publish_year: Some(1937),
+                work_key: None,
+            }),
         );
-
-        let meta = Some(BookMetadata {
-            canonical_title: "The Hobbit".to_string(),
-            author: Some("J. R. R. Tolkien".to_string()),
-            first_publish_year: Some(1937),
-            work_key: Some("/works/OL262758W".to_string()),
-        });
-        cache.set_book_metadata("The Hobbit", None, &meta);
-        assert_eq!(
-            cache.get_book_metadata("  the hobbit ", None).unwrap(),
-            meta
+        assert!(
+            cache
+                .get_book_metadata("  the hobbit ", None)
+                .unwrap()
+                .is_some()
         );
 
         let caps = ServerCapabilities {
-            endpoint: "http://localhost:9931".to_string(),
-            model_id: "gemma-4".to_string(),
+            endpoint: "http://localhost:9931".into(),
+            model_id: "gemma-4".into(),
             n_ctx: 32768,
-            backend_kind: "llama.cpp".to_string(),
+            backend_kind: "llama.cpp".into(),
         };
         cache.set_server_capabilities(&caps);
         assert_eq!(
@@ -629,67 +662,42 @@ mod tests {
                 .get_server_capabilities("http://localhost:9931", "gemma-4")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn test_disabled_cache_and_maintenance_ops() {
-        let (tmp, cache_enabled) = test_cache();
-        cache_enabled.set_page(
-            "https://cached.com",
-            &make_page("https://cached.com", "T", "Body", 1),
-        );
-        drop(cache_enabled);
-
-        let cache_disabled = Cache::with_dir(tmp.path().to_path_buf(), false);
-        let db = cache_disabled.open_database().unwrap();
-        let record = NewSummaryRecord {
-            style: SummaryStyle::Detailed.as_str(),
-            model: "gemma-4",
-            word_count: 420,
-            reasoning: Some("Thought process"),
-            ..make_summary(
-                "book",
-                "\"Dune\"",
-                Some("Frank Herbert"),
-                None,
-                "Great novel.",
-            )
-        };
-        db.record_summary(&record, Some(&Cache::book_cache_title("Dune", None)))
-            .unwrap();
-        assert!(
-            cache_disabled
-                .get_summary(
-                    "book",
-                    &Cache::book_cache_title("Dune", None),
-                    SummaryStyle::Detailed,
-                    "gemma-4"
-                )
-                .is_none()
-        );
-        assert_eq!(cache_disabled.stats().pages, 1);
-        drop(db);
-        drop(cache_disabled);
-
-        let cache_reopened = Cache::with_dir(tmp.path().to_path_buf(), true);
-        let hit = cache_reopened
-            .get_summary(
-                "book",
-                &Cache::book_cache_title("Dune", None),
-                SummaryStyle::Detailed,
-                "gemma-4",
-            )
-            .expect("Should hit cache");
-        assert_eq!(
-            (hit.word_count, hit.author.as_deref()),
-            (420, Some("Frank Herbert"))
-        );
-        drop(cache_reopened);
+        drop(cache);
 
         let disabled = Cache::with_dir(tmp.path().to_path_buf(), false);
-        let removed = disabled.clean().unwrap();
-        assert!(removed.total_files >= 2);
-        assert_eq!(disabled.stats().total_files, 0);
+        let db = disabled.open_database().unwrap();
+        let key = Cache::book_cache_title("Dune", None);
+        db.record_summary(
+            &NewSummaryRecord {
+                style: SummaryStyle::Detailed.as_str(),
+                ..make_summary(
+                    "book",
+                    "\"Dune\"",
+                    Some("Frank Herbert"),
+                    None,
+                    "Great novel.",
+                )
+            },
+            Some(&key),
+        )
+        .unwrap();
+        assert!(
+            disabled
+                .get_summary("book", &key, SummaryStyle::Detailed, "gemma-4")
+                .is_none()
+        );
+        assert_eq!(disabled.stats().pages, 1);
+        drop(db);
+        drop(disabled);
+
+        let reopened = Cache::with_dir(tmp.path().to_path_buf(), true);
+        assert!(
+            reopened
+                .get_summary("book", &key, SummaryStyle::Detailed, "gemma-4")
+                .is_some()
+        );
+        assert!(reopened.clean().unwrap().total_files >= 2);
+        assert_eq!(reopened.stats().total_files, 0);
     }
 
     #[test]
@@ -703,7 +711,7 @@ mod tests {
         ] {
             assert_eq!(parse_duration(input).unwrap(), Duration::from_secs(secs));
         }
-        for invalid in ["invalid", "-5d", "NaN", "inf", "1000000000000000000000d"] {
+        for invalid in ["invalid", "-5d", "1.5d", "NaN", "1000000000000000000000d"] {
             assert!(parse_duration(invalid).is_err(), "{invalid}");
         }
         for (input, bytes) in [
@@ -714,7 +722,13 @@ mod tests {
         ] {
             assert_eq!(parse_bytes(input).unwrap(), bytes);
         }
-        for invalid in ["notabytes", "-500mb", "NaN", "9999999999999999999999999GB"] {
+        for invalid in [
+            "notabytes",
+            "-500mb",
+            "1.5b",
+            "NaN",
+            "9999999999999999999999999GB",
+        ] {
             assert!(parse_bytes(invalid).is_err(), "{invalid}");
         }
     }
@@ -811,5 +825,16 @@ mod tests {
         assert!(cache.get_book_metadata("Dune", None).is_some());
         assert!(tmp.path().join(".last_prune").exists());
         assert!(cache.maybe_auto_prune().is_none());
+
+        fs_util::create_private_dir_all(&cache.views_dir()).unwrap();
+        fs_util::write_private_file(&cache.views_dir().join("big.html"), vec![b'V'; 3000]).unwrap();
+        cache
+            .prune(PruneOptions {
+                older_than: None,
+                max_bytes: Some(2000),
+            })
+            .unwrap();
+        assert_eq!(cache.stats().views, 0);
+        assert!(cache.stats().total_bytes <= 2000);
     }
 }

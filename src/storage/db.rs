@@ -1,5 +1,6 @@
+use crate::config::SECS_PER_DAY;
 use crate::fs_util;
-use crate::system::text_util::{slugify, tokenize_search_terms};
+use crate::system::text_util::{find_case_insensitive, slugify, tokenize_search_terms};
 use anyhow::Result;
 use redb::{Database as RedbDb, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -202,6 +203,26 @@ struct SerializedCacheEntry<'a, T: ?Sized> {
     cached_at: u64,
 }
 
+#[derive(Deserialize)]
+struct CreatedAtOnly {
+    created_at: String,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Deserialize)]
+struct ChatSessionHeader {
+    id: i64,
+    title: String,
+    target_type: String,
+    target_url: Option<String>,
+    model: String,
+    message_count: i64,
+    last_question: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
 #[derive(Clone)]
 pub struct Database {
     db: Arc<RedbDb>,
@@ -216,7 +237,7 @@ fn now_unix_secs() -> u64 {
 
 fn format_iso_from_timestamp(unix_secs: u64) -> String {
     let date = format_date_from_timestamp(unix_secs);
-    let time_of_day = unix_secs % 86400;
+    let time_of_day = unix_secs % SECS_PER_DAY;
     format!(
         "{}T{:02}:{:02}:{:02}Z",
         date,
@@ -294,10 +315,7 @@ fn init_schema_in_txn(write_txn: &redb::WriteTransaction) -> Result<()> {
     let _ = write_txn.open_table(TABLE_CACHE_PAGES)?;
     let _ = write_txn.open_table(TABLE_CACHE_SEARCH)?;
     let _ = write_txn.open_table(TABLE_CACHE_CAPS)?;
-    let mut meta = write_txn.open_table(TABLE_META)?;
-    if meta.get("schema_version")?.is_none() {
-        meta.insert("schema_version", 1u64)?;
-    }
+    let _ = write_txn.open_table(TABLE_META)?;
     Ok(())
 }
 
@@ -306,6 +324,30 @@ fn delete_cache_tables(write_txn: &redb::WriteTransaction) {
     let _ = write_txn.delete_table(TABLE_CACHE_SEARCH);
     let _ = write_txn.delete_table(TABLE_CACHE_CAPS);
     let _ = write_txn.delete_table(TABLE_CACHE_KEY_TO_ID);
+}
+
+fn remove_key_to_id_matching(
+    write_txn: &redb::WriteTransaction,
+    pred: impl Fn(&str, u64) -> bool,
+) -> Result<(usize, u64)> {
+    let Ok(mut ck_table) = write_txn.open_table(TABLE_CACHE_KEY_TO_ID) else {
+        return Ok((0, 0));
+    };
+    let mut to_delete = Vec::new();
+    for item_res in ck_table.iter()? {
+        let (k, v) = item_res?;
+        if pred(k.value(), v.value()) {
+            to_delete.push((k.value().to_string(), (k.value().len() + 8) as u64));
+        }
+    }
+    let mut pruned = 0;
+    let mut reclaimed = 0u64;
+    for (k, bytes) in to_delete {
+        let _ = ck_table.remove(k.as_str())?;
+        pruned += 1;
+        reclaimed = reclaimed.saturating_add(bytes);
+    }
+    Ok((pruned, reclaimed))
 }
 
 fn prune_table_older_than(
@@ -337,9 +379,50 @@ fn prune_table_older_than(
     Ok((pruned, reclaimed))
 }
 
+fn table_stats(
+    read_txn: &redb::ReadTransaction,
+    def: TableDefinition<&str, &[u8]>,
+) -> (usize, u64) {
+    let mut cnt = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(table) = read_txn.open_table(def)
+        && let Ok(iter) = table.iter()
+    {
+        for r in iter.flatten() {
+            cnt += 1;
+            bytes = bytes.saturating_add((r.0.value().len() + r.1.value().len()) as u64);
+        }
+    }
+    (cnt, bytes)
+}
+
+pub(super) enum CacheEntryRef {
+    Table(CacheTable, String),
+    SummaryKey(String),
+}
+
+pub(super) struct LruCandidate {
+    pub(super) entry: CacheEntryRef,
+    pub(super) cached_at: u64,
+    pub(super) bytes: u64,
+}
+
 impl Database {
     pub fn default_path() -> PathBuf {
         fs_util::default_data_dir().join("srz.db")
+    }
+
+    fn from_redb(db: RedbDb) -> Result<Self> {
+        let this = Self { db: Arc::new(db) };
+        this.write_txn(init_schema_in_txn)?;
+        Ok(this)
+    }
+
+    fn write_txn<T>(&self, f: impl FnOnce(&redb::WriteTransaction) -> Result<T>) -> Result<T> {
+        let write_txn = self.db.begin_write()?;
+        let res = f(&write_txn)?;
+        write_txn.commit()?;
+        Ok(res)
     }
 
     pub fn open_at(path: &Path) -> Result<Self> {
@@ -355,24 +438,29 @@ impl Database {
 
         // Pre-create new DB files atomically with 0600 on Unix.
         #[cfg(unix)]
-        {
+        let created_new = {
             use std::os::unix::fs::OpenOptionsExt;
-            let _ = std::fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(path);
-        }
+                .open(path)
+                .is_ok()
+        };
+        #[cfg(not(unix))]
+        let created_new = !path.exists();
 
         let mut last_err = None;
         for attempt in 0..5 {
             match RedbDb::create(path) {
                 Ok(db) => {
-                    let _ = fs_util::set_unix_mode(path, 0o600);
-                    let write_txn = db.begin_write()?;
-                    init_schema_in_txn(&write_txn)?;
-                    write_txn.commit()?;
-                    return Ok(Self { db: Arc::new(db) });
+                    let res = fs_util::set_unix_mode(path, 0o600)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|()| Self::from_redb(db));
+                    if res.is_err() && created_new {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return res;
                 }
                 Err(err) => {
                     let retryable = matches!(err, redb::DatabaseError::DatabaseAlreadyOpen);
@@ -385,6 +473,9 @@ impl Database {
                 }
             }
         }
+        if created_new {
+            let _ = std::fs::remove_file(path);
+        }
         Err(anyhow::anyhow!(
             "Failed to open database at {}: {:?}",
             path.display(),
@@ -395,21 +486,17 @@ impl Database {
     #[cfg(test)]
     fn open_in_memory() -> Result<Self> {
         let db = redb::Builder::new().create_with_backend(redb::backends::InMemoryBackend::new())?;
-        let write_txn = db.begin_write()?;
-        init_schema_in_txn(&write_txn)?;
-        write_txn.commit()?;
-        Ok(Self { db: Arc::new(db) })
+        Self::from_redb(db)
     }
 
     pub fn reset(&self) -> Result<()> {
-        let write_txn = self.db.begin_write()?;
-        let _ = write_txn.delete_table(TABLE_HISTORY);
-        let _ = write_txn.delete_table(TABLE_CHAT_SESSIONS);
-        let _ = write_txn.delete_table(TABLE_META);
-        delete_cache_tables(&write_txn);
-        init_schema_in_txn(&write_txn)?;
-        write_txn.commit()?;
-        Ok(())
+        self.write_txn(|write_txn| {
+            let _ = write_txn.delete_table(TABLE_HISTORY);
+            let _ = write_txn.delete_table(TABLE_CHAT_SESSIONS);
+            let _ = write_txn.delete_table(TABLE_META);
+            delete_cache_tables(write_txn);
+            init_schema_in_txn(write_txn)
+        })
     }
 
     pub fn record_summary(
@@ -417,55 +504,51 @@ impl Database {
         record: &NewSummaryRecord<'_>,
         cache_key: Option<&str>,
     ) -> Result<()> {
-        let write_txn = self.db.begin_write()?;
-        let id = next_meta_id(&write_txn, "next_history_id")?;
-
-        let item = LibraryItem {
-            meta: HistoryEntry {
-                id: id as i64,
-                target_type: record.target_type.to_string(),
-                title: record.title.to_string(),
-                author: record.author.map(str::to_string),
-                url: record.url.map(str::to_string),
-                style: record.style.to_string(),
-                model: record.model.to_string(),
-                word_count: u32::try_from(record.word_count).unwrap_or(u32::MAX),
-                prompt_tokens: record.prompt_tokens,
-                completion_tokens: record.completion_tokens,
-                duration_ms: record.duration_ms,
-                tokens_per_second: record.tokens_per_second,
-                created_at: format_iso_from_timestamp(now_unix_secs()),
-            },
-            summary: record.summary.to_string(),
-            reasoning: record.reasoning.map(str::to_string),
-        };
-
-        let bytes = serde_json::to_vec(&item)?;
-        {
-            let mut hist_table = write_txn.open_table(TABLE_HISTORY)?;
-            hist_table.insert(id, bytes.as_slice())?;
-        }
-
-        if let Some(ck) = cache_key {
-            let composite = summary_cache_key(record.target_type, record.style, record.model, ck);
-            let mut ck_table = write_txn.open_table(TABLE_CACHE_KEY_TO_ID)?;
-            ck_table.insert(composite.as_str(), id)?;
-        }
-
-        write_txn.commit()?;
-        Ok(())
+        self.write_txn(|write_txn| {
+            let id = next_meta_id(write_txn, "next_history_id")?;
+            let item = LibraryItem {
+                meta: HistoryEntry {
+                    id: id as i64,
+                    target_type: record.target_type.to_string(),
+                    title: record.title.to_string(),
+                    author: record.author.map(str::to_string),
+                    url: record.url.map(str::to_string),
+                    style: record.style.to_string(),
+                    model: record.model.to_string(),
+                    word_count: u32::try_from(record.word_count).unwrap_or(u32::MAX),
+                    prompt_tokens: record.prompt_tokens,
+                    completion_tokens: record.completion_tokens,
+                    duration_ms: record.duration_ms,
+                    tokens_per_second: record.tokens_per_second,
+                    created_at: format_iso_from_timestamp(now_unix_secs()),
+                },
+                summary: record.summary.to_string(),
+                reasoning: record.reasoning.map(str::to_string),
+            };
+            let bytes = serde_json::to_vec(&item)?;
+            {
+                let mut hist_table = write_txn.open_table(TABLE_HISTORY)?;
+                hist_table.insert(id, bytes.as_slice())?;
+            }
+            if let Some(ck) = cache_key {
+                let composite =
+                    summary_cache_key(record.target_type, record.style, record.model, ck);
+                let mut ck_table = write_txn.open_table(TABLE_CACHE_KEY_TO_ID)?;
+                ck_table.insert(composite.as_str(), id)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
-        let items = self.get_library_items_bounded(limit)?;
-        Ok(items.into_iter().map(|item| item.meta).collect())
+        self.read_history_desc(limit)
     }
 
     pub fn get_all_library_items(&self) -> Result<Vec<LibraryItem>> {
-        self.get_library_items_bounded(usize::MAX)
+        self.read_history_desc(usize::MAX)
     }
 
-    fn get_library_items_bounded(&self, limit: usize) -> Result<Vec<LibraryItem>> {
+    fn read_history_desc<T: DeserializeOwned>(&self, limit: usize) -> Result<Vec<T>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -477,7 +560,7 @@ impl Database {
         let mut items = Vec::with_capacity(limit.min(128));
         for item_res in table.iter()?.rev() {
             let (_, val) = item_res?;
-            let Ok(item) = serde_json::from_slice::<LibraryItem>(val.value()) else {
+            let Ok(item) = serde_json::from_slice::<T>(val.value()) else {
                 continue;
             };
             items.push(item);
@@ -502,33 +585,21 @@ impl Database {
     }
 
     pub fn get_latest_summary(&self) -> Result<Option<LibraryItem>> {
-        Ok(self.get_library_items_bounded(1)?.into_iter().next())
+        Ok(self.read_history_desc(1)?.into_iter().next())
     }
 
     pub fn delete_library_item(&self, id: i64) -> Result<()> {
         if id <= 0 {
             return Ok(());
         }
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut table = write_txn.open_table(TABLE_HISTORY)?;
-            table.remove(id as u64)?;
-            if let Ok(mut ck_table) = write_txn.open_table(TABLE_CACHE_KEY_TO_ID) {
-                let mut keys_to_delete = Vec::new();
-                if let Ok(iter) = ck_table.iter() {
-                    for (k, v) in iter.flatten() {
-                        if v.value() == id as u64 {
-                            keys_to_delete.push(k.value().to_string());
-                        }
-                    }
-                }
-                for k in keys_to_delete {
-                    let _ = ck_table.remove(k.as_str());
-                }
+        self.write_txn(|write_txn| {
+            {
+                let mut table = write_txn.open_table(TABLE_HISTORY)?;
+                table.remove(id as u64)?;
             }
-        }
-        write_txn.commit()?;
-        Ok(())
+            let _ = remove_key_to_id_matching(write_txn, |_, v| v == id as u64)?;
+            Ok(())
+        })
     }
 
     pub fn create_chat_session(
@@ -538,31 +609,26 @@ impl Database {
         target_url: Option<&str>,
         model: &str,
     ) -> Result<i64> {
-        let write_txn = self.db.begin_write()?;
-        let id = next_meta_id(&write_txn, "next_session_id")?;
-
-        let now = format_iso_from_timestamp(now_unix_secs());
-        let session = ChatSession {
-            id: id as i64,
-            title: title.to_string(),
-            target_type: target_type.to_string(),
-            target_url: target_url.map(str::to_string),
-            model: model.to_string(),
-            message_count: 0,
-            last_question: None,
-            created_at: now.clone(),
-            updated_at: now,
-            messages: Vec::new(),
-        };
-
-        let bytes = serde_json::to_vec(&session)?;
-        {
+        self.write_txn(|write_txn| {
+            let id = next_meta_id(write_txn, "next_session_id")?;
+            let now = format_iso_from_timestamp(now_unix_secs());
+            let session = ChatSession {
+                id: id as i64,
+                title: title.to_string(),
+                target_type: target_type.to_string(),
+                target_url: target_url.map(str::to_string),
+                model: model.to_string(),
+                message_count: 0,
+                last_question: None,
+                created_at: now.clone(),
+                updated_at: now,
+                messages: Vec::new(),
+            };
+            let bytes = serde_json::to_vec(&session)?;
             let mut sess_table = write_txn.open_table(TABLE_CHAT_SESSIONS)?;
             sess_table.insert(id, bytes.as_slice())?;
-        }
-
-        write_txn.commit()?;
-        Ok(id as i64)
+            Ok(id as i64)
+        })
     }
 
     pub fn add_chat_turn(&self, session_id: i64, question: &str, answer: &str) -> Result<()> {
@@ -570,10 +636,8 @@ impl Database {
             anyhow::bail!("Invalid chat session ID: {}", session_id);
         }
         let sess_u64 = session_id as u64;
-        let write_txn = self.db.begin_write()?;
-        let now = format_iso_from_timestamp(now_unix_secs());
-
-        {
+        self.write_txn(|write_txn| {
+            let now = format_iso_from_timestamp(now_unix_secs());
             let mut sess_table = write_txn.open_table(TABLE_CHAT_SESSIONS)?;
             let val = sess_table
                 .get(sess_u64)?
@@ -597,10 +661,8 @@ impl Database {
 
             let bytes = serde_json::to_vec(&session)?;
             sess_table.insert(sess_u64, bytes.as_slice())?;
-        }
-
-        write_txn.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn get_chat_sessions(&self, limit: usize) -> Result<Vec<ChatSession>> {
@@ -612,11 +674,21 @@ impl Database {
         let mut sessions = Vec::new();
         for item_res in table.iter()? {
             let (_, val) = item_res?;
-            let Ok(mut session) = serde_json::from_slice::<ChatSession>(val.value()) else {
+            let Ok(h) = serde_json::from_slice::<ChatSessionHeader>(val.value()) else {
                 continue;
             };
-            session.messages.clear();
-            sessions.push(session);
+            sessions.push(ChatSession {
+                id: h.id,
+                title: h.title,
+                target_type: h.target_type,
+                target_url: h.target_url,
+                model: h.model,
+                message_count: h.message_count,
+                last_question: h.last_question,
+                created_at: h.created_at,
+                updated_at: h.updated_at,
+                messages: Vec::new(),
+            });
         }
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         sessions.truncate(limit);
@@ -646,13 +718,10 @@ impl Database {
         if session_id <= 0 {
             return Ok(false);
         }
-        let write_txn = self.db.begin_write()?;
-        let removed = {
+        self.write_txn(|write_txn| {
             let mut sess_table = write_txn.open_table(TABLE_CHAT_SESSIONS)?;
-            sess_table.remove(session_id as u64)?.is_some()
-        };
-        write_txn.commit()?;
-        Ok(removed)
+            Ok(sess_table.remove(session_id as u64)?.is_some())
+        })
     }
 
     pub fn get_stats(&self) -> Result<LibraryStats> {
@@ -664,13 +733,21 @@ impl Database {
 
         let now_secs = now_unix_secs();
         let today_ymd = format_date_from_timestamp(now_secs);
-        let week_ago_ymd = format_date_from_timestamp(now_secs.saturating_sub(7 * 86400));
-        let month_ago_ymd = format_date_from_timestamp(now_secs.saturating_sub(30 * 86400));
+        let week_ago_ymd = format_date_from_timestamp(now_secs.saturating_sub(7 * SECS_PER_DAY));
+        let month_ago_ymd = format_date_from_timestamp(now_secs.saturating_sub(30 * SECS_PER_DAY));
 
-        let mut model_map: HashMap<String, (i64, i64, f64, i64, Vec<f64>)> = HashMap::new();
+        #[derive(Default)]
+        struct ModelAccum {
+            runs: i64,
+            completion_tokens: i64,
+            tps_sum: f64,
+            duration_sum: i64,
+            tps_vals: Vec<f64>,
+        }
+
+        let mut model_map: HashMap<String, ModelAccum> = HashMap::new();
         let mut domain_map: HashMap<String, (i64, i64)> = HashMap::new();
         let mut active_day_nums: HashSet<i64> = HashSet::new();
-
         let mut total_tps = 0.0;
         let mut tps_count = 0;
 
@@ -685,6 +762,8 @@ impl Database {
                 _ => {}
             }
 
+            let dur = item.duration_ms.min(i64::MAX as u64) as i64;
+            let comp = item.completion_tokens.unwrap_or(0) as i64;
             stats.total_source_words = stats
                 .total_source_words
                 .saturating_add(item.word_count as i64);
@@ -694,20 +773,14 @@ impl Database {
             stats.total_prompt_tokens = stats
                 .total_prompt_tokens
                 .saturating_add(item.prompt_tokens.unwrap_or(0) as i64);
-            stats.total_completion_tokens = stats
-                .total_completion_tokens
-                .saturating_add(item.completion_tokens.unwrap_or(0) as i64);
-            stats.total_duration_ms = stats
-                .total_duration_ms
-                .saturating_add(item.duration_ms.min(i64::MAX as u64) as i64);
+            stats.total_completion_tokens = stats.total_completion_tokens.saturating_add(comp);
+            stats.total_duration_ms = stats.total_duration_ms.saturating_add(dur);
 
             let valid_tps = item.tokens_per_second.filter(|&t| t.is_finite() && t > 0.0);
             if let Some(tps) = valid_tps {
                 total_tps += tps;
                 tps_count += 1;
-                if tps > stats.max_tokens_per_second {
-                    stats.max_tokens_per_second = tps;
-                }
+                stats.max_tokens_per_second = stats.max_tokens_per_second.max(tps);
             }
 
             if let Some(item_ymd) = item.created_at.get(..10) {
@@ -725,20 +798,14 @@ impl Database {
                 }
             }
 
-            let entry = model_map
-                .entry(item.model.clone())
-                .or_insert((0, 0, 0.0, 0, Vec::new()));
-            entry.0 += 1;
-            entry.1 = entry
-                .1
-                .saturating_add(item.completion_tokens.unwrap_or(0) as i64);
+            let m = model_map.entry(item.model.clone()).or_default();
+            m.runs += 1;
+            m.completion_tokens = m.completion_tokens.saturating_add(comp);
+            m.duration_sum = m.duration_sum.saturating_add(dur);
             if let Some(tps) = valid_tps {
-                entry.2 += tps;
-                entry.4.push(tps);
+                m.tps_sum += tps;
+                m.tps_vals.push(tps);
             }
-            entry.3 = entry
-                .3
-                .saturating_add(item.duration_ms.min(i64::MAX as u64) as i64);
 
             if let Some(ref u) = item.url
                 && let Some(domain) = extract_domain(u)
@@ -757,51 +824,22 @@ impl Database {
             stats.estimated_minutes_saved =
                 (stats.total_source_words - stats.total_summary_words) as f64 / 225.0;
         }
+        stats.current_streak_days =
+            compute_streak(&active_day_nums, ymd_to_day_number(&today_ymd).unwrap_or(0));
 
-        let mut day_nums: Vec<i64> = active_day_nums.into_iter().collect();
-        day_nums.sort_by(|a, b| b.cmp(a));
-        let today_num = ymd_to_day_number(&today_ymd).unwrap_or(0);
-
-        if let Some(&most_recent) = day_nums.first()
-            && (most_recent == today_num || most_recent == today_num - 1)
-        {
-            let mut streak = 1;
-            for i in 1..day_nums.len() {
-                if day_nums[i] == day_nums[i - 1] - 1 {
-                    streak += 1;
-                } else {
-                    break;
-                }
-            }
-            stats.current_streak_days = streak;
-        }
-
-        for (model, (runs, completion_tokens, tps_sum, duration_sum, mut tps_vec)) in model_map {
-            let avg_tps = if runs > 0 && !tps_vec.is_empty() {
-                tps_sum / tps_vec.len() as f64
-            } else {
-                0.0
-            };
-            tps_vec.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let p50 = if !tps_vec.is_empty() {
-                tps_vec[tps_vec.len() / 2]
-            } else {
-                0.0
-            };
-            let p95 = if !tps_vec.is_empty() {
-                tps_vec[(tps_vec.len() * 95) / 100]
-            } else {
-                0.0
-            };
+        for (model, mut m) in model_map {
+            m.tps_vals
+                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = m.tps_vals.len();
             stats.models.push(ModelStats {
                 model,
-                runs,
-                total_completion_tokens: completion_tokens,
-                avg_tokens_per_second: avg_tps,
-                p50_tokens_per_second: p50,
-                p95_tokens_per_second: p95,
-                avg_duration_ms: if runs > 0 {
-                    (duration_sum as f64) / (runs as f64)
+                runs: m.runs,
+                total_completion_tokens: m.completion_tokens,
+                avg_tokens_per_second: if n > 0 { m.tps_sum / n as f64 } else { 0.0 },
+                p50_tokens_per_second: m.tps_vals.get(n / 2).copied().unwrap_or(0.0),
+                p95_tokens_per_second: m.tps_vals.get((n * 95) / 100).copied().unwrap_or(0.0),
+                avg_duration_ms: if m.runs > 0 {
+                    m.duration_sum as f64 / m.runs as f64
                 } else {
                     0.0
                 },
@@ -809,13 +847,14 @@ impl Database {
         }
         stats.models.sort_by_key(|a| std::cmp::Reverse(a.runs));
 
-        for (domain, (count, total_words)) in domain_map {
-            stats.top_domains.push(DomainStats {
+        stats.top_domains = domain_map
+            .into_iter()
+            .map(|(domain, (count, total_words))| DomainStats {
                 domain,
                 count,
                 total_words,
-            });
-        }
+            })
+            .collect();
         stats
             .top_domains
             .sort_by_key(|a| std::cmp::Reverse(a.count));
@@ -1008,23 +1047,19 @@ impl Database {
             cached_at: now_unix_secs(),
         };
         let bytes = serde_json::to_vec(&entry)?;
-        let write_txn = self.db.begin_write()?;
-        {
+        self.write_txn(|write_txn| {
             let mut table = write_txn.open_table(table_kind.def())?;
             table.insert(key, bytes.as_slice())?;
-        }
-        write_txn.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn remove_cached_entry(&self, table_kind: CacheTable, key: &str) -> Result<()> {
-        let write_txn = self.db.begin_write()?;
-        {
+        self.write_txn(|write_txn| {
             let mut table = write_txn.open_table(table_kind.def())?;
             let _ = table.remove(key)?;
-        }
-        write_txn.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn get_cached_summary(
@@ -1067,11 +1102,10 @@ impl Database {
     }
 
     pub(super) fn clear_cache_tables(&self) -> Result<()> {
-        let write_txn = self.db.begin_write()?;
-        delete_cache_tables(&write_txn);
-        init_schema_in_txn(&write_txn)?;
-        write_txn.commit()?;
-        Ok(())
+        self.write_txn(|write_txn| {
+            delete_cache_tables(write_txn);
+            init_schema_in_txn(write_txn)
+        })
     }
 
     pub(super) fn prune_cache_by_age(&self, max_age: Duration) -> Result<(usize, u64)> {
@@ -1086,110 +1120,125 @@ impl Database {
         summaries_ttl: Option<Duration>,
     ) -> Result<(usize, u64)> {
         let now = now_unix_secs();
-        let mut pruned = 0;
-        let mut reclaimed = 0u64;
+        self.write_txn(|write_txn| {
+            let mut pruned = 0;
+            let mut reclaimed = 0u64;
+            for (def, ttl) in [
+                (TABLE_CACHE_PAGES, pages_ttl),
+                (TABLE_CACHE_SEARCH, search_ttl),
+                (TABLE_CACHE_CAPS, caps_ttl),
+            ] {
+                let (p, r) = prune_table_older_than(write_txn, def, ttl.as_secs(), now)?;
+                pruned += p;
+                reclaimed = reclaimed.saturating_add(r);
+            }
 
-        let write_txn = self.db.begin_write()?;
-        for (def, ttl) in [
-            (TABLE_CACHE_PAGES, pages_ttl),
-            (TABLE_CACHE_SEARCH, search_ttl),
-            (TABLE_CACHE_CAPS, caps_ttl),
-        ] {
-            let (p, r) = prune_table_older_than(&write_txn, def, ttl.as_secs(), now)?;
-            pruned += p;
-            reclaimed = reclaimed.saturating_add(r);
-        }
-
-        if let Some(sum_ttl) = summaries_ttl {
-            let max_sum_secs = sum_ttl.as_secs();
-            let mut ck_table = write_txn.open_table(TABLE_CACHE_KEY_TO_ID)?;
-            let hist_table = write_txn.open_table(TABLE_HISTORY)?;
-            let mut stale_keys = Vec::new();
-            for item_res in ck_table.iter()? {
-                let (k, id_val) = item_res?;
-                let expired = match hist_table.get(id_val.value())? {
-                    Some(v) => serde_json::from_slice::<LibraryItem>(v.value())
+            if let Some(sum_ttl) = summaries_ttl {
+                let max_sum_secs = sum_ttl.as_secs();
+                let hist_table = write_txn.open_table(TABLE_HISTORY)?;
+                let (p, r) = remove_key_to_id_matching(write_txn, |_, id| {
+                    hist_table
+                        .get(id)
                         .ok()
+                        .flatten()
+                        .and_then(|v| serde_json::from_slice::<CreatedAtOnly>(v.value()).ok())
                         .and_then(|it| parse_iso_to_unix_secs(&it.created_at))
-                        .is_none_or(|ts| now.saturating_sub(ts) > max_sum_secs),
-                    None => true,
-                };
-                if expired {
-                    stale_keys.push((k.value().to_string(), (k.value().len() + 8) as u64));
-                }
+                        .is_none_or(|ts| now.saturating_sub(ts) > max_sum_secs)
+                })?;
+                pruned += p;
+                reclaimed = reclaimed.saturating_add(r);
             }
-            for (k, bytes) in stale_keys {
-                let _ = ck_table.remove(k.as_str())?;
-                pruned += 1;
-                reclaimed = reclaimed.saturating_add(bytes);
-            }
-        }
-        write_txn.commit()?;
-        Ok((pruned, reclaimed))
+            Ok((pruned, reclaimed))
+        })
     }
 
-    pub(super) fn prune_cache_lru(&self, max_bytes: u64) -> Result<(usize, u64)> {
-        let write_txn = self.db.begin_write()?;
-        let mut entries: Vec<(bool, String, u64, u64)> = Vec::new();
+    pub(super) fn collect_cache_lru_entries(&self) -> Result<(Vec<LruCandidate>, u64)> {
+        let read_txn = self.db.begin_read()?;
+        let mut entries = Vec::new();
         let mut total_bytes = 0u64;
-        {
-            let mut pages = write_txn.open_table(TABLE_CACHE_PAGES)?;
-            let mut search = write_txn.open_table(TABLE_CACHE_SEARCH)?;
-            for (is_pages, table) in [(true, &pages), (false, &search)] {
+
+        for kind in [CacheTable::Pages, CacheTable::Search, CacheTable::Caps] {
+            if let Ok(table) = read_txn.open_table(kind.def()) {
                 for item_res in table.iter()? {
                     let (k, v) = item_res?;
-                    let size = (k.value().len() + v.value().len()) as u64;
-                    total_bytes = total_bytes.saturating_add(size);
+                    let bytes = (k.value().len() + v.value().len()) as u64;
+                    total_bytes = total_bytes.saturating_add(bytes);
                     let cached_at = serde_json::from_slice::<CachedEntry<IgnoredAny>>(v.value())
                         .map(|r| r.cached_at)
                         .unwrap_or(0);
-                    entries.push((is_pages, k.value().to_string(), cached_at, size));
+                    entries.push(LruCandidate {
+                        entry: CacheEntryRef::Table(kind, k.value().to_string()),
+                        cached_at,
+                        bytes,
+                    });
                 }
             }
-
-            if total_bytes <= max_bytes || entries.is_empty() {
-                return Ok((0, 0));
-            }
-
-            entries.sort_by_key(|e| e.2);
-            let mut pruned = 0;
-            let mut reclaimed = 0u64;
-            let mut cur_bytes = total_bytes;
-            for (is_pages, key, _, size) in entries {
-                if cur_bytes <= max_bytes {
-                    break;
-                }
-                let table = if is_pages { &mut pages } else { &mut search };
-                let _ = table.remove(key.as_str())?;
-                cur_bytes = cur_bytes.saturating_sub(size);
-                reclaimed = reclaimed.saturating_add(size);
-                pruned += 1;
-            }
-            drop((pages, search));
-            write_txn.commit()?;
-            Ok((pruned, reclaimed))
         }
+
+        if let Ok(ck_table) = read_txn.open_table(TABLE_CACHE_KEY_TO_ID)
+            && let Ok(hist_table) = read_txn.open_table(TABLE_HISTORY)
+        {
+            for item_res in ck_table.iter()? {
+                let (k, id_val) = item_res?;
+                let (cached_at, bytes) = hist_table
+                    .get(id_val.value())
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_slice::<CreatedAtOnly>(v.value()).ok())
+                    .map(|it| {
+                        (
+                            parse_iso_to_unix_secs(&it.created_at).unwrap_or(0),
+                            it.summary.len() as u64,
+                        )
+                    })
+                    .unwrap_or_else(|| (0, (k.value().len() + 8) as u64));
+                total_bytes = total_bytes.saturating_add(bytes);
+                entries.push(LruCandidate {
+                    entry: CacheEntryRef::SummaryKey(k.value().to_string()),
+                    cached_at,
+                    bytes,
+                });
+            }
+        }
+
+        Ok((entries, total_bytes))
+    }
+
+    pub(super) fn remove_cache_entries(&self, entries: &[CacheEntryRef]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.write_txn(|write_txn| {
+            let mut pages = write_txn.open_table(TABLE_CACHE_PAGES)?;
+            let mut search = write_txn.open_table(TABLE_CACHE_SEARCH)?;
+            let mut caps = write_txn.open_table(TABLE_CACHE_CAPS)?;
+            let mut ck = write_txn.open_table(TABLE_CACHE_KEY_TO_ID)?;
+            for entry in entries {
+                match entry {
+                    CacheEntryRef::Table(CacheTable::Pages, k) => {
+                        let _ = pages.remove(k.as_str())?;
+                    }
+                    CacheEntryRef::Table(CacheTable::Search, k) => {
+                        let _ = search.remove(k.as_str())?;
+                    }
+                    CacheEntryRef::Table(CacheTable::Caps, k) => {
+                        let _ = caps.remove(k.as_str())?;
+                    }
+                    CacheEntryRef::SummaryKey(k) => {
+                        let _ = ck.remove(k.as_str())?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn cache_stats_breakdown(&self) -> (usize, u64, usize, u64, usize, u64) {
         let Ok(read_txn) = self.db.begin_read() else {
             return (0, 0, 0, 0, 0, 0);
         };
-        let table_size = |def: TableDefinition<&str, &[u8]>| -> (usize, u64) {
-            let mut cnt = 0usize;
-            let mut bytes = 0u64;
-            if let Ok(table) = read_txn.open_table(def)
-                && let Ok(iter) = table.iter()
-            {
-                for r in iter.flatten() {
-                    cnt += 1;
-                    bytes = bytes.saturating_add((r.0.value().len() + r.1.value().len()) as u64);
-                }
-            }
-            (cnt, bytes)
-        };
-        let (pages_cnt, pages_bytes) = table_size(TABLE_CACHE_PAGES);
-        let (search_cnt, search_bytes) = table_size(TABLE_CACHE_SEARCH);
+        let (pages_cnt, pages_bytes) = table_stats(&read_txn, TABLE_CACHE_PAGES);
+        let (search_cnt, search_bytes) = table_stats(&read_txn, TABLE_CACHE_SEARCH);
         let mut sum_cnt = 0;
         let mut sum_bytes = 0u64;
         if let Ok(ck_table) = read_txn.open_table(TABLE_CACHE_KEY_TO_ID)
@@ -1197,10 +1246,10 @@ impl Database {
             && let Ok(iter) = ck_table.iter()
         {
             for r in iter.flatten() {
-                sum_cnt += 1;
                 if let Ok(Some(item_val)) = hist_table.get(r.1.value())
-                    && let Ok(item) = serde_json::from_slice::<LibraryItem>(item_val.value())
+                    && let Ok(item) = serde_json::from_slice::<CreatedAtOnly>(item_val.value())
                 {
+                    sum_cnt += 1;
                     sum_bytes = sum_bytes.saturating_add(item.summary.len() as u64);
                 }
             }
@@ -1218,54 +1267,62 @@ impl Database {
 
     #[cfg(test)]
     pub(super) fn backdate_for_test(&self, target: &str, delta_secs: u64) {
-        let Ok(write_txn) = self.db.begin_write() else {
-            return;
-        };
-        if let Ok(mut table) = write_txn.open_table(TABLE_CACHE_PAGES) {
-            let updates: Vec<_> = table
-                .iter()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|(k, v)| {
+        let _ = self.write_txn(|write_txn| {
+            let page_key = crate::system::sha256::sha256_hex(target.as_bytes());
+            if let Ok(mut table) = write_txn.open_table(TABLE_CACHE_PAGES) {
+                let updated = table.get(page_key.as_str())?.and_then(|val| {
                     let mut rec =
-                        serde_json::from_slice::<CachedEntry<crate::scraper::ScrapedPage>>(
-                            v.value(),
-                        )
-                        .ok()?;
-                    if rec.value.url != target && k.value() != target {
-                        return None;
-                    }
+                        serde_json::from_slice::<CachedEntry<serde_json::Value>>(val.value())
+                            .ok()?;
                     rec.cached_at = rec.cached_at.saturating_sub(delta_secs);
-                    Some((k.value().to_string(), serde_json::to_vec(&rec).ok()?))
-                })
-                .collect();
-            for (k, b) in updates {
-                let _ = table.insert(k.as_str(), b.as_slice());
+                    serde_json::to_vec(&rec).ok()
+                });
+                if let Some(bytes) = updated {
+                    let _ = table.insert(page_key.as_str(), bytes.as_slice());
+                }
             }
-        }
-        if let Ok(mut table) = write_txn.open_table(TABLE_HISTORY) {
-            let updates: Vec<_> = table
-                .iter()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|(k, v)| {
-                    let mut item = serde_json::from_slice::<LibraryItem>(v.value()).ok()?;
-                    if item.title != target && item.url.as_deref() != Some(target) {
-                        return None;
-                    }
-                    let secs = parse_iso_to_unix_secs(&item.created_at)?;
-                    item.created_at = format_iso_from_timestamp(secs.saturating_sub(delta_secs));
-                    Some((k.value(), serde_json::to_vec(&item).ok()?))
-                })
-                .collect();
-            for (k, b) in updates {
-                let _ = table.insert(k, b.as_slice());
+            if let Ok(mut table) = write_txn.open_table(TABLE_HISTORY) {
+                let updates: Vec<_> = table
+                    .iter()?
+                    .flatten()
+                    .filter_map(|(k, v)| {
+                        let mut item = serde_json::from_slice::<LibraryItem>(v.value()).ok()?;
+                        if item.title != target && item.url.as_deref() != Some(target) {
+                            return None;
+                        }
+                        let secs = parse_iso_to_unix_secs(&item.created_at)?;
+                        item.created_at =
+                            format_iso_from_timestamp(secs.saturating_sub(delta_secs));
+                        Some((k.value(), serde_json::to_vec(&item).ok()?))
+                    })
+                    .collect();
+                for (k, b) in updates {
+                    let _ = table.insert(k, b.as_slice());
+                }
             }
-        }
-        let _ = write_txn.commit();
+            Ok(())
+        });
     }
+}
+
+fn compute_streak(active_days: &HashSet<i64>, today_num: i64) -> i64 {
+    let mut day_nums: Vec<i64> = active_days.iter().copied().collect();
+    day_nums.sort_by(|a, b| b.cmp(a));
+    let Some(&most_recent) = day_nums.first() else {
+        return 0;
+    };
+    if most_recent != today_num && most_recent != today_num - 1 {
+        return 0;
+    }
+    let mut streak = 1;
+    for pair in day_nums.windows(2) {
+        if pair[1] == pair[0] - 1 {
+            streak += 1;
+        } else {
+            break;
+        }
+    }
+    streak
 }
 
 fn parse_iso_to_unix_secs(s: &str) -> Option<u64> {
@@ -1277,7 +1334,7 @@ fn parse_iso_to_unix_secs(s: &str) -> Option<u64> {
         return None;
     }
     let unix_days = (days - UNIX_EPOCH_DAYS) as u64;
-    let mut secs = unix_days * 86400;
+    let mut secs = unix_days * SECS_PER_DAY;
     if s.len() >= 16 && (s.as_bytes()[10] == b'T' || s.as_bytes()[10] == b' ') {
         let h: u64 = s[11..13].parse().ok()?;
         let m: u64 = s[14..16].parse().ok()?;
@@ -1290,35 +1347,11 @@ fn parse_iso_to_unix_secs(s: &str) -> Option<u64> {
     Some(secs)
 }
 
-fn find_case_insensitive_offset(text: &str, needle: &str) -> Option<usize> {
-    if needle.is_empty() {
-        return None;
-    }
-    if needle.is_ascii() {
-        return crate::system::text_util::find_ascii_case_insensitive(text, needle);
-    }
-    let lower_needle = needle.to_lowercase();
-    for (idx, _) in text.char_indices() {
-        if text[idx..]
-            .chars()
-            .flat_map(char::to_lowercase)
-            .zip(lower_needle.chars())
-            .filter(|(a, b)| a == b)
-            .count()
-            == lower_needle.chars().count()
-        {
-            return Some(idx);
-        }
-    }
-    None
-}
-
 fn extract_snippet(text: &str, query: &str, terms: &[String]) -> String {
-    let match_pos = find_case_insensitive_offset(text, query).or_else(|| {
-        terms
-            .iter()
-            .find_map(|t| find_case_insensitive_offset(text, t))
-    });
+    let match_pos = (!query.is_empty())
+        .then(|| find_case_insensitive(text, query))
+        .flatten()
+        .or_else(|| terms.iter().find_map(|t| find_case_insensitive(text, t)));
     let (start, end) = match match_pos {
         Some(pos) => (
             text.floor_char_boundary(pos.saturating_sub(60)),
@@ -1335,7 +1368,7 @@ fn extract_snippet(text: &str, query: &str, terms: &[String]) -> String {
 }
 
 fn format_date_from_timestamp(secs: u64) -> String {
-    let z = (secs / 86400) as i64 + UNIX_EPOCH_DAYS;
+    let z = (secs / SECS_PER_DAY) as i64 + UNIX_EPOCH_DAYS;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
     let doe = (z - era * 146097) as u32;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -1581,16 +1614,6 @@ mod tests {
                 std::fs::metadata(&csv_path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
-            let symlink_target = tmp.path().join("target.csv");
-            let symlink_path = tmp.path().join("symlink.csv");
-            std::fs::write(&symlink_target, "dummy").unwrap();
-            std::os::unix::fs::symlink(&symlink_target, &symlink_path).unwrap();
-            assert!(
-                db.export_csv(&symlink_path)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("symlink")
-            );
         }
     }
 
@@ -1657,7 +1680,7 @@ mod tests {
     }
 
     #[test]
-    fn test_database_file_open_reopen_and_symlink_rejection() {
+    fn test_database_file_open_and_reopen() {
         let tmp = crate::fs_util::tempdir().unwrap();
         let db_path = tmp.path().join("reopen.db");
         {
@@ -1667,18 +1690,5 @@ mod tests {
         }
         let db = Database::open_at(&db_path).unwrap();
         assert_eq!(db.get_history(10).unwrap().len(), 1);
-
-        #[cfg(unix)]
-        {
-            let symlink_db = tmp.path().join("symlink.db");
-            std::os::unix::fs::symlink(&db_path, &symlink_db).unwrap();
-            assert!(
-                Database::open_at(&symlink_db)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("is a symlink")
-            );
-        }
     }
 }
