@@ -207,16 +207,6 @@ impl Cache {
 
     /// Opens or reuses the embedded database handle regardless of whether `--no-cache` is set.
     pub fn open_database(&self) -> anyhow::Result<Database> {
-        {
-            let guard = self
-                .db
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-            if let Some(db) = guard.as_ref() {
-                return Ok(db.clone());
-            }
-        }
-        let res = Database::open_at(&self.db_path);
         let mut guard = self
             .db
             .lock()
@@ -224,7 +214,7 @@ impl Cache {
         if let Some(db) = guard.as_ref() {
             return Ok(db.clone());
         }
-        let database = res?;
+        let database = Database::open_at(&self.db_path)?;
         *guard = Some(database.clone());
         Ok(database)
     }
@@ -353,20 +343,17 @@ impl Cache {
             if cur_bytes <= max_bytes {
                 break;
             }
-            match target {
+            let deleted = match target {
                 Target::Db(entry) => {
                     db_to_remove.push(entry);
-                    cur_bytes = cur_bytes.saturating_sub(sz);
-                    reclaimed = reclaimed.saturating_add(sz);
-                    removed += 1;
+                    true
                 }
-                Target::View(path) => {
-                    if fs::remove_file(path).is_ok() {
-                        cur_bytes = cur_bytes.saturating_sub(sz);
-                        reclaimed = reclaimed.saturating_add(sz);
-                        removed += 1;
-                    }
-                }
+                Target::View(path) => fs::remove_file(path).is_ok(),
+            };
+            if deleted {
+                cur_bytes = cur_bytes.saturating_sub(sz);
+                reclaimed = reclaimed.saturating_add(sz);
+                removed += 1;
             }
         }
         db.remove_cache_entries(&db_to_remove)

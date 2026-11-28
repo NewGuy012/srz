@@ -421,7 +421,10 @@ impl UpgradeResult {
 fn is_allowed_upgrade_host(host: &str) -> bool {
     matches!(
         host.trim_end_matches('.').to_ascii_lowercase().as_str(),
-        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
     )
 }
 
@@ -789,33 +792,34 @@ pub(crate) async fn run_upgrade(
     .with_context(|| format!("Failed to stage temporary binary in {:?}", temp_dir))?;
     drop(binary_bytes);
 
-    let verified_version = match Command::new(&temp_path).arg("--version").output() {
-        Ok(out) if out.status.success() => {
-            let v_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let parsed = v_str
-                .split_whitespace()
-                .last()
-                .and_then(|tok| Version::parse(tok).ok());
-            if parsed.as_ref() != Some(&target_version) {
-                let _ = std::fs::remove_file(&temp_path);
-                bail!(
-                    "Staged binary version mismatch (expected {}, got '{}')",
-                    target_tag,
-                    v_str
-                );
-            }
+    let ver_res: Result<String> = (|| {
+        let out = Command::new(&temp_path)
+            .arg("--version")
+            .output()
+            .context("Failed to execute staged binary for verification")?;
+        anyhow::ensure!(
+            out.status.success(),
+            "Staged binary failed verification (`--version` exited with {})",
+            out.status
+        );
+        let v_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let parsed = v_str
+            .split_whitespace()
+            .last()
+            .and_then(|tok| Version::parse(tok).ok());
+        anyhow::ensure!(
+            parsed.as_ref() == Some(&target_version),
+            "Staged binary version mismatch (expected {}, got '{}')",
+            target_tag,
             v_str
-        }
-        Ok(out) => {
-            let _ = std::fs::remove_file(&temp_path);
-            bail!(
-                "Staged binary failed verification (`--version` exited with {})",
-                out.status
-            );
-        }
+        );
+        Ok(v_str)
+    })();
+    let verified_version = match ver_res {
+        Ok(v) => v,
         Err(err) => {
             let _ = std::fs::remove_file(&temp_path);
-            return Err(err).context("Failed to execute staged binary for verification");
+            return Err(err);
         }
     };
 
@@ -845,6 +849,7 @@ mod tests {
     fn test_validate_upgrade_redirect_url() {
         for ok in [
             "https://github.com/NewGuy012/srz/releases/download/v1.0.0/srz.tar.gz",
+            "https://api.github.com/repos/NewGuy012/srz/releases/latest",
             "https://objects.githubusercontent.com/release/srz.tar.gz",
             "https://release-assets.githubusercontent.com/release/srz.tar.gz",
         ] {

@@ -450,6 +450,12 @@ impl Database {
         #[cfg(not(unix))]
         let created_new = !path.exists();
 
+        let rm_empty_stub = || {
+            if created_new && std::fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+                let _ = std::fs::remove_file(path);
+            }
+        };
+
         let mut last_err = None;
         for attempt in 0..5 {
             match RedbDb::create(path) {
@@ -457,8 +463,8 @@ impl Database {
                     let res = fs_util::set_unix_mode(path, 0o600)
                         .map_err(anyhow::Error::from)
                         .and_then(|()| Self::from_redb(db));
-                    if res.is_err() && created_new {
-                        let _ = std::fs::remove_file(path);
+                    if res.is_err() {
+                        rm_empty_stub();
                     }
                     return res;
                 }
@@ -473,9 +479,7 @@ impl Database {
                 }
             }
         }
-        if created_new {
-            let _ = std::fs::remove_file(path);
-        }
+        rm_empty_stub();
         Err(anyhow::anyhow!(
             "Failed to open database at {}: {:?}",
             path.display(),
