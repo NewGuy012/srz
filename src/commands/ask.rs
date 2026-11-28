@@ -1,6 +1,8 @@
 use crate::cache::Cache;
 use crate::chunker::TokenizerKind;
-use crate::commands::{print_dim_line, print_execution_error, print_json, read_line_bounded};
+use crate::commands::{
+    print_dim_line, print_execution_error, print_json, println_styled, read_line_bounded,
+};
 use crate::config::{AskSource, Cli, PagingMode};
 use crate::db::Database;
 use crate::engine::compressor::select_relevant_context_bm25;
@@ -8,11 +10,10 @@ use crate::engine::llm::{LlmClient, RequestMessage, StreamMode};
 use crate::engine::prompts::format_untrusted_section;
 use crate::render::target_icon;
 use crate::scraper::WebScraper;
-use crate::search::{BookSearcher, rank_candidates};
 use crate::system::text_util::is_http_url;
 use crate::ui::{
-    Ui, display_summary_full, file_url, render_markdown, sanitize_terminal_text,
-    sanitize_terminal_text_cow, sanitize_title,
+    Ui, display_summary_full, render_markdown, sanitize_terminal_text, sanitize_terminal_text_cow,
+    sanitize_title,
 };
 use anyhow::{Context, Result};
 use std::borrow::Cow;
@@ -20,8 +21,8 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use super::summarize::{
-    canonical_file_url_string, fetch_or_cache_page_with, fetch_url_content, load_file_with_cache,
-    target_type_for_url,
+    fetch_url_content, file_info, load_file_with_cache, prepare_book_query,
+    resolve_book_reference_context, save_output_file, target_type_for_url,
 };
 
 const ASK_SYSTEM_PROMPT: &str = "You are an expert reading assistant. Answer questions accurately, clearly, and concisely based strictly on the provided document content.\n\
@@ -41,21 +42,27 @@ async fn resolve_cached_page_or_fetch(
     fallback_content: String,
 ) -> (String, String) {
     if let Some(u) = url {
-        if let Some(page) = cache.get_page(u) {
-            return (page.title.unwrap_or(fallback_title), page.content);
-        }
-        if target_type != "news"
-            && is_http_url(u)
-            && let Ok(page) = fetch_url_content(u, scraper, cache, false).await
-        {
-            return (page.title.unwrap_or(fallback_title), page.content);
-        }
         if target_type == "file" && !is_http_url(u) {
             let path = Path::new(u);
-            if path.exists()
-                && let Ok((doc, _)) = load_file_with_cache(path, scraper, cache).await
+            if let (_, Some(fk)) = file_info(path)
+                && let Some(page) = cache.get_page(&fk)
+            {
+                return (page.title.unwrap_or(fallback_title), page.content);
+            }
+            if path.is_file()
+                && let Ok((doc, _, _)) = load_file_with_cache(path, scraper, cache).await
             {
                 return (doc.title.unwrap_or_else(|| u.to_string()), doc.content);
+            }
+        } else {
+            if let Some(page) = cache.get_page(u) {
+                return (page.title.unwrap_or(fallback_title), page.content);
+            }
+            if target_type != "news"
+                && is_http_url(u)
+                && let Ok(page) = fetch_url_content(u, scraper, cache, false).await
+            {
+                return (page.title.unwrap_or(fallback_title), page.content);
             }
         }
     }
@@ -63,72 +70,11 @@ async fn resolve_cached_page_or_fetch(
     (fallback_title, fallback_content)
 }
 
-async fn resolve_book_context(
-    title: &str,
-    author: Option<&str>,
-    scraper: &WebScraper,
-    cache: &Cache,
-) -> Result<(String, String, String, Option<String>)> {
-    Ui::info(&format!(
-        "Searching online for book '{}'...",
-        sanitize_title(title)
-    ));
-    let searcher = BookSearcher::with_client(scraper.client().clone());
-    let (meta_opt, mut candidates) = tokio::join!(
-        searcher.resolve_book_metadata(title, author),
-        searcher.search_raw_candidates(title, author)
-    );
-    let (effective_title, effective_author, work_key) = if let Some(meta) = meta_opt {
-        (
-            meta.canonical_title,
-            meta.author.or_else(|| author.map(str::to_string)),
-            meta.work_key,
-        )
-    } else {
-        (title.to_string(), author.map(str::to_string), None)
-    };
-    rank_candidates(
-        &effective_title,
-        effective_author.as_deref(),
-        &mut candidates,
-    );
-
-    for cand in &candidates {
-        if let Ok(page) =
-            fetch_or_cache_page_with(&cand.url, cache, None, scraper.scrape(&cand.url)).await
-        {
-            Ui::info(&format!(
-                "Using online reference: {} ({})",
-                sanitize_title(&cand.title),
-                cand.url
-            ));
-            let resolved_title = page.title.unwrap_or_else(|| effective_title.clone());
-            return Ok((
-                resolved_title,
-                page.content,
-                "book".to_string(),
-                Some(cand.url.clone()),
-            ));
-        }
-    }
-
-    if let Some(work_key) = work_key
-        && let Some(desc) = searcher.fetch_work_description(&work_key).await
-    {
-        let work_url = format!(
-            "https://openlibrary.org/{}",
-            work_key.trim().trim_start_matches('/')
-        );
-        return Ok((effective_title, desc, "book".to_string(), Some(work_url)));
-    }
-
-    anyhow::bail!("Could not resolve online reference for book: '{title}'");
-}
-
 async fn resolve_document_context(
     source: &AskSource,
     scraper: &WebScraper,
     cache: &Cache,
+    args: &Cli,
     db_opt: Option<&Database>,
 ) -> Result<(String, String, String, Option<String>)> {
     match source {
@@ -139,11 +85,7 @@ async fn resolve_document_context(
             Ok((title, page.content, target_type, Some(url.clone())))
         }
         AskSource::Document(path) => {
-            if !path.exists() {
-                anyhow::bail!("File not found: {:?}", path);
-            }
-            let (doc, _) = load_file_with_cache(path, scraper, cache).await?;
-            let canonical = canonical_file_url_string(path);
+            let (doc, _, canonical) = load_file_with_cache(path, scraper, cache).await?;
             Ok((
                 doc.title.unwrap_or_else(|| path.display().to_string()),
                 doc.content,
@@ -152,79 +94,84 @@ async fn resolve_document_context(
             ))
         }
         AskSource::Book { title, author } => {
-            resolve_book_context(title, author.as_deref(), scraper, cache).await
+            let mut prep = prepare_book_query(title, author.as_deref(), scraper, cache).await;
+            let resolved_title = prep.resolved_title.clone();
+            let (url, page_title, content, _) =
+                resolve_book_reference_context(&mut prep, scraper, cache, args)
+                    .await
+                    .with_context(|| {
+                        format!("Could not resolve online reference for book: '{title}'")
+                    })?;
+            Ok((
+                page_title.unwrap_or(resolved_title),
+                content,
+                "book".to_string(),
+                Some(url),
+            ))
         }
-        AskSource::LibraryQuery(query) => {
-            let db = db_opt.context("Database unavailable to search saved library")?;
-            let hit = db
-                .search(query)?
-                .into_iter()
-                .next()
-                .with_context(|| format!("No saved summary found matching '{query}'"))?;
-            Ui::info(&format!(
-                "Matched library document: '{}'",
-                sanitize_title(&hit.title)
-            ));
-            let item_opt = db.get_library_item_by_id(hit.id).ok().flatten();
-            let target_type = item_opt
-                .as_ref()
-                .map(|item| item.target_type.clone())
-                .unwrap_or_else(|| "web".to_string());
-            let fallback_summary = item_opt.map(|item| item.summary).unwrap_or(hit.snippet);
+        AskSource::LibraryQuery(_) | AskSource::LibraryId(_) | AskSource::Latest => {
+            let db = db_opt.context("Database unavailable")?;
+            let (target_type, url, title, fallback) = match source {
+                AskSource::LibraryQuery(query) => {
+                    let hit =
+                        db.search(query)?.into_iter().next().with_context(|| {
+                            format!("No saved summary found matching '{query}'")
+                        })?;
+                    Ui::info(&format!(
+                        "Matched library document: '{}'",
+                        sanitize_title(&hit.title)
+                    ));
+                    let item = db.get_library_item_by_id(hit.id).ok().flatten();
+                    (
+                        item.as_ref()
+                            .map_or_else(|| "web".to_string(), |i| i.target_type.clone()),
+                        hit.url,
+                        hit.title,
+                        item.map_or(hit.snippet, |i| i.summary),
+                    )
+                }
+                AskSource::LibraryId(id) => {
+                    let item = db
+                        .get_library_item_by_id(*id)?
+                        .with_context(|| format!("Library entry #{id} not found"))?;
+                    Ui::info(&format!(
+                        "Answering based on library entry: '{}'",
+                        sanitize_title(&item.meta.title)
+                    ));
+                    (
+                        item.meta.target_type,
+                        item.meta.url,
+                        item.meta.title,
+                        item.summary,
+                    )
+                }
+                AskSource::Latest => {
+                    let latest = db.get_latest_summary()?.context(
+                        "No previous summary found in history. Specify a source explicitly:\n  srz ask --web <URL> <QUESTION>\n  srz ask --document <PATH> <QUESTION>",
+                    )?;
+                    Ui::info(&format!(
+                        "Answering based on latest read: '{}'",
+                        sanitize_title(&latest.title)
+                    ));
+                    (
+                        latest.meta.target_type,
+                        latest.meta.url,
+                        latest.meta.title,
+                        latest.summary,
+                    )
+                }
+                _ => unreachable!(),
+            };
             let (title, content) = resolve_cached_page_or_fetch(
                 scraper,
                 cache,
                 &target_type,
-                hit.url.as_deref(),
-                hit.title,
-                fallback_summary,
+                url.as_deref(),
+                title,
+                fallback,
             )
             .await;
-            Ok((title, content, target_type, hit.url))
-        }
-        AskSource::LibraryId(id) => {
-            let db = db_opt.context("Database unavailable to load saved library item")?;
-            let item = db
-                .get_library_item_by_id(*id)?
-                .with_context(|| format!("Library entry #{id} not found"))?;
-            Ui::info(&format!(
-                "Answering based on library entry: '{}'",
-                sanitize_title(&item.meta.title)
-            ));
-            let (title, content) = resolve_cached_page_or_fetch(
-                scraper,
-                cache,
-                &item.meta.target_type,
-                item.meta.url.as_deref(),
-                item.meta.title,
-                item.summary,
-            )
-            .await;
-            Ok((title, content, item.meta.target_type, item.meta.url))
-        }
-        AskSource::Latest => {
-            let db = db_opt.context("Database unavailable to look up previous summary")?;
-            let latest = db.get_latest_summary()?.context(
-                "No previous summary found in history. Specify a source explicitly:\n  srz ask --web <URL> <QUESTION>\n  srz ask --document <PATH> <QUESTION>",
-            )?;
-
-            Ui::info(&format!(
-                "Answering based on latest read: '{}'",
-                sanitize_title(&latest.title)
-            ));
-
-            let latest_url = latest.meta.url.clone();
-            let latest_type = latest.meta.target_type.clone();
-            let (title, content) = resolve_cached_page_or_fetch(
-                scraper,
-                cache,
-                &latest_type,
-                latest_url.as_deref(),
-                latest.meta.title,
-                latest.summary,
-            )
-            .await;
-            Ok((title, content, latest_type, latest_url))
+            Ok((title, content, target_type, url))
         }
     }
 }
@@ -321,67 +268,75 @@ pub(super) fn handle_ask_management(
         for msg in &msgs {
             let safe_content = sanitize_terminal_text(&msg.content);
             let safe_created = sanitize_title(&msg.created_at);
-            if msg.role == "user" {
-                let label = format!("User ({safe_created})");
-                if color {
-                    println!("\x1b[1;32m{label}\x1b[0m:\n{safe_content}\n");
-                } else {
-                    println!("{label}:\n{safe_content}\n");
-                }
+            let (ansi, role) = if msg.role == "user" {
+                ("1;32", "User")
             } else {
-                let label = format!("Assistant ({safe_created})");
-                if color {
-                    println!("\x1b[1;36m{label}\x1b[0m:\n{safe_content}\n");
-                } else {
-                    println!("{label}:\n{safe_content}\n");
-                }
+                ("1;36", "Assistant")
+            };
+            let label = format!("{role} ({safe_created})");
+            if color {
+                println!("\x1b[{ansi}m{label}\x1b[0m:\n{safe_content}\n");
+            } else {
+                println!("{label}:\n{safe_content}\n");
             }
         }
-        if color {
-            println!(
-                "\x1b[2mResume this session with: srz ask --resume {}\x1b[0m\n",
-                session.id
-            );
-        } else {
-            println!(
+        println_styled(
+            color,
+            "2",
+            &format!(
                 "Resume this session with: srz ask --resume {}\n",
                 session.id
-            );
-        }
+            ),
+        );
     }
 
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct AskArgs {
-    pub source: AskSource,
-    pub question: Option<String>,
-    pub interactive: bool,
-    pub resume: Option<i64>,
+fn find_session_fallback_summary(db: &Database, session: &crate::db::ChatSession) -> String {
+    db.get_all_library_items()
+        .ok()
+        .and_then(|items| {
+            // Prefer exact target match; fall back to exact title match (newest first).
+            items
+                .iter()
+                .find(|item| {
+                    item.target_type == session.target_type
+                        && session.target_url.is_some()
+                        && item.url == session.target_url
+                })
+                .or_else(|| items.iter().find(|item| item.title == session.title))
+                .map(|item| item.summary.clone())
+        })
+        .unwrap_or_else(|| session.title.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_ask(
-    ask_args: AskArgs,
+    source: &AskSource,
+    question: Option<&str>,
+    interactive: bool,
+    resume: Option<i64>,
     scraper: &WebScraper,
     llm: &LlmClient,
     cache: &Cache,
     args: &Cli,
 ) -> Result<()> {
-    let db = super::open_db_or_warn(cache);
-    let mut chat_id = ask_args.resume;
+    let needs_db = resume.is_some()
+        || matches!(
+            source,
+            AskSource::LibraryQuery(_) | AskSource::LibraryId(_) | AskSource::Latest
+        );
+    let db = if needs_db {
+        Some(cache.open_database()?)
+    } else {
+        super::open_db_or_warn(cache)
+    };
+    let mut chat_id = resume;
     let mut history: Vec<(String, String)> = Vec::new();
-    let AskArgs {
-        source,
-        question,
-        interactive,
-        resume,
-    } = ask_args;
 
     let (title, content, target_type, target_url) = if let Some(res_id) = resume {
-        let db_ref = db
-            .as_ref()
-            .context("Database unavailable to resume chat session")?;
+        let db_ref = db.as_ref().context("Database unavailable")?;
         let (session, msgs) = db_ref
             .get_chat_session(res_id)?
             .context(format!("Chat session #{res_id} not found"))?;
@@ -397,13 +352,7 @@ pub(super) async fn handle_ask(
             }
         }
 
-        let stored_summary = db_ref
-            .search(&session.title)
-            .ok()
-            .and_then(|hits| hits.into_iter().next())
-            .and_then(|hit| db_ref.get_library_item_by_id(hit.id).ok().flatten())
-            .map(|item| item.summary)
-            .unwrap_or_else(|| session.title.clone());
+        let stored_summary = find_session_fallback_summary(db_ref, &session);
         let (resolved_title, resolved_content) = resolve_cached_page_or_fetch(
             scraper,
             cache,
@@ -421,7 +370,7 @@ pub(super) async fn handle_ask(
             session.target_url,
         )
     } else {
-        resolve_document_context(&source, scraper, cache, db.as_ref()).await?
+        resolve_document_context(source, scraper, cache, args, db.as_ref()).await?
     };
 
     let safe_title = sanitize_title(&title);
@@ -441,21 +390,22 @@ pub(super) async fn handle_ask(
         }
     }
 
-    let initial_question = history.first().map(|(q, _)| q.as_str());
-    let initial_context = format_grounded_context_with_budget_and_tokenizer(
-        &title,
-        &content,
-        initial_question.or(question.as_deref()),
-        budget.ask_doc_budget,
-        tokenizer,
-    );
+    let first_turn_context = history.first().map(|(first_q, _)| {
+        format_grounded_context_with_budget_and_tokenizer(
+            &title,
+            &content,
+            Some(first_q.as_str()),
+            budget.ask_doc_budget,
+            tokenizer,
+        )
+    });
 
     let is_interactive = interactive || question.is_none() || resume.is_some();
     let mut session_ctx = AskSessionContext {
         title: &title,
         safe_title: &safe_title,
         content: &content,
-        initial_context,
+        first_turn_context,
         doc_budget: budget.ask_doc_budget,
         chat_id,
         db: db.as_ref(),
@@ -463,8 +413,15 @@ pub(super) async fn handle_ask(
         single_turn_paging: (!is_interactive).then_some(args.paging),
     };
 
-    if !is_interactive && let Some(ref q) = question {
-        record_and_ask_turn(&session_ctx, &mut history, &mut history_turn_tokens, q, llm).await?;
+    if !is_interactive && let Some(q) = question {
+        record_and_ask_turn(
+            &mut session_ctx,
+            &mut history,
+            &mut history_turn_tokens,
+            q,
+            llm,
+        )
+        .await?;
         if let Some(cid) = chat_id
             && !args.json
         {
@@ -480,40 +437,32 @@ pub(super) async fn handle_ask(
 
     session_ctx.single_turn_paging = None;
     let color = !args.plain && Ui::use_stdout_color();
-    if let (Some(cid), true) = (chat_id, resume.is_some()) {
-        if color {
-            println!(
-                "\n\x1b[1;36m=== Resumed Q&A Session #{cid} ({} past turns): {safe_title} ===\x1b[0m",
-                history.len()
-            );
-        } else {
-            println!(
-                "\n=== Resumed Q&A Session #{cid} ({} past turns): {safe_title} ===",
-                history.len()
-            );
-        }
-    } else if color {
-        println!("\n\x1b[1;36m=== Interactive Q&A: {safe_title} ===\x1b[0m");
-    } else {
-        println!("\n=== Interactive Q&A: {safe_title} ===");
-    }
+    let header = match (chat_id, resume.is_some()) {
+        (Some(cid), true) => format!(
+            "=== Resumed Q&A Session #{cid} ({} past turns): {safe_title} ===",
+            history.len()
+        ),
+        _ => format!("=== Interactive Q&A: {safe_title} ==="),
+    };
+    println!();
+    println_styled(color, "1;36", &header);
     print_dim_line(
         args.plain,
         "Type your question, or 'exit' / 'quit' to end the session.\n",
     );
 
     if let Some(initial_q) = question {
-        let safe_q = sanitize_terminal_text(&initial_q);
+        let safe_q = sanitize_terminal_text(initial_q);
         if color {
             println!("\x1b[1;32mQuestion:\x1b[0m {safe_q}");
         } else {
             println!("Question: {safe_q}");
         }
         record_and_ask_turn(
-            &session_ctx,
+            &mut session_ctx,
             &mut history,
             &mut history_turn_tokens,
-            &initial_q,
+            initial_q,
             llm,
         )
         .await?;
@@ -547,7 +496,7 @@ pub(super) async fn handle_ask(
                 }
 
                 if let Err(err) = record_and_ask_turn(
-                    &session_ctx,
+                    &mut session_ctx,
                     &mut history,
                     &mut history_turn_tokens,
                     trimmed,
@@ -636,6 +585,7 @@ fn build_chat_messages<'a>(
 
 async fn ask_turn(
     ctx: &AskSessionContext<'_>,
+    initial_context: &str,
     turn_context: &str,
     history: &[(String, String)],
     turn_tokens: &[usize],
@@ -660,7 +610,7 @@ async fn ask_turn(
     let mut first_buf = String::new();
     let mut last_buf = String::new();
     let messages = build_chat_messages(
-        &ctx.initial_context,
+        initial_context,
         turn_context,
         history_slice,
         question,
@@ -690,13 +640,7 @@ async fn ask_turn(
     } else if ctx.single_turn_paging.is_some()
         && let Some(output_path) = &ctx.args.output
     {
-        crate::fs_util::write_private_file(output_path, output.content.as_bytes())
-            .with_context(|| format!("Failed to write output to {:?}", output_path))?;
-        Ui::success(&format!(
-            "Answer saved to {} ({})",
-            sanitize_terminal_text_cow(&output_path.display().to_string()),
-            file_url(output_path)
-        ));
+        save_output_file(output_path, "Answer", output.content.as_bytes())?;
     } else if !output.streamed_to_stdout {
         if let Some(paging) = ctx.single_turn_paging {
             display_summary_full(
@@ -730,7 +674,7 @@ struct AskSessionContext<'a> {
     title: &'a str,
     safe_title: &'a str,
     content: &'a str,
-    initial_context: String,
+    first_turn_context: Option<String>,
     doc_budget: usize,
     chat_id: Option<i64>,
     db: Option<&'a Database>,
@@ -739,7 +683,7 @@ struct AskSessionContext<'a> {
 }
 
 async fn record_and_ask_turn(
-    ctx: &AskSessionContext<'_>,
+    ctx: &mut AskSessionContext<'_>,
     history: &mut Vec<(String, String)>,
     history_turn_tokens: &mut Vec<usize>,
     query: &str,
@@ -752,8 +696,20 @@ async fn record_and_ask_turn(
         ctx.doc_budget,
         llm.tokenizer_kind(),
     );
-    let (ans, turn_toks) =
-        ask_turn(ctx, &turn_context, history, history_turn_tokens, query, llm).await?;
+    let initial_context = ctx.first_turn_context.as_deref().unwrap_or(&turn_context);
+    let (ans, turn_toks) = ask_turn(
+        ctx,
+        initial_context,
+        &turn_context,
+        history,
+        history_turn_tokens,
+        query,
+        llm,
+    )
+    .await?;
+    if ctx.first_turn_context.is_none() {
+        ctx.first_turn_context = Some(turn_context);
+    }
     if let (Some(cid), Some(db_ref)) = (ctx.chat_id, ctx.db)
         && let Err(err) = db_ref.add_chat_turn(cid, query, &ans)
     {
@@ -816,7 +772,7 @@ mod tests {
         let file_path = tmp.path().join("notes.txt");
         std::fs::write(&file_path, "Disk file content.").unwrap();
 
-        let (doc, key) = load_file_with_cache(&file_path, &scraper, &cache)
+        let (doc, key, _) = load_file_with_cache(&file_path, &scraper, &cache)
             .await
             .unwrap();
         let key = key.expect("file_cache_key should resolve");
@@ -846,10 +802,12 @@ mod tests {
         assert_eq!(content, "Cached full document body.");
 
         // Explicit AskSource routing: Document, missing Document, LibraryId, LibraryQuery, Latest
+        let args = <Cli as clap::Parser>::parse_from(["srz", "stats"]);
         let (doc_title, doc_content, doc_type, _) = resolve_document_context(
             &AskSource::Document(file_path.clone()),
             &scraper,
             &cache,
+            &args,
             None,
         )
         .await
@@ -863,6 +821,7 @@ mod tests {
                 &AskSource::Document(tmp.path().join("missing.txt")),
                 &scraper,
                 &cache,
+                &args,
                 None,
             )
             .await
@@ -891,10 +850,15 @@ mod tests {
         .unwrap();
         let news_id = db.get_latest_summary().unwrap().unwrap().meta.id;
 
-        let (lib_title, lib_content, lib_type, _) =
-            resolve_document_context(&AskSource::LibraryId(news_id), &scraper, &cache, Some(&db))
-                .await
-                .unwrap();
+        let (lib_title, lib_content, lib_type, _) = resolve_document_context(
+            &AskSource::LibraryId(news_id),
+            &scraper,
+            &cache,
+            &args,
+            Some(&db),
+        )
+        .await
+        .unwrap();
         assert_eq!(lib_title, "News: rust");
         assert_eq!(lib_content, "Rust 2024 news briefing summary.");
         assert_eq!(lib_type, "news");
@@ -903,6 +867,7 @@ mod tests {
             &AskSource::LibraryQuery("rust".to_string()),
             &scraper,
             &cache,
+            &args,
             Some(&db),
         )
         .await
@@ -911,7 +876,7 @@ mod tests {
         assert_eq!(q_content, "Rust 2024 news briefing summary.");
 
         let (latest_title, latest_content, _, _) =
-            resolve_document_context(&AskSource::Latest, &scraper, &cache, Some(&db))
+            resolve_document_context(&AskSource::Latest, &scraper, &cache, &args, Some(&db))
                 .await
                 .unwrap();
         assert_eq!(latest_title, "News: rust");

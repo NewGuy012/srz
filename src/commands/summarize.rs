@@ -100,7 +100,7 @@ impl SummaryOutcome {
     }
 }
 
-pub(super) async fn fetch_or_cache_page_with<F>(
+async fn fetch_or_cache_page_with<F>(
     url: &str,
     cache: &Cache,
     status_msgs: Option<(&str, &'static str, &str)>,
@@ -125,7 +125,7 @@ where
     Ok(page)
 }
 
-pub(super) fn is_pdf_url(url: &str) -> bool {
+fn is_pdf_url(url: &str) -> bool {
     let clean = url.split(['?', '#']).next().unwrap_or(url);
     crate::system::text_util::ends_with_ascii_case_insensitive(clean, ".pdf")
 }
@@ -201,37 +201,30 @@ pub(super) async fn fetch_url_content(
     }
 }
 
-/// Deterministic cache key based on canonical path, file size, and mtime.
-pub(super) fn file_cache_key(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    Some(format!(
-        "{}:{}:{}",
-        canonical.display(),
-        meta.len(),
-        mtime_ms
-    ))
-}
-
-pub(super) fn canonical_file_url_string(path: &Path) -> String {
-    std::fs::canonicalize(path)
+/// Returns `(canonical_path_string, cache_key)` from a single canonicalize + metadata lookup.
+pub(super) fn file_info(path: &Path) -> (String, Option<String>) {
+    let canonical_str = std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .display()
-        .to_string()
+        .to_string();
+    let key = std::fs::metadata(path).ok().map(|meta| {
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        format!("{canonical_str}:{}:{mtime_ms}", meta.len())
+    });
+    (canonical_str, key)
 }
 
 pub(super) async fn load_file_with_cache(
     path: &Path,
     scraper: &WebScraper,
     cache: &Cache,
-) -> Result<(ScrapedPage, Option<String>)> {
-    let file_key = file_cache_key(path);
+) -> Result<(ScrapedPage, Option<String>, String)> {
+    let (canonical_str, file_key) = file_info(path);
     let doc = if let Some(ref k) = file_key
         && let Some(cached_page) = cache.get_page(k)
     {
@@ -249,7 +242,7 @@ pub(super) async fn load_file_with_cache(
         }
         loaded
     };
-    Ok((doc, file_key))
+    Ok((doc, file_key, canonical_str))
 }
 
 pub(super) async fn handle_file(
@@ -259,8 +252,7 @@ pub(super) async fn handle_file(
     cache: &Cache,
     args: &Cli,
 ) -> Result<SummaryOutcome> {
-    let canonical_str = canonical_file_url_string(path);
-    let (doc, file_key) = load_file_with_cache(path, scraper, cache).await?;
+    let (doc, file_key, canonical_str) = load_file_with_cache(path, scraper, cache).await?;
     let title = doc.title.unwrap_or_else(|| path.display().to_string());
 
     Ui::info(&format!(
@@ -297,20 +289,27 @@ pub(super) async fn handle_stdin(
     llm: &LlmClient,
     args: &Cli,
 ) -> Result<SummaryOutcome> {
+    if io::stdin().is_terminal() {
+        anyhow::bail!(
+            "Standard input is a terminal; pipe text into `srz stdin` (e.g. `cat file.txt | srz stdin`)."
+        );
+    }
     let scraper_owned = scraper.clone();
     let (content, word_count, title) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut raw = String::new();
+        let mut bytes = Vec::new();
         io::stdin()
             .take((MAX_STDIN_BYTES + 1) as u64)
-            .read_to_string(&mut raw)
+            .read_to_end(&mut bytes)
             .context("Failed to read from standard input")?;
 
-        if raw.len() > MAX_STDIN_BYTES {
+        if bytes.len() > MAX_STDIN_BYTES {
             anyhow::bail!(
                 "Standard input exceeded security limit of {} MB",
                 MAX_STDIN_BYTES / (1024 * 1024)
             );
         }
+        let raw = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         if raw.trim().is_empty() {
             anyhow::bail!("Standard input was empty.");
         }
@@ -393,7 +392,7 @@ pub(super) async fn handle_news(
     let title_display = format!("News: {topic}");
     let is_direct_feed = GoogleNewsClient::is_direct_feed(topic);
     let search_url = GoogleNewsClient::search_url_for_topic(topic);
-    let news_client = GoogleNewsClient::with_client(scraper.client().clone());
+    let news_client = GoogleNewsClient::from_scraper(scraper);
 
     if is_direct_feed {
         Ui::info(&format!(
@@ -428,11 +427,8 @@ pub(super) async fn handle_news(
     };
 
     let budget = llm.budget();
-    let per_article_words = if !sources.is_empty() {
-        (budget.single_pass_threshold.saturating_mul(3) / 4 / sources.len()).clamp(150, 800)
-    } else {
-        600
-    };
+    let per_article_words =
+        (budget.single_pass_threshold.saturating_mul(3) / 4 / sources.len().max(1)).clamp(150, 800);
 
     let mut digest = String::new();
     let mut total_words = 0;
@@ -473,7 +469,7 @@ pub(super) async fn handle_news(
 pub(super) struct PreparedBookQuery {
     title: String,
     requested_author: Option<String>,
-    resolved_title: String,
+    pub(super) resolved_title: String,
     resolved_author: Option<String>,
     work_key: Option<String>,
     candidates: Vec<SearchResult>,
@@ -516,7 +512,7 @@ pub(super) async fn prepare_book_query(
     scraper: &WebScraper,
     cache: &Cache,
 ) -> PreparedBookQuery {
-    let searcher = BookSearcher::with_client(scraper.client().clone());
+    let searcher = BookSearcher::from_scraper(scraper);
 
     let (resolved_title, resolved_author, work_key, candidates) =
         if let Some(Some(meta)) = cache.get_book_metadata(title, author) {
@@ -644,12 +640,23 @@ fn disambiguate_candidates_if_needed(
     eprintln!();
 }
 
-async fn resolve_book_reference_context(
+pub(super) fn openlibrary_work_url(work_key: &str) -> Option<String> {
+    let trimmed = work_key.trim().trim_start_matches('/');
+    let valid = trimmed.starts_with("works/")
+        && trimmed.len() > "works/".len()
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'));
+    valid.then(|| format!("https://openlibrary.org/{trimmed}"))
+}
+
+pub(super) async fn resolve_book_reference_context(
     prep: &mut PreparedBookQuery,
     scraper: &WebScraper,
     cache: &Cache,
     args: &Cli,
-) -> Option<(String, String, usize)> {
+) -> Option<(String, Option<String>, String, usize)> {
     if !prep.candidates.is_empty() {
         disambiguate_candidates_if_needed(&prep.resolved_title, &mut prep.candidates, args);
 
@@ -689,7 +696,7 @@ async fn resolve_book_reference_context(
                     };
 
                     Ui::info(&format!("Grounded reference text: {words_to_use} words"));
-                    return Some((res.url.clone(), content_to_use, words_to_use));
+                    return Some((res.url.clone(), page.title, content_to_use, words_to_use));
                 }
                 Err(err) => {
                     Ui::warn(&format!(
@@ -709,7 +716,7 @@ async fn resolve_book_reference_context(
         if let (Some(snippet), Some(url)) = (fallback_snippet, fallback_url) {
             Ui::info("Using search snippet as grounded context...");
             let word_count = snippet.split_whitespace().count();
-            return Some((url, snippet, word_count));
+            return Some((url, None, snippet, word_count));
         }
 
         Ui::warn(
@@ -722,6 +729,7 @@ async fn resolve_book_reference_context(
     }
 
     if let Some(work_key) = &prep.work_key
+        && let Some(work_url) = openlibrary_work_url(work_key)
         && let Some(desc) = prep.searcher.fetch_work_description(work_key).await
     {
         let wc = desc.split_whitespace().count();
@@ -729,11 +737,7 @@ async fn resolve_book_reference_context(
             Ui::info(&format!(
                 "Using Open Library editorial description as grounded context ({wc} words)..."
             ));
-            let work_url = format!(
-                "https://openlibrary.org/{}",
-                work_key.trim().trim_start_matches('/')
-            );
-            return Some((work_url, desc, wc));
+            return Some((work_url, None, desc, wc));
         }
     }
 
@@ -755,7 +759,7 @@ pub(super) async fn summarize_prepared_book(
     let mode = args.stream_mode(&book_display);
     let reference_context = resolve_book_reference_context(&mut prep, scraper, cache, args).await;
 
-    let (output, word_count, source_url) = if let Some((url, content, wc)) = reference_context {
+    let (output, word_count, source_url) = if let Some((url, _, content, wc)) = reference_context {
         let out = llm
             .summarize_book_with_context(
                 &prep.resolved_title,
@@ -801,6 +805,17 @@ fn print_view_and_hint(files: Option<&RenderedFiles>, hint: Option<&str>) {
     }
 }
 
+pub(super) fn save_output_file(path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
+    crate::fs_util::write_private_file(path, bytes)
+        .with_context(|| format!("Failed to write output to {:?}", path))?;
+    Ui::success(&format!(
+        "{label} saved to {} ({})",
+        sanitize_terminal_text_cow(&path.display().to_string()),
+        file_url(path)
+    ));
+    Ok(())
+}
+
 pub(super) fn present_summary_outcome(
     outcome: SummaryOutcome,
     args: &Cli,
@@ -820,13 +835,7 @@ pub(super) fn present_summary_outcome(
         } else {
             std::borrow::Cow::Borrowed(outcome.summary.as_str())
         };
-        crate::fs_util::write_private_file(output_path, content.as_bytes())
-            .with_context(|| format!("Failed to write output to {:?}", output_path))?;
-
-        Ui::success(&format!(
-            "Summary successfully saved to {}",
-            sanitize_terminal_text_cow(&output_path.display().to_string())
-        ));
+        save_output_file(output_path, "Summary", content.as_bytes())?;
     } else {
         let is_tty = io::stdout().is_terminal();
         let hint_ref = (!args.plain && !args.quiet)

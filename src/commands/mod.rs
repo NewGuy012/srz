@@ -17,15 +17,15 @@ use std::future::Future;
 use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
 
-use ask::{AskArgs, handle_ask, handle_ask_management};
+use ask::{handle_ask, handle_ask_management};
 use diagnostics::{handle_doctor, handle_models, handle_recommend};
 use library::{
     handle_export, handle_find, handle_history, handle_index, handle_stats, update_index_dashboard,
 };
 use summarize::{
-    SummaryOutcome, canonical_file_url_string, fetch_url_content, file_cache_key, handle_file,
-    handle_news, handle_stdin, prepare_book_query, present_summary_outcome,
-    summarize_fetched_web_page, summarize_prepared_book, target_type_for_url,
+    SummaryOutcome, fetch_url_content, file_info, handle_file, handle_news, handle_stdin,
+    prepare_book_query, present_summary_outcome, summarize_fetched_web_page,
+    summarize_prepared_book, target_type_for_url,
 };
 
 pub(super) fn print_json<T: Serialize>(val: &T) -> Result<()> {
@@ -261,8 +261,10 @@ fn try_cached_summary(action: &ResolvedAction<'_>, args: &Cli, cache: &Cache) ->
             None,
             "book summary",
         )),
-        ResolvedAction::Document { path } => file_cache_key(path)
-            .map(|k| ("file", k, Some(canonical_file_url_string(path)), "summary")),
+        ResolvedAction::Document { path } => {
+            let (canon, key) = file_info(path);
+            key.map(|k| ("file", k, Some(canon), "summary"))
+        }
         ResolvedAction::News {
             topic, timeframe, ..
         } => Some((
@@ -306,11 +308,10 @@ fn run_browse(args: &Cli, cache: &Cache) -> Result<()> {
                         if let Err(err) = block_on(async {
                             let llm = llm.init_with_capabilities(Some(cache)).await;
                             handle_ask(
-                                AskArgs {
-                                    source: AskSource::LibraryId(id),
-                                    interactive: true,
-                                    ..Default::default()
-                                },
+                                &AskSource::LibraryId(id),
+                                None,
+                                true,
+                                None,
                                 &scraper,
                                 &llm,
                                 cache,
@@ -376,12 +377,10 @@ async fn execute_async_action(
                     ..
                 } => {
                     return handle_ask(
-                        AskArgs {
-                            source: source.clone(),
-                            question: question.clone(),
-                            interactive: *interactive,
-                            resume: *resume,
-                        },
+                        source,
+                        question.as_deref(),
+                        *interactive,
+                        *resume,
                         &scraper,
                         &llm,
                         cache,
