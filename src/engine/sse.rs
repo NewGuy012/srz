@@ -252,7 +252,6 @@ impl SseStreamState {
         false
     }
 
-    /// Processes a single SSE line. Returns `true` if `[DONE]`, an upstream error, or buffer cap was hit.
     pub(crate) fn process_line(
         &mut self,
         line_bytes: &[u8],
@@ -260,71 +259,54 @@ impl SseStreamState {
         spinner_label: &str,
         mode: StreamMode<'_>,
     ) -> bool {
-        let Ok(line_str) = std::str::from_utf8(line_bytes) else {
+        let Some(payload) = std::str::from_utf8(line_bytes)
+            .ok()
+            .and_then(|s| s.trim().strip_prefix("data:"))
+            .map(str::trim)
+        else {
             return self.record_ignored_line();
         };
-        let Some(data) = line_str.trim().strip_prefix("data:") else {
-            return self.record_ignored_line();
-        };
-        let payload = data.trim();
         if payload == "[DONE]" {
             self.saw_done = true;
             self.ignored_lines = 0;
             return true;
         }
-
         let Ok(event) = serde_json::from_str::<ChatCompletionChunk<'_>>(payload) else {
             return self.record_ignored_line();
         };
-
         if let Some(err) = event.error {
             self.upstream_error = Some(err.into_sanitized_message());
             return true;
         }
 
-        let mut progressed = false;
-        if event.usage.is_some() {
+        let mut progressed = event.usage.is_some();
+        if progressed {
             self.last_usage = event.usage;
-            progressed = true;
         }
-
-        let Some(choice) = event.choices.first() else {
-            if progressed {
-                self.ignored_lines = 0;
-                return false;
+        if let Some(choice) = event.choices.first() {
+            if let Some(reason) = choice.finish_reason.as_deref() {
+                self.saw_finish_reason = true;
+                progressed = true;
+                if reason == "length" {
+                    self.truncated = true;
+                }
             }
-            return self.record_ignored_line();
-        };
-        if let Some(reason) = choice.finish_reason.as_deref() {
-            self.saw_finish_reason = true;
-            progressed = true;
-            if reason == "length" {
-                self.truncated = true;
-            }
-        }
-        let has_delta = choice
-            .delta
-            .reasoning_content
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            || choice
+            let r = choice
                 .delta
-                .content
+                .reasoning_content
                 .as_deref()
-                .is_some_and(|s| !s.is_empty());
-        if progressed || has_delta {
-            self.ignored_lines = 0;
-        } else {
-            return self.record_ignored_line();
+                .filter(|s| !s.is_empty());
+            let c = choice.delta.content.as_deref().filter(|s| !s.is_empty());
+            if progressed || r.is_some() || c.is_some() {
+                self.ignored_lines = 0;
+                return self.process_delta_parts(r, c, pb, spinner_label, mode);
+            }
         }
-
-        self.process_delta_parts(
-            choice.delta.reasoning_content.as_deref(),
-            choice.delta.content.as_deref(),
-            pb,
-            spinner_label,
-            mode,
-        )
+        if progressed {
+            self.ignored_lines = 0;
+            return false;
+        }
+        self.record_ignored_line()
     }
 
     pub(crate) fn process_delta_parts(
