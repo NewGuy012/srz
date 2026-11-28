@@ -339,38 +339,27 @@ fn parse_document_segments<'a>(
             if trimmed.is_empty() {
                 continue;
             }
-            let close_len = trimmed.bytes().take_while(|&b| b == fc).count();
-            if close_len >= flen && trimmed[close_len..].trim().is_empty() {
+            if crate::ui::markdown::is_fence_close(trimmed, fc, flen) {
                 fence = None;
             }
         } else if trimmed.is_empty() {
             flush_body(&mut body, &mut after_heading, &mut segments);
             continue;
-        } else {
-            let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-            let first_byte = trimmed.as_bytes()[0];
-            if !line.starts_with('\t')
-                && leading_spaces < 4
-                && (first_byte == b'`' || first_byte == b'~')
-            {
-                let flen = trimmed.bytes().take_while(|&b| b == first_byte).count();
-                if flen >= 3 && !(first_byte == b'`' && trimmed[flen..].contains('`')) {
-                    fence = Some((first_byte, flen));
-                }
-            }
-            if fence.is_none()
-                && let Some(level) = parse_heading_level(line)
-            {
-                flush_body(&mut body, &mut after_heading, &mut segments);
-                segments.push(Segment {
-                    text: trimmed,
-                    tokens: tok_kind.count_tokens(trimmed),
-                    heading_level: Some(level),
-                    after_heading: false,
-                });
-                after_heading = true;
-                continue;
-            }
+        } else if !line.starts_with('\t')
+            && !line.starts_with("    ")
+            && let Some((fc, flen, _)) = crate::ui::markdown::parse_fence_open(trimmed)
+        {
+            fence = Some((fc, flen));
+        } else if let Some(level) = parse_heading_level(line) {
+            flush_body(&mut body, &mut after_heading, &mut segments);
+            segments.push(Segment {
+                text: trimmed,
+                tokens: tok_kind.count_tokens(trimmed),
+                heading_level: Some(level),
+                after_heading: false,
+            });
+            after_heading = true;
+            continue;
         }
 
         let cs = line_start + (line.len() - line.trim_start().len());

@@ -189,11 +189,7 @@ fn format_grounded_context_with_budget_and_tokenizer(
         .take(MAX_ASK_TITLE_CHARS)
         .collect();
     let combined = format!("Title: {safe_title}\n\n{selected}");
-    format_untrusted_section(
-        "source_document",
-        &combined,
-        Some((max_tokens, tokenizer_kind)),
-    )
+    format_untrusted_section("source_document", &combined, max_tokens, tokenizer_kind)
 }
 
 pub(super) fn handle_ask_management(

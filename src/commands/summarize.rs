@@ -263,14 +263,7 @@ pub(super) async fn handle_file(
 
     let mode = args.stream_mode(&title);
     let output = llm
-        .summarize_document_counted(
-            &title,
-            Some(&canonical_str),
-            &doc.content,
-            Some(doc.word_count),
-            args.style,
-            mode,
-        )
+        .summarize_document_counted(&title, Some(&canonical_str), &doc.content, args.style, mode)
         .await?;
 
     Ok(SummaryOutcome::from_llm(
@@ -328,14 +321,7 @@ pub(super) async fn handle_stdin(
 
     let mode = args.stream_mode(&title);
     let output = llm
-        .summarize_document_counted(
-            &title,
-            Some("stdin"),
-            &content,
-            Some(word_count),
-            args.style,
-            mode,
-        )
+        .summarize_document_counted(&title, Some("stdin"), &content, args.style, mode)
         .await?;
 
     Ok(SummaryOutcome::from_llm(
@@ -363,7 +349,6 @@ pub(super) async fn summarize_fetched_web_page(
             page.title.as_deref().unwrap_or("Untitled Webpage"),
             Some(url),
             &page.content,
-            Some(page.word_count),
             args.style,
             mode,
         )
@@ -757,26 +742,20 @@ pub(super) async fn summarize_prepared_book(
         None => format!("\"{}\"", prep.title),
     };
     let mode = args.stream_mode(&book_display);
-    let reference_context = resolve_book_reference_context(&mut prep, scraper, cache, args).await;
-
-    let (output, word_count, source_url) = if let Some((url, _, content, wc)) = reference_context {
-        let out = llm
-            .summarize_book_with_context(
-                &prep.resolved_title,
-                author.as_deref(),
-                &url,
-                &content,
-                args.style,
-                mode,
-            )
-            .await?;
-        (out, wc, Some(url))
-    } else {
-        let out = llm
-            .summarize_book_from_memory(&prep.resolved_title, author.as_deref(), args.style, mode)
-            .await?;
-        (out, 0, None)
+    let ref_ctx = resolve_book_reference_context(&mut prep, scraper, cache, args).await;
+    let (source_url, word_count, grounded) = match ref_ctx {
+        Some((url, _, content, wc)) => (Some(url), wc, Some(content)),
+        None => (None, 0, None),
     };
+    let output = llm
+        .summarize_book(
+            &prep.resolved_title,
+            author.as_deref(),
+            source_url.as_deref().zip(grounded.as_deref()),
+            args.style,
+            mode,
+        )
+        .await?;
 
     let title_key = Cache::book_cache_title(&prep.title, prep.requested_author.as_deref());
     Ok(SummaryOutcome::from_llm(
