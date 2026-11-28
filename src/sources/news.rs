@@ -42,10 +42,6 @@ impl GoogleNewsClient {
         }
     }
 
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self { client }
-    }
-
     pub fn is_direct_feed(topic: &str) -> bool {
         is_http_url(topic.trim())
     }

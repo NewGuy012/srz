@@ -53,10 +53,6 @@ impl BookSearcher {
         }
     }
 
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self { client }
-    }
-
     async fn fetch_json(&self, url: &str, timeout_secs: u64, max_bytes: usize) -> Result<Value> {
         let bytes = fetch_bytes_limited(
             self.client
