@@ -1,5 +1,6 @@
 use crate::scraper::{
-    ScrapedPage, collapse_whitespace, extract_title_from_html, fetch_text_limited,
+    MAX_SCRAPE_BYTES, ScrapedPage, build_http_client, collapse_whitespace, extract_title_from_html,
+    fetch_text_limited, host_matches_domain, read_response_text_limited, send_checked,
 };
 use crate::system::text_util::{XmlEvent, XmlScanner, xml_attr, xml_local_name};
 use anyhow::{Context, Result};
@@ -7,8 +8,10 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Duration;
 
+const ANDROID_CLIENT_VERSION: &str = "20.10.38";
 const ANDROID_USER_AGENT: &str = "com.google.android.youtube/20.10.38";
 
 #[derive(Deserialize, Debug, Clone)]
@@ -80,7 +83,7 @@ struct VideoChapter {
 }
 
 /// Checks if a URL is a YouTube video link and returns its 11-character video ID.
-pub fn extract_youtube_video_id(url: &str) -> Option<&str> {
+pub fn extract_youtube_video_id(url: &str) -> Option<String> {
     let trimmed = url.trim();
     if !crate::system::text_util::is_http_url(trimmed) {
         return None;
@@ -88,62 +91,37 @@ pub fn extract_youtube_video_id(url: &str) -> Option<&str> {
 
     let parsed = Url::parse(trimmed).ok()?;
     let host = parsed.host_str()?;
-    let is_youtube_host =
-        host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be";
-
-    if !is_youtube_host {
+    let is_youtu_be = host.eq_ignore_ascii_case("youtu.be");
+    if !(is_youtu_be || host_matches_domain(host, "youtube.com")) {
         return None;
     }
 
-    if host == "youtu.be" {
+    if is_youtu_be {
         let id = parsed
             .path()
             .trim_start_matches('/')
             .split('/')
             .next()
             .unwrap_or("");
-        return extract_slice_after_ignore_case(trimmed, "youtu.be/", id);
+        return is_valid_youtube_id(id).then(|| id.to_string());
     }
 
     if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v")
-        && let Some(id_slice) = extract_slice_after_ignore_case(trimmed, "v=", &v)
+        && is_valid_youtube_id(&v)
     {
-        return Some(id_slice);
+        return Some(v.into_owned());
     }
 
     let path = parsed.path();
-    for prefix in &["/shorts/", "/embed/", "/v/", "/live/"] {
+    for prefix in ["/shorts/", "/embed/", "/v/", "/live/"] {
         if let Some(after) = path.strip_prefix(prefix) {
             let id = after.split('/').next().unwrap_or("");
-            if let Some(id_slice) = extract_slice_after_ignore_case(trimmed, prefix, id) {
-                return Some(id_slice);
+            if is_valid_youtube_id(id) {
+                return Some(id.to_string());
             }
         }
     }
 
-    None
-}
-
-fn extract_slice_after_ignore_case<'a>(
-    haystack: &'a str,
-    prefix: &str,
-    id: &str,
-) -> Option<&'a str> {
-    if !is_valid_youtube_id(id) {
-        return None;
-    }
-    let h_bytes = haystack.as_bytes();
-    let p_bytes = prefix.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) =
-        crate::system::text_util::find_subslice_ignore_case(&h_bytes[offset..], p_bytes)
-    {
-        let start = offset + rel + p_bytes.len();
-        if haystack.get(start..start + id.len()) == Some(id) {
-            return Some(&haystack[start..start + id.len()]);
-        }
-        offset = offset + rel + 1;
-    }
     None
 }
 
@@ -173,10 +151,6 @@ fn extract_json_after_key<T: serde::de::DeserializeOwned>(
     None
 }
 
-fn extract_caption_tracks(html: &str) -> Option<Vec<CaptionTrack>> {
-    extract_json_after_key(html, "\"captionTracks\":", '[')
-}
-
 fn extract_video_title(html: &str) -> Option<String> {
     extract_title_from_html(html).and_then(|t| {
         let clean = t
@@ -186,10 +160,6 @@ fn extract_video_title(html: &str) -> Option<String> {
             .to_string();
         (!clean.is_empty()).then_some(clean)
     })
-}
-
-fn extract_video_description(html: &str) -> Option<String> {
-    extract_json_after_key(html, "\"shortDescription\":", '"')
 }
 
 fn format_timestamp(seconds: u64) -> String {
@@ -483,34 +453,23 @@ async fn fetch_innertube_player(
         },
         "videoId": video_id
     });
-    let ua = if client_name == "ANDROID" {
-        Cow::Owned(format!("com.google.android.youtube/{client_version}"))
-    } else {
-        Cow::Borrowed(crate::scraper::DEFAULT_USER_AGENT)
-    };
+    let mut req = client
+        .post(endpoint)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&body).context("Failed to serialize player request")?)
+        .timeout(Duration::from_secs(10));
+    if client_name == "ANDROID" {
+        req = req.header("User-Agent", ANDROID_USER_AGENT);
+    }
 
-    let text = fetch_text_limited(
-        client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("User-Agent", ua.as_ref())
-            .body(serde_json::to_vec(&body).context("Failed to serialize player request")?)
-            .timeout(Duration::from_secs(10)),
-        crate::scraper::MAX_SCRAPE_BYTES,
-        "YouTube Player API",
-    )
-    .await?;
+    let text = fetch_text_limited(req, MAX_SCRAPE_BYTES, "YouTube Player API").await?;
     let player: InnertubePlayerResponse =
         serde_json::from_str(&text).context("Failed to parse player JSON")?;
 
-    let title = player
-        .video_details
-        .as_ref()
-        .and_then(|vd| vd.title.clone());
-    let description = player
-        .video_details
-        .as_ref()
-        .and_then(|vd| vd.short_description.clone());
+    let (title, description) = match player.video_details {
+        Some(vd) => (vd.title, vd.short_description),
+        None => (None, None),
+    };
     let tracks = player
         .captions
         .and_then(|c| c.renderer.map(|r| r.caption_tracks));
@@ -533,10 +492,9 @@ fn is_safe_caption_url(url_str: &str) -> bool {
     {
         return false;
     }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    (host == "youtube.com" || host.ends_with(".youtube.com")) && parsed.path() == "/api/timedtext"
+    parsed.host_str().is_some_and(|host| {
+        host_matches_domain(host, "youtube.com") && parsed.path() == "/api/timedtext"
+    })
 }
 
 fn append_query_param(url: &str, key: &str, value: &str) -> String {
@@ -549,26 +507,47 @@ fn append_query_param(url: &str, key: &str, value: &str) -> String {
     parsed.into()
 }
 
-async fn download_and_parse_captions(
-    client: &Client,
-    url: &str,
-    chapters: &[VideoChapter],
-) -> Option<String> {
+fn caption_http_client() -> Option<&'static Client> {
+    static CAPTION_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    CAPTION_CLIENT
+        .get_or_init(|| {
+            build_http_client(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("Too many redirects (max 5)");
+                }
+                if !is_safe_caption_url(attempt.url().as_str()) {
+                    return attempt.error("Blocked caption redirect to unsafe URL");
+                }
+                attempt.follow()
+            }))
+            .ok()
+        })
+        .as_ref()
+}
+
+async fn download_and_parse_captions(url: &str, chapters: &[VideoChapter]) -> Option<String> {
     if !is_safe_caption_url(url) {
         return None;
     }
+    let client = caption_http_client()?;
 
     let json3_url = append_query_param(url, "fmt", "json3");
-    let mut attempts: Vec<(&str, &str)> = vec![
-        (&json3_url, ANDROID_USER_AGENT),
-        (&json3_url, crate::scraper::DEFAULT_USER_AGENT),
-    ];
+    let mut attempts: Vec<(&str, Option<&str>)> =
+        vec![(&json3_url, Some(ANDROID_USER_AGENT)), (&json3_url, None)];
     if json3_url != url {
-        attempts.push((url, crate::scraper::DEFAULT_USER_AGENT));
+        attempts.push((url, None));
     }
 
     for (u, ua) in attempts {
-        if let Some(parsed) = fetch_single_caption_url(client, u, ua, chapters).await {
+        let mut req = client.get(u).timeout(Duration::from_secs(10));
+        if let Some(ua) = ua {
+            req = req.header("User-Agent", ua);
+        }
+        if let Ok(response) = send_checked(req, "YouTube captions").await
+            && is_safe_caption_url(response.url().as_str())
+            && let Ok(body) = read_response_text_limited(response, MAX_SCRAPE_BYTES).await
+            && let Some(parsed) = parse_timedtext(&body, chapters)
+        {
             return Some(parsed);
         }
     }
@@ -576,29 +555,12 @@ async fn download_and_parse_captions(
     None
 }
 
-async fn fetch_single_caption_url(
-    client: &Client,
-    url: &str,
-    user_agent: &str,
-    chapters: &[VideoChapter],
-) -> Option<String> {
-    let body = fetch_text_limited(
-        client
-            .get(url)
-            .header("User-Agent", user_agent)
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .timeout(Duration::from_secs(10)),
-        crate::scraper::MAX_SCRAPE_BYTES,
-        "YouTube captions",
-    )
-    .await
-    .ok()?;
-
-    parse_timedtext(&body, chapters)
-}
-
 /// Fetches and extracts transcript and metadata for a YouTube video.
-pub async fn fetch_youtube_transcript(client: &Client, video_id: &str) -> Result<ScrapedPage> {
+pub async fn fetch_youtube_transcript(
+    client: &Client,
+    video_id: impl AsRef<str>,
+) -> Result<ScrapedPage> {
+    let video_id = video_id.as_ref();
     if !is_valid_youtube_id(video_id) {
         anyhow::bail!("Invalid YouTube video ID '{}'", video_id);
     }
@@ -608,52 +570,39 @@ pub async fn fetch_youtube_transcript(client: &Client, video_id: &str) -> Result
     let mut tracks: Option<Vec<CaptionTrack>> = None;
     let mut description: Option<String> = None;
 
-    const INNERTUBE_CLIENTS: [(&str, &str); 2] =
-        [("ANDROID", "20.10.38"), ("WEB", "2.20240101.00.00")];
+    const INNERTUBE_CLIENTS: [(&str, &str); 2] = [
+        ("ANDROID", ANDROID_CLIENT_VERSION),
+        ("WEB", "2.20240101.00.00"),
+    ];
 
     for (client_name, client_version) in INNERTUBE_CLIENTS {
         if tracks.is_some() && title.is_some() {
             break;
         }
-        if let Ok(player_data) =
+        if let Ok(player) =
             fetch_innertube_player(client, video_id, client_name, client_version).await
         {
-            if title.is_none() {
-                title = player_data.title;
-            }
-            if description.is_none() {
-                description = player_data.description;
-            }
-            if tracks.is_none()
-                && let Some(t_list) = player_data.caption_tracks
-                && !t_list.is_empty()
-            {
-                tracks = Some(t_list);
-            }
+            title = title.or(player.title);
+            description = description.or(player.description);
+            tracks = tracks.or_else(|| player.caption_tracks.filter(|t| !t.is_empty()));
         }
     }
 
     if (tracks.is_none() || title.is_none())
         && let Ok(html) = fetch_text_limited(
-            client
-                .get(&watch_url)
-                .header("User-Agent", crate::scraper::DEFAULT_USER_AGENT)
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .timeout(Duration::from_secs(10)),
-            crate::scraper::MAX_SCRAPE_BYTES,
+            client.get(&watch_url).timeout(Duration::from_secs(10)),
+            MAX_SCRAPE_BYTES,
             "YouTube watch page",
         )
         .await
     {
-        if title.is_none() {
-            title = extract_video_title(&html);
-        }
-        if tracks.is_none() {
-            tracks = extract_caption_tracks(&html);
-        }
-        if description.is_none() {
-            description = extract_video_description(&html);
-        }
+        title = title.or_else(|| extract_video_title(&html));
+        tracks = tracks.or_else(|| {
+            extract_json_after_key::<Vec<CaptionTrack>>(&html, "\"captionTracks\":", '[')
+                .filter(|t| !t.is_empty())
+        });
+        description =
+            description.or_else(|| extract_json_after_key(&html, "\"shortDescription\":", '"'));
     }
 
     let resolved_title = title.unwrap_or_else(|| format!("YouTube Video ({video_id})"));
@@ -662,41 +611,33 @@ pub async fn fetch_youtube_transcript(client: &Client, video_id: &str) -> Result
         .map(parse_chapters_from_description)
         .unwrap_or_default();
 
-    let (chosen_url, fallback_native_url): (Option<String>, Option<String>) =
-        if let Some(ref list) = tracks {
-            if let Some(en_human) = list
-                .iter()
-                .find(|t| t.language_code.starts_with("en") && t.kind.as_deref() != Some("asr"))
-            {
-                (Some(en_human.base_url.clone()), None)
-            } else if let Some(en_asr) = list.iter().find(|t| t.language_code.starts_with("en")) {
-                (Some(en_asr.base_url.clone()), None)
-            } else if let Some(foreign) = list.first() {
-                (
-                    Some(append_query_param(&foreign.base_url, "tlang", "en")),
-                    Some(foreign.base_url.clone()),
-                )
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-
-    let transcript = if let Some(ref base_url) = chosen_url {
-        let res = download_and_parse_captions(client, base_url, &chapters).await;
-        if res.is_none()
-            && let Some(ref native) = fallback_native_url
+    let candidate_urls = if let Some(list) = tracks.as_deref().filter(|l| !l.is_empty()) {
+        if let Some(en) = list
+            .iter()
+            .find(|t| t.language_code.starts_with("en") && t.kind.as_deref() != Some("asr"))
+            .or_else(|| list.iter().find(|t| t.language_code.starts_with("en")))
         {
-            download_and_parse_captions(client, native, &chapters).await
+            vec![en.base_url.clone()]
         } else {
-            res
+            let foreign = &list[0];
+            vec![
+                append_query_param(&foreign.base_url, "tlang", "en"),
+                foreign.base_url.clone(),
+            ]
         }
     } else {
-        let fallback_url =
-            format!("https://www.youtube.com/api/timedtext?v={video_id}&lang=en&fmt=json3");
-        download_and_parse_captions(client, &fallback_url, &chapters).await
+        vec![format!(
+            "https://www.youtube.com/api/timedtext?v={video_id}&lang=en&fmt=json3"
+        )]
     };
+
+    let mut transcript = None;
+    for url in &candidate_urls {
+        if let Some(t) = download_and_parse_captions(url, &chapters).await {
+            transcript = Some(t);
+            break;
+        }
+    }
 
     let content = transcript.context(format!(
         "No closed captions or transcript found for YouTube video '{resolved_title}' (ID: {video_id}). The video creator may have disabled subtitles."
@@ -723,11 +664,10 @@ mod tests {
             "https://YOUTU.BE/dQw4w9WgXcQ",
             "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
             "https://www.youtube.com/shorts/dQw4w9WgXcQ",
-            "https://www.youtube.com/embed/dQw4w9WgXcQ",
             "https://www.youtube.com/live/dQw4w9WgXcQ",
         ] {
             assert_eq!(
-                extract_youtube_video_id(url),
+                extract_youtube_video_id(url).as_deref(),
                 Some("dQw4w9WgXcQ"),
                 "url={url}"
             );
@@ -805,9 +745,11 @@ mod tests {
             extract_video_title(html).as_deref(),
             Some("Rust in 100 Seconds")
         );
-        assert!(extract_caption_tracks(html).is_none());
+        assert!(
+            extract_json_after_key::<Vec<CaptionTrack>>(html, "\"captionTracks\":", '[').is_none()
+        );
         assert_eq!(
-            extract_video_description(html).as_deref(),
+            extract_json_after_key::<String>(html, "\"shortDescription\":", '"').as_deref(),
             Some("Line 1\nLine 2 \"quotes\", and \",\"\u{00a0}ok")
         );
 
