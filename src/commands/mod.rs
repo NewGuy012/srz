@@ -303,26 +303,23 @@ fn run_browse(args: &Cli, cache: &Cache) -> Result<()> {
             crate::ui::TuiAction::Exit => return Ok(()),
             crate::ui::TuiAction::Ask { id } => {
                 let scraper = crate::scraper::WebScraper::new()?;
-                match init_llm(args) {
-                    Ok(llm) => {
-                        if let Err(err) = block_on(async {
-                            let llm = llm.init_with_capabilities(Some(cache)).await;
-                            handle_ask(
-                                &AskSource::LibraryId(id),
-                                None,
-                                true,
-                                None,
-                                &scraper,
-                                &llm,
-                                cache,
-                                args,
-                            )
-                            .await
-                        }) {
-                            print_execution_error("Ask failed", &err);
-                        }
-                    }
-                    Err(err) => print_execution_error("Ask failed", &err),
+                if let Err(err) = init_llm(args).and_then(|llm| {
+                    block_on(async {
+                        let llm = llm.init_with_capabilities(Some(cache)).await;
+                        handle_ask(
+                            &AskSource::LibraryId(id),
+                            None,
+                            true,
+                            None,
+                            &scraper,
+                            &llm,
+                            cache,
+                            args,
+                        )
+                        .await
+                    })
+                }) {
+                    print_execution_error("Ask failed", &err);
                 }
                 println!();
                 println_styled(
@@ -630,6 +627,12 @@ fn is_file_arg(arg: &clap::Arg) -> bool {
     )
 }
 
+fn fish_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+}
+
 fn zsh_arg(arg: &clap::Arg, indent: &str) -> Option<String> {
     let names = arg_names(arg);
     if names.is_empty() {
@@ -651,13 +654,11 @@ fn zsh_arg(arg: &clap::Arg, indent: &str) -> Option<String> {
     } else if matches!(arg.get_id().as_str(), "base_url" | "web") {
         ":URL:_urls".into()
     } else {
-        format!(
-            ":{}:",
-            arg.get_value_names()
-                .and_then(|v| v.first())
-                .map(|s| s.as_str())
-                .unwrap_or("VALUE")
-        )
+        let vn = arg
+            .get_value_names()
+            .and_then(|v| v.first())
+            .map_or("VALUE", |s| s.as_str());
+        format!(":{vn}:")
     };
     let eq = |n: &str| {
         if takes_val && n.starts_with("--") {
@@ -707,11 +708,7 @@ fn fish_flags(args: &[&clap::Arg], subcmd: Option<&str>) -> String {
         if !pvals.is_empty() {
             let _ = write!(out, " -a \"{pvals}\"");
         }
-        let desc = first_line(arg.get_help())
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('$', "\\$");
-        let _ = writeln!(out, " -d \"{desc}\"");
+        let _ = writeln!(out, " -d \"{}\"", fish_escape(&first_line(arg.get_help())));
         if let Some(long) = arg.get_long() {
             for alias in arg.get_all_aliases().into_iter().flatten() {
                 let _ = writeln!(
@@ -730,21 +727,19 @@ fn generate_completions_script(shell: Shell) -> String {
 
     let subs = visible_subcommands(&cmd);
     let globals = visible_flags(&cmd, true);
-    let cmds_space = subs
-        .iter()
-        .map(|s| s.get_name())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let join_subs = |list: &[&clap::Command]| {
+        list.iter()
+            .map(|s| s.get_name())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let cmds_space = join_subs(&subs);
     let flags_space = join_names(&globals);
     let sub_rows: Vec<_> = subs
         .iter()
         .map(|sub| {
             let nested = visible_subcommands(sub);
-            let subcmds = nested
-                .iter()
-                .map(|s| s.get_name())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let subcmds = join_subs(&nested);
             let mut flags = visible_flags(sub, false);
             for ss in nested {
                 flags.extend(visible_flags(ss, false));
@@ -757,6 +752,7 @@ fn generate_completions_script(shell: Shell) -> String {
         .collect();
 
     let mut enum_flags = BTreeMap::new();
+    let mut file_flags = Vec::new();
     for arg in globals
         .iter()
         .copied()
@@ -767,6 +763,9 @@ fn generate_completions_script(shell: Shell) -> String {
             for name in arg_names(arg) {
                 enum_flags.insert(name, pvals.clone());
             }
+        }
+        if is_file_arg(arg) {
+            file_flags.extend(arg_names(arg));
         }
     }
 
@@ -779,15 +778,9 @@ fn generate_completions_script(shell: Shell) -> String {
                     .or_default()
                     .push(flag.as_str());
             }
-            let mut prev_cases: String = by_vals.into_iter().map(|(vals, flags)| {
-                format!("        {}) COMPREPLY=( $(compgen -W \"{vals}\" -- ${{cur}}) ); return 0 ;;\n", flags.join("|"))
-            }).collect();
-            let file_flags: Vec<String> = globals
-                .iter()
-                .copied()
-                .chain(sub_rows.iter().flat_map(|r| r.2.iter().copied()))
-                .filter(|a| is_file_arg(a))
-                .flat_map(arg_names)
+            let mut prev_cases: String = by_vals
+                .into_iter()
+                .map(|(vals, flags)| format!("        {}) COMPREPLY=( $(compgen -W \"{vals}\" -- ${{cur}}) ); return 0 ;;\n", flags.join("|")))
                 .collect();
             if !file_flags.is_empty() {
                 let _ = writeln!(
@@ -796,18 +789,23 @@ fn generate_completions_script(shell: Shell) -> String {
                     file_flags.join("|")
                 );
             }
-            let sub_cases: String = sub_rows.iter().filter_map(|(sub, subcmds, _, sflags, pos, pvals)| {
-                let arm = if !subcmds.is_empty() {
-                    format!("if [[ ${{COMP_CWORD}} -eq 2 ]]; then COMPREPLY=( $(compgen -W \"{subcmds}\" -- ${{cur}}) ); else COMPREPLY=( $(compgen -W \"{sflags} ${{opts}}\" -- ${{cur}}) ); fi; return 0")
-                } else if !pvals.is_empty() {
-                    format!("COMPREPLY=( $(compgen -W \"{pvals}\" -- ${{cur}}) ); return 0")
-                } else if pos.is_some_and(is_file_arg) {
-                    "COMPREPLY=( $(compgen -f -- ${cur}) ); return 0".into()
-                } else if !sflags.is_empty() {
-                    format!("COMPREPLY=( $(compgen -W \"{sflags} ${{opts}}\" -- ${{cur}}) ); return 0")
-                } else { return None; };
-                Some(format!("        {}) {arm} ;;\n", sub.get_name()))
-            }).collect();
+            let sub_cases: String = sub_rows
+                .iter()
+                .filter_map(|(sub, subcmds, _, sflags, pos, pvals)| {
+                    let arm = if !subcmds.is_empty() {
+                        format!("if [[ ${{COMP_CWORD}} -eq 2 ]]; then COMPREPLY=( $(compgen -W \"{subcmds}\" -- ${{cur}}) ); else COMPREPLY=( $(compgen -W \"{sflags} ${{opts}}\" -- ${{cur}}) ); fi; return 0")
+                    } else if !pvals.is_empty() {
+                        format!("COMPREPLY=( $(compgen -W \"{pvals}\" -- ${{cur}}) ); return 0")
+                    } else if pos.is_some_and(is_file_arg) {
+                        "COMPREPLY=( $(compgen -f -- ${cur}) ); return 0".into()
+                    } else if !sflags.is_empty() {
+                        format!("COMPREPLY=( $(compgen -W \"{sflags} ${{opts}}\" -- ${{cur}}) ); return 0")
+                    } else {
+                        return None;
+                    };
+                    Some(format!("        {}) {arm} ;;\n", sub.get_name()))
+                })
+                .collect();
             format!(
                 "_srz() {{\n    local cur prev opts cmds\n    COMPREPLY=()\n    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n    prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n    cmds=\"{cmds_space}\"\n    opts=\"{flags_space}\"\n    if [[ ${{COMP_CWORD}} -eq 1 ]] ; then COMPREPLY=( $(compgen -W \"${{cmds}} ${{opts}}\" -- ${{cur}}) ); return 0; fi\n    case \"${{prev}}\" in\n{prev_cases}    esac\n    case \"${{COMP_WORDS[1]}}\" in\n{sub_cases}    esac\n    COMPREPLY=( $(compgen -W \"${{opts}}\" -- ${{cur}}) )\n}}\ncomplete -F _srz -o bashdefault -o default srz\n"
             )
@@ -862,10 +860,7 @@ fn generate_completions_script(shell: Shell) -> String {
             let mut out = String::from("complete -c srz -f\n");
             for (sub, subcmds, flags, _, pos, pvals) in &sub_rows {
                 let name = sub.get_name();
-                let desc = first_line(sub.get_about())
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('$', "\\$");
+                let desc = fish_escape(&first_line(sub.get_about()));
                 let _ = writeln!(
                     out,
                     "complete -c srz -n \"__fish_use_subcommand\" -a \"{name}\" -d \"{desc}\""
@@ -924,9 +919,12 @@ fn generate_completions_script(shell: Shell) -> String {
         }
         Shell::Elvish => {
             let mut branches = String::new();
-            for (flag, vals) in &enum_flags {
+            let mut push = |cond: String, body: &str| {
                 let kw = if branches.is_empty() { "if" } else { "} elif" };
-                let _ = writeln!(branches, "        {kw} (== $prev {flag}) {{ put {vals}");
+                let _ = writeln!(branches, "        {kw} {cond} {{ put {body}");
+            };
+            for (flag, vals) in &enum_flags {
+                push(format!("(== $prev {flag})"), vals);
             }
             for (sub, subcmds, _, sflags, _, pvals) in &sub_rows {
                 let words = if !subcmds.is_empty() {
@@ -938,12 +936,7 @@ fn generate_completions_script(shell: Shell) -> String {
                 } else {
                     continue;
                 };
-                let kw = if branches.is_empty() { "if" } else { "} elif" };
-                let _ = writeln!(
-                    branches,
-                    "        {kw} (== $words[1] {}) {{ put {words}",
-                    sub.get_name()
-                );
+                push(format!("(== $words[1] {})", sub.get_name()), &words);
             }
             format!(
                 "set edit:completion:arg-completer[srz] = {{|@words|\n    var num-words = (count $words)\n    if (== $num-words 2) {{ put {cmds_space} {flags_space}\n    }} elif (>= $num-words 3) {{\n        var prev = $words[-2]\n{branches}        }} else {{ put {flags_space} }}\n    }}\n}}\n"
@@ -973,11 +966,11 @@ mod tests {
             for sub in &subs {
                 assert!(
                     script.contains(sub.get_name()),
-                    "shell {shell:?} missing subcommand '{}'",
+                    "{shell:?} missing {}",
                     sub.get_name()
                 );
             }
-            for required in [
+            for req in [
                 "bullets",
                 "--paging",
                 "--plain",
@@ -988,15 +981,12 @@ mod tests {
                 "--output",
                 "--web",
             ] {
-                let expected = if matches!(shell, Shell::Fish) && required.starts_with("--") {
-                    format!("-l {}", &required[2..])
+                let exp = if matches!(shell, Shell::Fish) && req.starts_with("--") {
+                    format!("-l {}", &req[2..])
                 } else {
-                    required.to_string()
+                    req.to_string()
                 };
-                assert!(
-                    script.contains(&expected),
-                    "shell {shell:?} missing '{expected}'"
-                );
+                assert!(script.contains(&exp), "{shell:?} missing '{exp}'");
             }
         }
         assert!(generate_completions_script(Shell::PowerShell).contains("$prevIndex -lt 1"));

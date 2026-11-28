@@ -146,58 +146,57 @@ pub(super) async fn fetch_url_content(
     cache: &Cache,
     verbose: bool,
 ) -> Result<ScrapedPage> {
-    let video_id = crate::sources::youtube::extract_youtube_video_id(url);
-    let is_pdf = is_pdf_url(url);
-
-    let status_msgs = verbose.then(|| {
-        if video_id.is_some() {
-            (
-                "Loaded YouTube transcript from local cache.",
-                "Fetching YouTube video metadata and captions...",
-                "YouTube transcript and metadata fetched.",
-            )
-        } else if is_pdf {
-            (
-                "Loaded PDF content from local cache.",
-                "Downloading and extracting PDF text...",
-                "PDF text layer extracted.",
-            )
-        } else {
-            (
-                "Loaded webpage content from local cache.",
-                "Scraping and normalizing webpage content...",
-                "Webpage content scraped and normalized.",
-            )
-        }
-    });
-
-    if let Some(vid) = video_id {
+    if let Some(vid) = crate::sources::youtube::extract_youtube_video_id(url) {
         fetch_or_cache_page_with(
             url,
             cache,
-            status_msgs,
+            verbose.then_some((
+                "Loaded YouTube transcript from local cache.",
+                "Fetching YouTube video metadata and captions...",
+                "YouTube transcript and metadata fetched.",
+            )),
             fetch_youtube_transcript(scraper.client(), vid),
         )
         .await
-    } else if is_pdf {
-        fetch_or_cache_page_with(url, cache, status_msgs, async {
-            crate::scraper::validate_public_http_url(url)?;
-            let bytes = crate::scraper::fetch_bytes_limited(
-                scraper.client().get(url),
-                MAX_FILE_BYTES as usize,
-                &format!("PDF from {url}"),
-            )
-            .await?;
-            let mut page =
-                tokio::task::spawn_blocking(move || PdfExtractor::extract_from_bytes(&bytes, None))
-                    .await
-                    .context("PDF extraction task failed")??;
-            page.url = url.to_string();
-            Ok(page)
-        })
+    } else if is_pdf_url(url) {
+        fetch_or_cache_page_with(
+            url,
+            cache,
+            verbose.then_some((
+                "Loaded PDF content from local cache.",
+                "Downloading and extracting PDF text...",
+                "PDF text layer extracted.",
+            )),
+            async {
+                crate::scraper::validate_public_http_url(url)?;
+                let bytes = crate::scraper::fetch_bytes_limited(
+                    scraper.client().get(url),
+                    MAX_FILE_BYTES as usize,
+                    &format!("PDF from {url}"),
+                )
+                .await?;
+                let mut page = tokio::task::spawn_blocking(move || {
+                    PdfExtractor::extract_from_bytes(&bytes, None)
+                })
+                .await
+                .context("PDF extraction task failed")??;
+                page.url = url.to_string();
+                Ok(page)
+            },
+        )
         .await
     } else {
-        fetch_or_cache_page_with(url, cache, status_msgs, scraper.scrape(url)).await
+        fetch_or_cache_page_with(
+            url,
+            cache,
+            verbose.then_some((
+                "Loaded webpage content from local cache.",
+                "Scraping and normalizing webpage content...",
+                "Webpage content scraped and normalized.",
+            )),
+            scraper.scrape(url),
+        )
+        .await
     }
 }
 
@@ -830,7 +829,12 @@ pub(super) fn present_summary_outcome(
                 outcome.reasoning.as_deref(),
                 !outcome.cached,
             ) {
-                Ok(files) => Some(files),
+                Ok(files) => {
+                    if let Err(err) = open_in_browser(&files.html_path) {
+                        Ui::warn(&format!("Could not open browser: {err}"));
+                    }
+                    Some(files)
+                }
                 Err(err) => {
                     Ui::warn(&format!("Failed to generate HTML view: {err}"));
                     None
@@ -839,13 +843,6 @@ pub(super) fn present_summary_outcome(
         } else {
             None
         };
-
-        if args.open
-            && let Some(ref files) = view_files
-            && let Err(err) = open_in_browser(&files.html_path)
-        {
-            Ui::warn(&format!("Could not open browser: {err}"));
-        }
 
         if outcome.streamed_to_stdout {
             print_view_and_hint(view_files.as_ref(), hint_ref);

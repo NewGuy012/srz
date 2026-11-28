@@ -824,25 +824,21 @@ pub struct CacheConfig {
 impl CacheConfig {
     pub fn to_policy(&self) -> crate::cache::CachePolicy {
         let mut policy = crate::cache::CachePolicy::default();
-        let days_ttl =
-            |days: u64| std::time::Duration::from_secs(days.saturating_mul(SECS_PER_DAY));
         if let Some(mb) = self.max_size_mb {
             policy.max_bytes = mb.saturating_mul(1024).saturating_mul(1024);
-        }
-        if let Some(days) = self.pages_ttl_days {
-            policy.pages_ttl = days_ttl(days);
         }
         if let Some(hours) = self.news_ttl_hours {
             policy.news_ttl = std::time::Duration::from_secs(hours.saturating_mul(3600));
         }
-        if let Some(days) = self.search_ttl_days {
-            policy.search_ttl = days_ttl(days);
-        }
-        if let Some(days) = self.summaries_ttl_days {
-            policy.summaries_ttl = days_ttl(days);
-        }
-        if let Some(days) = self.views_ttl_days {
-            policy.views_ttl = days_ttl(days);
+        for (opt, dst) in [
+            (self.pages_ttl_days, &mut policy.pages_ttl),
+            (self.search_ttl_days, &mut policy.search_ttl),
+            (self.summaries_ttl_days, &mut policy.summaries_ttl),
+            (self.views_ttl_days, &mut policy.views_ttl),
+        ] {
+            if let Some(days) = opt {
+                *dst = std::time::Duration::from_secs(days.saturating_mul(SECS_PER_DAY));
+            }
         }
         if let Some(false) = self.auto_prune {
             policy.auto_prune_interval = std::time::Duration::MAX;
@@ -863,14 +859,9 @@ pub struct Config {
 
 #[cfg(unix)]
 fn has_configured_api_key(cfg: &Config) -> bool {
-    cfg.settings
-        .api_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-        || cfg
-            .profiles
-            .values()
-            .any(|p| p.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()))
+    std::iter::once(&cfg.settings)
+        .chain(cfg.profiles.values())
+        .any(|p| p.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()))
 }
 
 fn sanitize_toml_scalar(s: &str) -> String {
@@ -1003,8 +994,7 @@ mod tests {
     fn test_template_for_hardware_and_secret_redaction() {
         let template =
             Config::template_for_hardware(crate::system::hardware::HardwareProfile::detect());
-        let cfg: Config =
-            toml::from_str(&template).expect("hardware template must parse as valid TOML");
+        let cfg: Config = toml::from_str(&template).expect("template must parse");
         assert_eq!(
             cfg.settings.base_url.as_deref(),
             Some("http://localhost:9931/v1")
@@ -1015,8 +1005,7 @@ mod tests {
         assert!(
             cfg.profiles
                 .get("openai")
-                .is_some_and(|p| p.api_key.is_none()),
-            "placeholder api_key must stay commented out"
+                .is_some_and(|p| p.api_key.is_none())
         );
         for key in ["openai", "fast", "deep"] {
             assert!(cfg.profiles.contains_key(key));
@@ -1028,8 +1017,7 @@ mod tests {
             api_key: Some("sk-profile-secret".into()),
             ..Default::default()
         };
-        let cli_dbg = format!("{cli:?}");
-        let prof_dbg = format!("{prof:?}");
+        let (cli_dbg, prof_dbg) = (format!("{cli:?}"), format!("{prof:?}"));
         assert!(!cli_dbg.contains("sk-top-secret") && cli_dbg.contains("[REDACTED]"));
         assert!(!prof_dbg.contains("sk-profile-secret") && prof_dbg.contains("[REDACTED]"));
     }
@@ -1057,8 +1045,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let real = tmp.path().join("real.toml");
-            let sym = tmp.path().join("sym.toml");
+            let (real, sym) = (tmp.path().join("real.toml"), tmp.path().join("sym.toml"));
             fs::write(&real, "model = \"test\"\n").unwrap();
             std::os::unix::fs::symlink(&real, &sym).unwrap();
             assert!(
@@ -1081,16 +1068,9 @@ mod tests {
         );
 
         let cfg: Config = toml::from_str(
-            r#"
-base_url = "http://cfg/v1"
-api_key = "cfg-key"
-[profiles.local]
-base_url = "http://localhost:11434/v1"
-model = "local-model"
-api_key = ""
-[profiles.cloud]
-base_url = "https://api.example.com/v1"
-"#,
+            "base_url = \"http://cfg/v1\"\napi_key = \"cfg-key\"\n\
+             [profiles.local]\nbase_url = \"http://localhost:11434/v1\"\nmodel = \"local-model\"\napi_key = \"\"\n\
+             [profiles.cloud]\nbase_url = \"https://api.example.com/v1\"\n",
         )
         .unwrap();
         let apply = |argv: &[&str], c: &Config, with_base_env: bool| {
@@ -1122,12 +1102,8 @@ base_url = "https://api.example.com/v1"
             (&*pcli.base_url, &*pcli.model, &*pcli.api_key),
             ("http://localhost:11434/v1", "local-model", "")
         );
-        assert_eq!(
-            apply(&["srz", "book", "Dune", "--profile", "cloud"], &cfg, false)
-                .unwrap()
-                .api_key,
-            "sk-env-secret"
-        );
+        let cloud = apply(&["srz", "book", "Dune", "--profile", "cloud"], &cfg, false).unwrap();
+        assert_eq!(cloud.api_key, "sk-env-secret");
         let bad_cfg: Config = toml::from_str("[profiles.bad]\nmodel = \"   \"\n").unwrap();
         assert!(
             apply(
@@ -1153,20 +1129,13 @@ base_url = "https://api.example.com/v1"
             &["srz", "news", "rust", "--limit", "999"][..],
             &["srz", "ask", "--chats", "--delete-chat", "1"][..],
             &["srz", "ask", "--author", "Frank Herbert"][..],
-            &[
-                "srz",
-                "ask",
-                "--web",
-                "https://example.com",
-                "--resume",
-                "1",
-            ][..],
+            &["srz", "ask", "--web", "https://a.com", "--resume", "1"][..],
             &["srz", "ask", "--chats", "What happened?"][..],
             &["srz", "find", "   "][..],
         ] {
             assert!(
                 Cli::parse_from(invalid).resolve_action().is_err(),
-                "expected validation error for {invalid:?}"
+                "{invalid:?}"
             );
         }
     }
