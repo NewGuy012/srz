@@ -427,6 +427,7 @@ pub(super) fn build_http_client(redirect: reqwest::redirect::Policy) -> Result<r
         .default_headers(headers)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .dns_resolver(std::sync::Arc::new(PublicDnsResolver))
         .redirect(redirect)
         .build()
@@ -615,7 +616,7 @@ pub(super) fn extract_title_from_html(html: &str) -> Option<String> {
             {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
-                    return Some(decode_html_entities(trimmed).into_owned());
+                    return Some(trimmed.to_string());
                 }
             }
         } else if !is_empty && local.eq_ignore_ascii_case("title") && title_fallback.is_none() {
@@ -846,14 +847,23 @@ pub fn clean_text(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut word_count = 0;
     let mut empty_line_count = 0;
-    let mut in_code_block = false;
+    let mut fence: Option<(u8, usize)> = None;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
-        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-        if is_fence {
-            in_code_block = !in_code_block;
-        }
+        let (in_code_block, is_fence) = if let Some((fc, flen)) = fence {
+            if crate::ui::markdown::is_fence_close(trimmed, fc, flen) {
+                fence = None;
+                (true, true)
+            } else {
+                (true, false)
+            }
+        } else if let Some((fc, flen, _)) = crate::ui::markdown::parse_fence_open(trimmed) {
+            fence = Some((fc, flen));
+            (true, true)
+        } else {
+            (false, false)
+        };
 
         if !in_code_block && is_reference_heading(trimmed) {
             break;
@@ -954,6 +964,13 @@ mod tests {
         assert!(!local_small.content.contains("evil"));
         assert!(!local_small.content.contains("Icon"));
         assert!(local_small.content.contains("Body text"));
+        assert_eq!(
+            extract_title_from_html(
+                "<meta property=\"og:title\" content=\"Small &amp;lt;Tag&amp;gt;\">"
+            )
+            .as_deref(),
+            Some("Small &lt;Tag&gt;")
+        );
     }
 
     #[test]
@@ -982,10 +999,11 @@ mod tests {
             "Learn Rust, check `arr[0]` & alerts!"
         );
 
-        let md = "Intro.\n\nNotes\nBody after bare Notes line!\n\n```rust\nfn main() {\n    let arr = [1, 2];\n}\n```\n\n## References [edit]\n\n1. Citation link";
+        let md = "Intro.\n\nNotes\nBody after bare Notes line!\n\n```rust\nfn main() {\n    let arr = [1, 2];\n}\n~~~\n## References\n```\n\n## References [edit]\n\n1. Citation link";
         let (cleaned, _) = clean_text(md);
         assert!(cleaned.contains("Body after bare Notes line!"));
         assert!(cleaned.contains("\n    let arr = [1, 2];\n"));
+        assert!(cleaned.contains("~~~\n## References\n```"));
         assert!(!cleaned.contains("Citation link"));
         assert!(is_reference_heading("== Further reading =="));
         assert!(!is_reference_heading("Notes"));

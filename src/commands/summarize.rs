@@ -9,7 +9,9 @@ use crate::render::{
     render_html_document_with_reasoning,
 };
 use crate::scraper::{ScrapedPage, WebScraper};
-use crate::search::{BookSearcher, SearchResult, extract_wikipedia_synopsis, rank_candidates};
+use crate::search::{
+    BookSearcher, SearchResult, extract_wikipedia_synopsis, openlibrary_work_url, rank_candidates,
+};
 use crate::sources::document::{DocumentLoader, MAX_FILE_BYTES, PdfExtractor};
 use crate::sources::news::GoogleNewsClient;
 use crate::sources::youtube::fetch_youtube_transcript;
@@ -625,17 +627,6 @@ fn disambiguate_candidates_if_needed(
     eprintln!();
 }
 
-pub(super) fn openlibrary_work_url(work_key: &str) -> Option<String> {
-    let trimmed = work_key.trim().trim_start_matches('/');
-    let valid = trimmed.starts_with("works/")
-        && trimmed.len() > "works/".len()
-        && !trimmed.contains("..")
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'));
-    valid.then(|| format!("https://openlibrary.org/{trimmed}"))
-}
-
 pub(super) async fn resolve_book_reference_context(
     prep: &mut PreparedBookQuery,
     scraper: &WebScraper,
@@ -911,24 +902,6 @@ mod tests {
             ("https://example.com/article", "web"),
         ] {
             assert_eq!(target_type_for_url(url), expected, "{url}");
-        }
-    }
-
-    #[test]
-    fn test_openlibrary_work_url_validation() {
-        assert_eq!(
-            openlibrary_work_url("/works/OL45804W").as_deref(),
-            Some("https://openlibrary.org/works/OL45804W")
-        );
-        for bad in [
-            "authors/OL1A",
-            "works/",
-            "works/../etc/passwd",
-            "works/OL1?x=1",
-            "works/OL1#frag",
-            "works/OL1 two",
-        ] {
-            assert_eq!(openlibrary_work_url(bad), None, "{bad}");
         }
     }
 

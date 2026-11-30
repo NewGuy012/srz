@@ -107,10 +107,45 @@ impl GoogleNewsClient {
         .ok()?;
         let (sig, ts) = extract_gnews_sig_ts(&html)?;
 
-        let payload_str = format!(
-            r#"["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],"X","X",1,[1,1,1],1,1,null,0,0,null,0],"{base64_id}",{ts},"{sig}"]"#
-        );
-        let envelope = serde_json::json!([[["Fbv4je", payload_str, null, "generic"]]]);
+        let payload = serde_json::json!([
+            "garturlreq",
+            [
+                [
+                    "X",
+                    "X",
+                    ["X", "X"],
+                    null,
+                    null,
+                    1,
+                    1,
+                    "US:en",
+                    null,
+                    1,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0,
+                    1
+                ],
+                "X",
+                "X",
+                1,
+                [1, 1, 1],
+                1,
+                1,
+                null,
+                0,
+                0,
+                null,
+                0
+            ],
+            base64_id,
+            ts,
+            sig
+        ]);
+        let envelope = serde_json::json!([[["Fbv4je", payload.to_string(), null, "generic"]]]);
         let form_body = format!("f.req={}", url_encode(&envelope.to_string()));
 
         let rpc_text = crate::scraper::fetch_text_limited(
@@ -726,18 +761,18 @@ fn extract_url_from_protobuf(raw: &[u8]) -> Option<String> {
     None
 }
 
+fn parse_google_news_url(url: &str) -> Option<reqwest::Url> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host_str() == Some("news.google.com"))
+        .then_some(parsed)
+}
+
 fn is_google_news_link(url: &str) -> bool {
-    reqwest::Url::parse(url.trim()).is_ok_and(|u| {
-        matches!(u.scheme(), "http" | "https") && u.host_str() == Some("news.google.com")
-    })
+    parse_google_news_url(url).is_some()
 }
 
 fn extract_article_id(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url.trim()).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str() != Some("news.google.com")
-    {
-        return None;
-    }
+    let parsed = parse_google_news_url(url)?;
     let path = parsed.path().trim_start_matches('/');
     let rest = path
         .strip_prefix("rss/articles/")

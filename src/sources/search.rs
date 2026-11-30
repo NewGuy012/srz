@@ -124,11 +124,8 @@ impl BookSearcher {
 
     /// Fetches the editorial description of an Open Library work (e.g. `/works/OL12345W`).
     pub async fn fetch_work_description(&self, work_key: &str) -> Option<String> {
-        let clean_key = work_key.trim().trim_start_matches('/');
-        if !is_valid_work_key(clean_key) {
-            return None;
-        }
-        let endpoint = format!("https://openlibrary.org/{clean_key}.json");
+        let base_url = openlibrary_work_url(work_key)?;
+        let endpoint = format!("{base_url}.json");
         let json = self.fetch_json(&endpoint, 3, 2 * 1024 * 1024).await.ok()?;
         extract_work_description(&json)
     }
@@ -368,16 +365,15 @@ fn extract_ddg_url(raw: &str) -> Cow<'_, str> {
     Cow::Borrowed(raw)
 }
 
-fn is_valid_work_key(work_key: &str) -> bool {
+pub(crate) fn openlibrary_work_url(work_key: &str) -> Option<String> {
     let clean = work_key.trim().trim_start_matches('/');
-    if !clean.starts_with("works/OL") {
-        return false;
-    }
-    let id_part = &clean["works/".len()..];
-    !id_part.is_empty()
+    let id_part = clean.strip_prefix("works/")?;
+    (id_part.starts_with("OL")
+        && id_part.len() > 2
         && id_part
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| format!("https://openlibrary.org/{clean}"))
 }
 
 fn extract_work_description(json: &Value) -> Option<String> {
@@ -613,16 +609,27 @@ mod tests {
     #[test]
     fn test_work_key_validation_and_description() {
         for valid in ["/works/OL12345W", "works/OL12345-M", "works/OL123_45"] {
-            assert!(is_valid_work_key(valid), "expected valid: {valid}");
+            assert_eq!(
+                openlibrary_work_url(valid).as_deref(),
+                Some(format!("https://openlibrary.org/{}", valid.trim_start_matches('/')).as_str()),
+                "expected valid: {valid}"
+            );
         }
         for invalid in [
             "/works/../admin",
+            "works/OL123/extra",
+            "works/OL",
             "works/OL123?param=val",
             "works/OL123#frag",
+            "works/OL1 two",
             "authors/OL123A",
             "",
         ] {
-            assert!(!is_valid_work_key(invalid), "expected invalid: {invalid}");
+            assert_eq!(
+                openlibrary_work_url(invalid),
+                None,
+                "expected invalid: {invalid}"
+            );
         }
         assert_eq!(
             extract_work_description(

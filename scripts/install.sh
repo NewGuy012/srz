@@ -150,7 +150,7 @@ main() {
   mkdir -p "${TMP_DIR}/unpacked"
   tar -xzf "${TMP_DIR}/srz.tar.gz" -C "${TMP_DIR}/unpacked"
 
-  if [ ! -f "${TMP_DIR}/unpacked/srz" ]; then
+  if [ ! -f "${TMP_DIR}/unpacked/srz" ] || [ -L "${TMP_DIR}/unpacked/srz" ]; then
     echo "Error: Binary 'srz' not found in downloaded archive." >&2
     exit 1
   fi

@@ -449,6 +449,7 @@ fn build_upgrade_client(
 ) -> std::result::Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .user_agent(user_agent)
         .dns_resolver(Arc::new(crate::scraper::PublicDnsResolver))
         .redirect(redirect)
@@ -545,42 +546,31 @@ async fn download_and_verify_archive(
 
     let sha_url = format!("{}.sha256", archive_url);
     let sha_pb = Ui::spinner("Verifying SHA256 checksum...");
-    let sha_resp = match client.get(&sha_url).send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            sha_pb.finish_and_clear();
-            bail!(
-                "Failed to retrieve SHA256 checksum file from {} (HTTP status: {})",
-                sha_url,
-                r.status()
-            );
-        }
-        Err(err) => {
-            sha_pb.finish_and_clear();
-            return Err(err).with_context(|| {
-                format!("Failed to retrieve SHA256 checksum file from {}", sha_url)
-            });
-        }
-    };
-
-    let sha_text = match crate::scraper::read_response_text_limited(sha_resp, 64 * 1024).await {
-        Ok(t) => t,
-        Err(err) => {
-            sha_pb.finish_and_clear();
-            return Err(err).context("Failed to read SHA256 checksum file");
-        }
-    };
-    let Some(expected_hash) = parse_sha256_checksum(&sha_text, asset_name) else {
-        sha_pb.finish_and_clear();
+    let sha_resp = client
+        .get(&sha_url)
+        .send()
+        .await
+        .with_context(|| format!("Failed to retrieve SHA256 checksum file from {}", sha_url))?;
+    if !sha_resp.status().is_success() {
         bail!(
+            "Failed to retrieve SHA256 checksum file from {} (HTTP status: {})",
+            sha_url,
+            sha_resp.status()
+        );
+    }
+
+    let sha_text = crate::scraper::read_response_text_limited(sha_resp, 64 * 1024)
+        .await
+        .context("Failed to read SHA256 checksum file")?;
+    let expected_hash = parse_sha256_checksum(&sha_text, asset_name).with_context(|| {
+        format!(
             "SHA256 checksum file from {} was empty or malformed. Aborting upgrade.",
             sha_url
-        );
-    };
+        )
+    })?;
 
     let computed_hash = sha256_hex(&archive_bytes);
     if !expected_hash.eq_ignore_ascii_case(&computed_hash) {
-        sha_pb.finish_and_clear();
         bail!(
             "SHA256 checksum verification failed!\nExpected: {}\nComputed: {}",
             expected_hash,
@@ -650,20 +640,15 @@ pub(crate) async fn run_upgrade(
     let client = build_upgrade_client(&user_agent, redirect_policy)
         .context("Failed to build HTTP client")?;
 
-    let spinner = Ui::spinner("Checking for updates...");
     let raw_target = match custom_version {
         Some(v) => v.to_string(),
-        None => match resolve_latest_version(&client, DEFAULT_REPO).await {
-            Ok(tag) => tag,
-            Err(err) => {
-                spinner.finish_and_clear();
-                return Err(err).context(
-                    "Failed to resolve latest version tag from GitHub. Ensure you have internet connectivity.",
-                );
-            }
-        },
+        None => {
+            let _spinner = Ui::spinner("Checking for updates...");
+            resolve_latest_version(&client, DEFAULT_REPO).await.context(
+                "Failed to resolve latest version tag from GitHub. Ensure you have internet connectivity.",
+            )?
+        }
     };
-    spinner.finish_and_clear();
 
     let target_version = Version::parse(&raw_target).with_context(|| {
         format!(
@@ -758,18 +743,9 @@ pub(crate) async fn run_upgrade(
     let binary_bytes = match target_info.format {
         ArchiveFormat::TarGz => extract_binary_from_tar_gz(&archive_bytes, target_info.binary_name),
         ArchiveFormat::Zip => extract_binary_from_zip(&archive_bytes, target_info.binary_name),
-    };
+    }?;
     drop(archive_bytes);
-    let binary_bytes = match binary_bytes {
-        Ok(b) => {
-            Ui::finish_spinner(&extract_pb, "Extracted new executable.");
-            b
-        }
-        Err(err) => {
-            extract_pb.finish_and_clear();
-            return Err(err);
-        }
-    };
+    Ui::finish_spinner(&extract_pb, "Extracted new executable.");
 
     if let Ok(entries) = std::fs::read_dir(&temp_dir) {
         for entry in entries.flatten() {
@@ -792,7 +768,7 @@ pub(crate) async fn run_upgrade(
     .with_context(|| format!("Failed to stage temporary binary in {:?}", temp_dir))?;
     drop(binary_bytes);
 
-    let ver_res: Result<String> = (|| {
+    let verified_version = (|| -> Result<String> {
         let out = Command::new(&temp_path)
             .arg("--version")
             .output()
@@ -814,21 +790,16 @@ pub(crate) async fn run_upgrade(
             v_str
         );
         Ok(v_str)
-    })();
-    let verified_version = match ver_res {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err);
-        }
-    };
+    })()
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp_path);
+    })?;
 
     let swap_pb = Ui::spinner(format!("Installing to {}...", current_exe.display()));
-    if let Err(err) = replace_binary(&temp_path, &current_exe) {
+    replace_binary(&temp_path, &current_exe).map_err(|err| {
         let _ = std::fs::remove_file(&temp_path);
-        swap_pb.finish_and_clear();
-        bail!("Failed to replace binary at {:?}: {}", current_exe, err);
-    }
+        anyhow::anyhow!("Failed to replace binary at {:?}: {}", current_exe, err)
+    })?;
     Ui::finish_spinner(&swap_pb, "Binary replaced successfully.");
 
     UpgradeResult::emit(
