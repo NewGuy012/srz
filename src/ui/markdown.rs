@@ -43,7 +43,7 @@ pub(super) fn render_markdown_presanitized(safe_md: &str) -> String {
 
 /// Renders Markdown into ANSI-formatted terminal text after stripping unsafe control/escape sequences.
 pub(crate) fn render_markdown(markdown: &str) -> String {
-    let safe = crate::ui::sanitize_terminal_text_cow(markdown);
+    let safe = crate::ui::sanitize_terminal_text(markdown);
     render_markdown_presanitized(safe.as_ref())
 }
 

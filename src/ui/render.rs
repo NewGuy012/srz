@@ -72,7 +72,7 @@ pub(crate) fn open_in_browser(path: &Path) -> std::io::Result<()> {
     }));
 
     #[cfg(target_os = "macos")]
-    let mut cmd = std::process::Command::new("open");
+    let mut cmd = std::process::Command::new("/usr/bin/open");
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = std::process::Command::new(fs_util::system_root_bin("rundll32.exe"));

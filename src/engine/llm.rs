@@ -457,7 +457,7 @@ impl LlmClient {
             Cow::Borrowed(trimmed)
         };
 
-        let clean = crate::ui::sanitize_terminal_text_cow(extracted.trim());
+        let clean = crate::ui::sanitize_terminal_text(extracted.trim());
         if clean.is_empty() {
             return None;
         }

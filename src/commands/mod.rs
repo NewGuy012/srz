@@ -7,7 +7,7 @@ use crate::cache::Cache;
 use crate::config::{
     AskSource, CacheCommand, Cli, Commands, Config, ConfigSubcommand, ResolvedAction, Shell,
 };
-use crate::ui::{Ui, sanitize_terminal_text};
+use crate::ui::{Ui, sanitize_path};
 use anyhow::{Context, Result};
 use clap::CommandFactory;
 use serde::Serialize;
@@ -116,10 +116,7 @@ pub(crate) async fn join2<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output
 fn handle_cache(cmd: &CacheCommand, cache: &Cache) -> Result<()> {
     match cmd {
         CacheCommand::Dir => {
-            println!(
-                "{}",
-                sanitize_terminal_text(&cache.dir().display().to_string())
-            );
+            println!("{}", sanitize_path(cache.dir()));
         }
         CacheCommand::Size => {
             let stats = cache.stats();
@@ -207,15 +204,11 @@ fn handle_config(
     match subcmd {
         ConfigSubcommand::Path => {
             if let Some(p) = config_path {
-                println!(
-                    "{} (active, exists: {})",
-                    sanitize_terminal_text(&p.display().to_string()),
-                    p.exists()
-                );
+                println!("{} (active, exists: {})", sanitize_path(p), p.exists());
             } else {
                 println!(
                     "{} (not found, using defaults)",
-                    sanitize_terminal_text(&Config::default_config_path().display().to_string())
+                    sanitize_path(&Config::default_config_path())
                 );
             }
         }
@@ -237,7 +230,7 @@ fn handle_config(
         }
         ConfigSubcommand::Init => {
             let default_path = Config::default_config_path();
-            let safe_path = sanitize_terminal_text(&default_path.display().to_string());
+            let safe_path = sanitize_path(&default_path);
             let hw = crate::system::hardware::HardwareProfile::detect();
             let template = Config::template_for_hardware(hw);
             if !crate::fs_util::write_private_file_exclusive(&default_path, template.as_bytes())? {

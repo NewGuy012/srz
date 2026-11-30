@@ -2,7 +2,7 @@ use crate::cache::Cache;
 use crate::commands::{init_llm, print_json};
 use crate::config::{Cli, Config, SECS_PER_DAY};
 use crate::llm::LlmClient;
-use crate::ui::{Ui, sanitize_terminal_text, sanitize_title};
+use crate::ui::{Ui, sanitize_path, sanitize_terminal_text, sanitize_title};
 use anyhow::Result;
 use std::path::Path;
 
@@ -213,7 +213,7 @@ pub(super) async fn handle_doctor(
     println!();
 
     println!("Embedded Database (redb):");
-    let safe_db_path = sanitize_terminal_text(&db_path.display().to_string());
+    let safe_db_path = sanitize_path(&db_path);
     if db_ok {
         println!("  ✓ Healthy: {safe_db_path} ({db_entries_count} summaries)");
     } else {
@@ -225,7 +225,7 @@ pub(super) async fn handle_doctor(
     println!();
 
     println!("Cache & Storage:");
-    let safe_cache_dir = sanitize_terminal_text(&cache_dir.display().to_string());
+    let safe_cache_dir = sanitize_path(cache_dir);
     if cache_ok {
         println!(
             "  ✓ Directory: {safe_cache_dir} ({}, {} files)",
@@ -247,14 +247,11 @@ pub(super) async fn handle_doctor(
 
     println!("Configuration:");
     if let Some(cp) = config_path {
-        println!(
-            "  ✓ Active config: {}",
-            sanitize_terminal_text(&cp.display().to_string())
-        );
+        println!("  ✓ Active config: {}", sanitize_path(cp));
     } else {
         println!(
             "  • Using defaults (no config at {})",
-            sanitize_terminal_text(&Config::default_config_path().display().to_string())
+            sanitize_path(&Config::default_config_path())
         );
     }
     if let Some(p) = &args.profile {

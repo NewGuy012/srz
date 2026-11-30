@@ -15,7 +15,9 @@ use crate::search::{
 use crate::sources::document::{DocumentLoader, MAX_FILE_BYTES, PdfExtractor};
 use crate::sources::news::GoogleNewsClient;
 use crate::sources::youtube::fetch_youtube_transcript;
-use crate::ui::{Ui, display_summary_full, file_url, sanitize_terminal_text_cow, sanitize_title};
+use crate::ui::{
+    Ui, display_summary_full, file_url, sanitize_path, sanitize_terminal_text, sanitize_title,
+};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::io::{self, IsTerminal, Read, Write};
@@ -610,7 +612,7 @@ fn disambiguate_candidates_if_needed(
         let tag = if i == 0 { " [Recommended]" } else { "" };
         eprintln!("  [{}] {}{tag}", i + 1, sanitize_title(&cand.title));
         if let Some(snippet) = &cand.snippet {
-            eprintln!("      \"{}\"", sanitize_terminal_text_cow(snippet));
+            eprintln!("      \"{}\"", sanitize_terminal_text(snippet));
         }
     }
     eprint!("\nSelect reference [1-{display_limit}, Enter for 1]: ");
@@ -766,7 +768,7 @@ fn print_view_and_hint(files: Option<&RenderedFiles>, hint: Option<&str>) {
         Ui::success(&format!("Markdown file:    {}", file_url(&f.md_path)));
     }
     if let Some(h) = hint {
-        let safe = sanitize_terminal_text_cow(h);
+        let safe = sanitize_terminal_text(h);
         if Ui::use_color() {
             eprintln!("\n\x1b[2m{safe}\x1b[0m");
         } else {
@@ -780,7 +782,7 @@ pub(super) fn save_output_file(path: &Path, label: &str, bytes: &[u8]) -> Result
         .with_context(|| format!("Failed to write output to {:?}", path))?;
     Ui::success(&format!(
         "{label} saved to {} ({})",
-        sanitize_terminal_text_cow(&path.display().to_string()),
+        sanitize_path(path),
         file_url(path)
     ));
     Ok(())

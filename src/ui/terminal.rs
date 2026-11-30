@@ -149,7 +149,7 @@ impl ProgressBar {
 
     pub fn println(&self, msg: impl AsRef<str>) {
         if !self.shared.hidden {
-            let safe = sanitize_terminal_text_cow(msg.as_ref());
+            let safe = sanitize_terminal_text(msg.as_ref());
             eprint!("\r\x1b[2K{safe}\n");
             let _ = io::stderr().flush();
         }
@@ -296,7 +296,7 @@ impl Ui {
         if Self::is_quiet() || message.trim().is_empty() {
             return;
         }
-        let safe_msg = sanitize_terminal_text_cow(message);
+        let safe_msg = sanitize_terminal_text(message);
         if elapsed >= Duration::from_millis(50) {
             let elapsed_str = format_duration_short(elapsed);
             if Self::use_color() {
@@ -371,7 +371,7 @@ impl Ui {
     }
 
     fn print_styled(symbol: &str, color_code: &str, message: &str) {
-        let safe_msg = sanitize_terminal_text_cow(message);
+        let safe_msg = sanitize_terminal_text(message);
         if Self::use_color() {
             eprintln!("\x1b[{color_code}m{symbol}\x1b[0m {safe_msg}");
         } else {
@@ -389,7 +389,7 @@ pub(super) fn is_bidi_control(c: char) -> bool {
 }
 
 /// Strips ANSI/C1/BiDi/control sequences (CWE-150/CWE-451), borrowing clean inputs zero-copy.
-pub(crate) fn sanitize_terminal_text_cow<'a>(input: &'a str) -> Cow<'a, str> {
+pub(crate) fn sanitize_terminal_text<'a>(input: &'a str) -> Cow<'a, str> {
     let has_suspicious = input
         .chars()
         .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c));
@@ -492,13 +492,14 @@ pub(crate) fn sanitize_terminal_text_cow<'a>(input: &'a str) -> Cow<'a, str> {
     Cow::Owned(clean)
 }
 
-pub(crate) fn sanitize_terminal_text(input: &str) -> String {
-    sanitize_terminal_text_cow(input).into_owned()
+/// Sanitizes a filesystem path for terminal display or URL formatting.
+pub(crate) fn sanitize_path(path: &std::path::Path) -> String {
+    sanitize_terminal_text(&path.display().to_string()).into_owned()
 }
 
 /// Sanitizes a title string for terminal presentation by removing escape sequences and collapsing whitespace.
 pub(crate) fn sanitize_title(title: &str) -> String {
-    sanitize_terminal_text_cow(title)
+    sanitize_terminal_text(title)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -755,7 +756,7 @@ impl StreamMarkdownRenderer {
     }
 
     fn render_complete_line(&mut self, line_trimmed: &str) -> String {
-        let safe = sanitize_terminal_text_cow(line_trimmed);
+        let safe = sanitize_terminal_text(line_trimmed);
         let trimmed = safe.trim_start();
         let in_fence = self.fence.is_some();
         let is_fence_line = if let Some((ch, min_len)) = self.fence {
@@ -781,7 +782,7 @@ impl StreamMarkdownRenderer {
     }
 
     fn render_partial_line(&self, raw: &str) -> String {
-        let safe = sanitize_terminal_text_cow(raw);
+        let safe = sanitize_terminal_text(raw);
         self.render_line_inner(safe, self.fence.is_some(), false)
             .into_owned()
     }
@@ -801,8 +802,7 @@ impl StreamMarkdownRenderer {
 }
 
 pub(crate) fn file_url(path: &Path) -> String {
-    let raw = path.display().to_string();
-    let safe = sanitize_terminal_text_cow(&raw);
+    let safe = sanitize_path(path);
     let mut url = String::with_capacity(safe.len() + 8);
     url.push_str(if safe.starts_with(['/', '\\']) {
         "file://"
@@ -832,7 +832,7 @@ fn build_summary_output(
     hint: Option<&str>,
 ) -> String {
     let sanitized_title = sanitize_title(title);
-    let sanitized_content = sanitize_terminal_text_cow(content);
+    let sanitized_content = sanitize_terminal_text(content);
     let color = !plain && use_color;
 
     let mut out = String::new();
@@ -873,7 +873,7 @@ fn build_summary_output(
     }
 
     if let Some(h) = hint {
-        let wrapped_hint = wrap_for_terminal(sanitize_terminal_text_cow(h), wrap_width);
+        let wrapped_hint = wrap_for_terminal(sanitize_terminal_text(h), wrap_width);
         let _ = write!(
             out,
             "\n{}{wrapped_hint}{}\n",
@@ -897,7 +897,7 @@ pub(crate) fn display_summary_full(
 ) -> io::Result<()> {
     let wrap_width = terminal_width();
     if !*STDOUT_IS_TERMINAL {
-        let body = wrap_for_terminal(sanitize_terminal_text_cow(content), wrap_width);
+        let body = wrap_for_terminal(sanitize_terminal_text(content), wrap_width);
         println!("{body}\n");
         return Ok(());
     }
@@ -1009,17 +1009,23 @@ mod tests {
     #[test]
     fn test_sanitize_terminal_text_security_and_zero_alloc() {
         assert!(matches!(
-            sanitize_terminal_text_cow("Clean string!"),
+            sanitize_terminal_text("Clean string!"),
             Cow::Borrowed("Clean string!")
         ));
         let dirty = "\x1b[31;1mRed\x1b[0m \x1b]0;Evil\x07 \u{009B}31mC1\u{009B}0m \u{009D}osc\u{009C} \x1bPdcs\x1b\\ \u{202E}bidi\u{202C}\x00\x07";
-        assert_eq!(sanitize_terminal_text(dirty), "Red  C1   bidi");
+        assert_eq!(sanitize_terminal_text(dirty).as_ref(), "Red  C1   bidi");
 
-        assert_eq!(sanitize_terminal_text("\x1b\x1b]52;c;evil\x07ok"), "ok");
-        assert_eq!(sanitize_terminal_text("a\x1b[31\nkept"), "a\nkept");
-        assert_eq!(sanitize_terminal_text("a\x1b\nb\x1b\tc"), "a\nb\tc");
         assert_eq!(
-            sanitize_terminal_text("head\x1b]0;unterminated\nvisible"),
+            sanitize_terminal_text("\x1b\x1b]52;c;evil\x07ok").as_ref(),
+            "ok"
+        );
+        assert_eq!(sanitize_terminal_text("a\x1b[31\nkept").as_ref(), "a\nkept");
+        assert_eq!(
+            sanitize_terminal_text("a\x1b\nb\x1b\tc").as_ref(),
+            "a\nb\tc"
+        );
+        assert_eq!(
+            sanitize_terminal_text("head\x1b]0;unterminated\nvisible").as_ref(),
             "head\nvisible"
         );
         assert_eq!(

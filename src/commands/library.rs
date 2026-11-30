@@ -2,7 +2,7 @@ use crate::cache::Cache;
 use crate::commands::print_json;
 use crate::db::Database;
 use crate::render;
-use crate::ui::{Ui, file_url, sanitize_terminal_text, sanitize_title};
+use crate::ui::{Ui, file_url, sanitize_path, sanitize_terminal_text, sanitize_title};
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -220,7 +220,7 @@ pub(super) fn handle_export(
     format: crate::config::ExportFormat,
     output: &std::path::Path,
 ) -> Result<()> {
-    let safe_out = sanitize_terminal_text(&output.display().to_string());
+    let safe_out = sanitize_path(output);
     match format {
         crate::config::ExportFormat::Markdown => {
             let count = db.export_markdown_vault(output)?;

@@ -486,7 +486,7 @@ impl SseStreamState {
                         eprintln!("--- Thinking ---");
                     }
                 }
-                let safe_chunk = crate::ui::sanitize_terminal_text_cow(text);
+                let safe_chunk = crate::ui::sanitize_terminal_text(text);
                 if Ui::use_color() {
                     eprint!("{}", safe_chunk.replace('\n', "\n  │ "));
                 } else {
@@ -586,7 +586,7 @@ impl SseStreamState {
                     }
                     self.stream_renderer = Some(crate::ui::StreamMarkdownRenderer::new());
                 }
-                let clean_text = crate::ui::sanitize_terminal_text_cow(text_to_emit);
+                let clean_text = crate::ui::sanitize_terminal_text(text_to_emit);
                 if let Some(ref mut renderer) = self.stream_renderer {
                     renderer.feed(&clean_text);
                 }

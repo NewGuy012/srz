@@ -12,8 +12,7 @@ use crate::render::target_icon;
 use crate::scraper::WebScraper;
 use crate::system::text_util::is_http_url;
 use crate::ui::{
-    Ui, display_summary_full, render_markdown, sanitize_terminal_text, sanitize_terminal_text_cow,
-    sanitize_title,
+    Ui, display_summary_full, render_markdown, sanitize_terminal_text, sanitize_title,
 };
 use anyhow::{Context, Result};
 use std::borrow::Cow;
@@ -648,7 +647,7 @@ async fn ask_turn(
                 None,
             )?;
         } else {
-            let safe_content = sanitize_terminal_text_cow(&output.content);
+            let safe_content = sanitize_terminal_text(&output.content);
             let text = if ctx.args.plain || !Ui::use_stdout_color() {
                 safe_content
             } else {

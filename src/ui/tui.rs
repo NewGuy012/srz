@@ -64,7 +64,7 @@ impl AppState {
             for opt in [&mut meta.author, &mut meta.url].into_iter().flatten() {
                 *opt = crate::ui::sanitize_title(opt);
             }
-            item.summary = crate::ui::sanitize_terminal_text(&item.summary);
+            item.summary = crate::ui::sanitize_terminal_text(&item.summary).into_owned();
         }
 
         let indices: Vec<usize> = (0..items.len()).collect();
@@ -112,22 +112,21 @@ impl AppState {
 
     fn ensure_preview_wrapped(&mut self, item_idx: usize, width: usize) -> (&str, usize) {
         let item = &self.items[item_idx];
-        let hit = self
-            .preview_cache
-            .as_ref()
-            .is_some_and(|c| c.item_id == item.id && c.width == width);
-        if !hit {
-            let rendered = super::markdown::render_markdown_presanitized(&item.summary);
-            let wrapped = wrap_terminal_text(&rendered, width);
-            let line_count = wrapped.lines().count();
-            self.preview_cache = Some(PreviewCache {
-                item_id: item.id,
-                width,
-                wrapped,
-                line_count,
-            });
-        }
-        let cache = self.preview_cache.as_ref().unwrap();
+        let cache = match self.preview_cache.take() {
+            Some(c) if c.item_id == item.id && c.width == width => c,
+            _ => {
+                let rendered = super::markdown::render_markdown_presanitized(&item.summary);
+                let wrapped = wrap_terminal_text(&rendered, width);
+                let line_count = wrapped.lines().count();
+                PreviewCache {
+                    item_id: item.id,
+                    width,
+                    wrapped,
+                    line_count,
+                }
+            }
+        };
+        let cache = self.preview_cache.insert(cache);
         (&cache.wrapped, cache.line_count)
     }
 
@@ -711,7 +710,7 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
 fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        super::terminal::pipe_to_command("pbcopy", &[], None, text, false, true, true)
+        super::terminal::pipe_to_command("/usr/bin/pbcopy", &[], None, text, false, true, true)
     }
 
     #[cfg(target_os = "windows")]
