@@ -7,8 +7,8 @@ use crate::system::text_util::{
 };
 use crate::system::zip::ZipReader;
 use anyhow::{Context, Result};
-use pdf_extract::content::{Content, Operation};
-use pdf_extract::{Dictionary, Document, Encoding, Object, ObjectId, Stream};
+use lopdf::content::{Content, Operation};
+use lopdf::{Dictionary, Document, Encoding, Object, ObjectId, Stream};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -338,8 +338,16 @@ impl DocumentLoader {
 }
 
 std::thread_local! {
-    static OBJSTM_REMAINING: std::sync::atomic::AtomicU64 =
-        const { std::sync::atomic::AtomicU64::new(MAX_PDF_TEXT_BYTES as u64) };
+    static OBJSTM_REMAINING: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(MAX_PDF_TEXT_BYTES as u64) };
+}
+
+#[derive(Default)]
+struct PdfDictFlags {
+    is_xref: bool,
+    has_lzw: bool,
+    chained_filters: bool,
+    has_encrypt: bool,
 }
 
 pub struct PdfExtractor;
@@ -397,6 +405,119 @@ impl PdfExtractor {
         }) && raw.is_empty()
     }
 
+    fn scan_pdf_dict_flags(dict: &[u8]) -> PdfDictFlags {
+        let mut flags = PdfDictFlags::default();
+        let (mut k, mut depth, mut after_filter, mut in_arr, mut arr_count) =
+            (0, 0usize, false, false, 0usize);
+        while k < dict.len() {
+            match dict[k] {
+                b'<' if dict.get(k + 1) == Some(&b'<') => {
+                    depth += 1;
+                    after_filter = false;
+                    k += 2;
+                }
+                b'>' if dict.get(k + 1) == Some(&b'>') => {
+                    depth = depth.saturating_sub(1);
+                    after_filter = false;
+                    k += 2;
+                }
+                b'(' => {
+                    let mut p = 1usize;
+                    while k + 1 < dict.len() && p > 0 {
+                        k += 1;
+                        match dict[k] {
+                            b'\\' => k += 1,
+                            b'(' => p += 1,
+                            b')' => p -= 1,
+                            _ => {}
+                        }
+                    }
+                    k += 1;
+                }
+                b'%' => {
+                    while k < dict.len() && !matches!(dict[k], b'\r' | b'\n') {
+                        k += 1;
+                    }
+                }
+                b'[' if after_filter => {
+                    (in_arr, after_filter, arr_count, k) = (true, false, 0, k + 1)
+                }
+                b']' if in_arr => {
+                    flags.chained_filters |= arr_count > 1;
+                    (in_arr, k) = (false, k + 1);
+                }
+                b'/' => {
+                    let s = k + 1;
+                    k = s;
+                    while k < dict.len() && !b"()<>[]{}/% \t\r\n\0\x0c".contains(&dict[k]) {
+                        k += 1;
+                    }
+                    let tok = &dict[s..k];
+                    if depth <= 1 {
+                        flags.is_xref |= Self::eq_pdf_name(tok, b"XRef");
+                        flags.has_encrypt |= Self::eq_pdf_name(tok, b"Encrypt");
+                    }
+                    flags.has_lzw |= Self::eq_pdf_name(tok, b"LZWDecode");
+                    if in_arr {
+                        arr_count += 1;
+                    } else {
+                        after_filter = Self::eq_pdf_name(tok, b"Filter");
+                    }
+                }
+                b => {
+                    after_filter &= b" \t\r\n\0\x0c".contains(&b);
+                    k += 1;
+                }
+            }
+        }
+        flags.chained_filters |= in_arr && arr_count > 1;
+        flags
+    }
+
+    fn find_following_dict(bytes: &[u8], mut start: usize) -> Option<&[u8]> {
+        loop {
+            while start < bytes.len() && b" \t\r\n\0\x0c".contains(&bytes[start]) {
+                start += 1;
+            }
+            if bytes.get(start) == Some(&b'%') {
+                while start < bytes.len() && !matches!(bytes[start], b'\r' | b'\n') {
+                    start += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if !bytes[start..].starts_with(b"<<") {
+            return None;
+        }
+        let max_end = bytes.len().min(start.saturating_add(64 * 1024));
+        let (mut i, mut depth) = (start + 2, 1usize);
+        while i + 1 < max_end && depth > 0 {
+            if bytes[i] == b'(' {
+                let mut p = 1usize;
+                while i + 1 < max_end && p > 0 {
+                    i += 1;
+                    match bytes[i] {
+                        b'\\' => i += 1,
+                        b'(' => p += 1,
+                        b')' => p -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            } else if bytes[i..i + 2] == *b"<<" {
+                depth += 1;
+                i += 2;
+            } else if bytes[i..i + 2] == *b">>" {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        (depth == 0).then(|| &bytes[start..i])
+    }
+
     fn inspect_preceding_xref_dict(bytes: &[u8], kw_pos: usize) -> Result<bool> {
         let mut end = kw_pos;
         while end > 0 && b" \t\r\n\0\x0c".contains(&bytes[end - 1]) {
@@ -421,70 +542,38 @@ impl PdfExtractor {
         if depth != 0 {
             return Ok(false);
         }
-        let dict = &bytes[i..end];
-        let (mut is_xref, mut has_lzw, mut chained) = (false, false, false);
-        let (mut k, mut after_filter, mut in_arr, mut arr_count) = (0, false, false, 0usize);
-        while k < dict.len() {
-            match dict[k] {
-                b'(' => {
-                    let mut p = 1usize;
-                    while k + 1 < dict.len() && p > 0 {
-                        k += 1;
-                        match dict[k] {
-                            b'\\' => k += 1,
-                            b'(' => p += 1,
-                            b')' => p -= 1,
-                            _ => {}
-                        }
-                    }
-                    k += 1;
-                }
-                b'%' => {
-                    while k < dict.len() && !matches!(dict[k], b'\r' | b'\n') {
-                        k += 1;
-                    }
-                }
-                b'[' if after_filter => {
-                    (in_arr, after_filter, arr_count, k) = (true, false, 0, k + 1)
-                }
-                b']' if in_arr => {
-                    chained |= arr_count > 1;
-                    (in_arr, k) = (false, k + 1);
-                }
-                b'/' => {
-                    let s = k + 1;
-                    k = s;
-                    while k < dict.len() && !b"()<>[]{}/% \t\r\n\0\x0c".contains(&dict[k]) {
-                        k += 1;
-                    }
-                    let tok = &dict[s..k];
-                    is_xref |= Self::eq_pdf_name(tok, b"XRef");
-                    has_lzw |= Self::eq_pdf_name(tok, b"LZWDecode");
-                    if in_arr {
-                        arr_count += 1;
-                    } else {
-                        after_filter = Self::eq_pdf_name(tok, b"Filter");
-                    }
-                }
-                b => {
-                    after_filter &= b" \t\r\n\0\x0c".contains(&b);
-                    k += 1;
-                }
-            }
-        }
-        if !is_xref {
+        let flags = Self::scan_pdf_dict_flags(&bytes[i..end]);
+        if !flags.is_xref {
             return Ok(false);
         }
-        anyhow::ensure!(!has_lzw, "Unsupported LZWDecode in PDF xref stream");
         anyhow::ensure!(
-            !(chained || (in_arr && arr_count > 1)),
+            !flags.has_encrypt,
+            "Encrypted or password-protected PDFs are not supported"
+        );
+        anyhow::ensure!(!flags.has_lzw, "Unsupported LZWDecode in PDF xref stream");
+        anyhow::ensure!(
+            !flags.chained_filters,
             "Unsupported chained filters in PDF xref stream"
         );
         Ok(true)
     }
 
-    /// Pre-flights raw `/XRef` streams (including hex-escaped names) before `Document::load_mem_with_options`.
-    fn preflight_raw_xref_streams(bytes: &[u8]) -> Result<()> {
+    /// Pre-flights raw trailer `/Encrypt` entries and `/XRef` streams before `Document::load_mem_with_options`.
+    fn preflight_pdf_structure(bytes: &[u8]) -> Result<()> {
+        let mut t_cursor = 0usize;
+        while let Some(rel) = bytes[t_cursor..].windows(7).position(|w| w == b"trailer") {
+            let pos = t_cursor + rel;
+            t_cursor = pos + 7;
+            if pos > 0 && !b"()<>[]{}/% \t\r\n\0\x0c".contains(&bytes[pos - 1]) {
+                continue;
+            }
+            if let Some(dict) = Self::find_following_dict(bytes, t_cursor)
+                && Self::scan_pdf_dict_flags(dict).has_encrypt
+            {
+                anyhow::bail!("Encrypted or password-protected PDFs are not supported");
+            }
+        }
+
         let (mut remaining, mut cursor) = (MAX_PDF_TEXT_BYTES as u64, 0usize);
         while let Some(rel) = bytes[cursor..].windows(6).position(|w| w == b"stream") {
             let kw_pos = cursor + rel;
@@ -553,18 +642,16 @@ impl PdfExtractor {
         if let Object::Stream(stream) = obj {
             if stream.dict.has_type(b"ObjStm") {
                 let ok = OBJSTM_REMAINING.with(|rem| {
-                    let mut b = rem.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut b = rem.get();
                     let ok = b != u64::MAX && Self::stream_bytes(stream, &mut b, false).is_ok();
-                    rem.store(
-                        if ok { b } else { u64::MAX },
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    rem.set(if ok { b } else { u64::MAX });
                     ok
                 });
                 if !ok {
                     return None;
                 }
             }
+            // Return Null so lopdf skips cloning large stream payloads while still reading ObjStm/non-stream objects.
             return Some((id, Object::Null));
         }
         Some((id, obj.clone()))
@@ -628,27 +715,21 @@ impl PdfExtractor {
     }
 
     pub fn extract_from_bytes(bytes: &[u8], path: Option<&Path>) -> Result<ScrapedPage> {
-        Self::preflight_raw_xref_streams(bytes)?;
-        OBJSTM_REMAINING.with(|r| {
-            r.store(
-                MAX_PDF_TEXT_BYTES as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            )
-        });
-        let mut doc = Document::load_mem_with_options(
+        Self::preflight_pdf_structure(bytes)?;
+        OBJSTM_REMAINING.with(|r| r.set(MAX_PDF_TEXT_BYTES as u64));
+        let doc = Document::load_mem_with_options(
             bytes,
-            pdf_extract::LoadOptions::with_filter(Self::preflight_objstm_filter),
+            lopdf::LoadOptions::with_filter(Self::preflight_objstm_filter),
         )
         .context("Failed to parse PDF document")?;
         anyhow::ensure!(
-            OBJSTM_REMAINING.with(|r| r.load(std::sync::atomic::Ordering::Relaxed)) != u64::MAX,
+            OBJSTM_REMAINING.with(|r| r.get()) != u64::MAX,
             "PDF object stream exceeds decompression limits or uses unsupported filters"
         );
-        if doc.is_encrypted()
-            && let Err(err) = doc.decrypt("")
-        {
-            anyhow::bail!("PDF is password-protected or encrypted ({err})");
-        }
+        anyhow::ensure!(
+            !doc.is_encrypted() && !doc.was_encrypted(),
+            "Encrypted or password-protected PDFs are not supported"
+        );
         let raw_text = Self::extract_pdf_text_bounded(&doc, MAX_PDF_TEXT_BYTES)?;
         let processed = Self::post_process_text(&raw_text);
         finalize_document_page(
@@ -900,8 +981,7 @@ fn resolve_epub_path(base_dir: &str, href: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdf_extract::dictionary;
-    use std::sync::atomic::Ordering::Relaxed;
+    use lopdf::dictionary;
 
     fn mk_doc() -> (Document, ObjectId) {
         let mut d = Document::with_version("1.5");
@@ -1040,9 +1120,9 @@ mod tests {
         );
         assert!(PdfExtractor::extract_pdf_text_bounded(&d, 4096).is_err());
 
-        // Shared AtomicU64 budget across multiple ObjStm objects
+        // Shared Cell budget across multiple ObjStm objects
         let z1500 = z_bytes(&vec![b' '; 1500]);
-        OBJSTM_REMAINING.with(|r| r.store(2048, Relaxed));
+        OBJSTM_REMAINING.with(|r| r.set(2048));
         let st_d = dictionary! { "Type" => "ObjStm", "Filter" => "FlateDecode" };
         let (mut o1, mut o2): (Object, Object) = (
             Stream::new(st_d.clone(), z1500.clone()).into(),
@@ -1050,11 +1130,35 @@ mod tests {
         );
         assert!(PdfExtractor::preflight_objstm_filter((1, 0), &mut o1).is_some());
         assert!(PdfExtractor::preflight_objstm_filter((2, 0), &mut o2).is_none());
-        assert_eq!(OBJSTM_REMAINING.with(|r| r.load(Relaxed)), u64::MAX);
+        assert_eq!(OBJSTM_REMAINING.with(|r| r.get()), u64::MAX);
 
-        // Raw preflight catches hex-escaped /#58Ref + /LZWDecode and chained filters + UTF-16
-        assert!(PdfExtractor::preflight_raw_xref_streams(b"%PDF-1.5\n1 0 obj\n<< /Type /#58Ref /Filter /LZWDecode >>\nstream\na\nendstream\nendobj").is_err());
-        assert!(PdfExtractor::preflight_raw_xref_streams(b"%PDF-1.5\n1 0 obj\n<< /Type /#58Ref /Filter [/ASCII85Decode /FlateDecode] >>\nstream\na\nendstream\nendobj").is_err());
+        // Raw preflight catches hex-escaped /#58Ref, LZW/chained filters, and trailer/XRef /Encrypt + UTF-16
+        for bad_raw in [
+            b"%PDF-1.5\n1 0 obj\n<< /Type /#58Ref /Filter /LZWDecode >>\nstream\na\nendstream\nendobj".as_slice(),
+            b"%PDF-1.5\n1 0 obj\n<< /Type /#58Ref /Filter [/ASCII85Decode /FlateDecode] >>\nstream\na\nendstream\nendobj".as_slice(),
+            b"%PDF-1.5\n1 0 obj\n<< /Type /#58Ref /#45ncrypt 2 0 R >>\nstream\na\nendstream\nendobj".as_slice(),
+            b"%PDF-1.4\ntrailer\n<< /Size 2 /Root 1 0 R /#45ncrypt 2 0 R >>".as_slice(),
+        ] {
+            assert!(PdfExtractor::preflight_pdf_structure(bad_raw).is_err());
+        }
+        let (mut enc_doc, enc_pages) = mk_doc();
+        let enc_p = enc_doc.add_object(dictionary! { "Type" => "Page", "Parent" => enc_pages });
+        set_kids(&mut enc_doc, enc_pages, vec![enc_p]);
+        let enc_id = enc_doc.add_object(dictionary! {
+            "Filter" => "Standard",
+            "V" => 2,
+            "R" => 3,
+            "O" => Object::string_literal(vec![0u8; 32]),
+            "U" => Object::string_literal(vec![0u8; 32]),
+            "P" => -4
+        });
+        enc_doc.trailer.set("Encrypt", enc_id);
+        assert!(
+            PdfExtractor::extract_from_bytes(&save_pdf(&mut enc_doc), None)
+                .unwrap_err()
+                .to_string()
+                .contains("Encrypted")
+        );
         assert_eq!(
             PdfExtractor::decode_pdf_text_string(&[0xFE, 0xFF, 0, b'R', 0, b'u', 0, b's', 0, b't']),
             "Rust"

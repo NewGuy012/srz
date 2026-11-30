@@ -79,11 +79,38 @@ pub(super) fn open_db_or_warn(cache: &Cache) -> Option<crate::db::Database> {
     }
 }
 
-fn block_on<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) fn block_on<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(fut)
+}
+
+pub(crate) async fn join2<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
+    let mut f1 = std::pin::pin!(f1);
+    let mut f2 = std::pin::pin!(f2);
+    let (mut r1, mut r2) = (None, None);
+    std::future::poll_fn(|cx| {
+        if r1.is_none()
+            && let std::task::Poll::Ready(v) = f1.as_mut().poll(cx)
+        {
+            r1 = Some(v);
+        }
+        if r2.is_none()
+            && let std::task::Poll::Ready(v) = f2.as_mut().poll(cx)
+        {
+            r2 = Some(v);
+        }
+        match (r1.take(), r2.take()) {
+            (Some(v1), Some(v2)) => std::task::Poll::Ready((v1, v2)),
+            (v1, v2) => {
+                r1 = v1;
+                r2 = v2;
+                std::task::Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 fn handle_cache(cmd: &CacheCommand, cache: &Cache) -> Result<()> {
@@ -347,20 +374,22 @@ async fn execute_async_action(
 
     let summary_result = match action {
         ResolvedAction::Web { url } => {
-            let (llm, page_res) = tokio::join!(
+            let (llm, page_res) = join2(
                 llm.init_with_capabilities(Some(cache)),
-                fetch_url_content(url, &scraper, cache, true)
-            );
+                fetch_url_content(url, &scraper, cache, true),
+            )
+            .await;
             match page_res {
                 Ok(page) => summarize_fetched_web_page(url, page, &llm, args).await,
                 Err(err) => Err(err),
             }
         }
         ResolvedAction::Book { title, author } => {
-            let (llm, prep) = tokio::join!(
+            let (llm, prep) = join2(
                 llm.init_with_capabilities(Some(cache)),
-                prepare_book_query(title, *author, &scraper, cache)
-            );
+                prepare_book_query(title, *author, &scraper, cache),
+            )
+            .await;
             summarize_prepared_book(prep, &llm, &scraper, cache, args).await
         }
         other => {

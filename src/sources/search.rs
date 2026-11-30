@@ -138,10 +138,11 @@ impl BookSearcher {
         title: &str,
         author: Option<&str>,
     ) -> (Vec<SearchResult>, PreparedQuery) {
-        let (opensearch_res, fulltext_res) = tokio::join!(
+        let (opensearch_res, fulltext_res) = crate::commands::join2(
             self.search_wikipedia_opensearch(title),
-            self.search_wikipedia_fulltext(title, author)
-        );
+            self.search_wikipedia_fulltext(title, author),
+        )
+        .await;
 
         let mut raw_candidates = Vec::new();
         if let Ok(results) = opensearch_res {

@@ -529,10 +529,11 @@ pub(super) async fn prepare_book_query(
             let spinner = Ui::spinner(
                 "Searching web for book synopsis & metadata (Wikipedia / DDG / Open Library)...",
             );
-            let (meta_opt, mut raw_candidates) = tokio::join!(
+            let (meta_opt, mut raw_candidates) = crate::commands::join2(
                 searcher.resolve_book_metadata(title, author),
-                searcher.search_raw_candidates(title, author)
-            );
+                searcher.search_raw_candidates(title, author),
+            )
+            .await;
             let (effective_title, effective_author, work_key) = if let Some(meta) = meta_opt {
                 cache.set_book_metadata(title, author, &Some(meta.clone()));
                 let effective_author = meta.author.or_else(|| author.map(str::to_string));
@@ -931,19 +932,23 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_fetch_url_content_blocks_private_remote_pdf() {
-        let tmp = crate::fs_util::tempdir().unwrap();
-        let cache = Cache::with_dir(tmp.path().to_path_buf(), false);
-        let scraper = WebScraper::new().unwrap();
-        let err = fetch_url_content(
-            "https://169.254.169.254/latest/meta-data.pdf",
-            &scraper,
-            &cache,
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("SSRF protection"));
+    #[test]
+    fn test_fetch_url_content_blocks_private_remote_pdf() {
+        crate::commands::block_on(async {
+            let tmp = crate::fs_util::tempdir().unwrap();
+            let cache = Cache::with_dir(tmp.path().to_path_buf(), false);
+            let scraper = WebScraper::new().unwrap();
+            let err = fetch_url_content(
+                "https://169.254.169.254/latest/meta-data.pdf",
+                &scraper,
+                &cache,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("SSRF protection"));
+            Ok(())
+        })
+        .unwrap();
     }
 }

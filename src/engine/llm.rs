@@ -1218,46 +1218,53 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_llm_http_sse_eof_missing_ct_and_fallback() {
-        use std::io::{Read, Write};
-        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
-            return;
-        };
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            for (hdr, body) in [
-                ("Content-Type: text/event-stream\r\n", ": ping\n\n"),
-                ("", r#"{"error":{"message":"Bad request"}}"#),
-                (
-                    "Content-Type: text/event-stream\r\n",
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                ),
-            ] {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let _ = stream.read(&mut [0u8; 1024]);
-                    let resp = format!("HTTP/1.1 200 OK\r\n{hdr}Connection: close\r\n\r\n{body}");
-                    let _ = stream.write_all(resp.as_bytes());
+    #[test]
+    fn test_llm_http_sse_eof_missing_ct_and_fallback() {
+        crate::commands::block_on(async {
+            use std::io::{Read, Write};
+            let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+                return Ok(());
+            };
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                for (hdr, body) in [
+                    ("Content-Type: text/event-stream\r\n", ": ping\n\n"),
+                    ("", r#"{"error":{"message":"Bad request"}}"#),
+                    (
+                        "Content-Type: text/event-stream\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    ),
+                ] {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.read(&mut [0u8; 1024]);
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\n{hdr}Connection: close\r\n\r\n{body}");
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
                 }
-            }
-        });
+            });
 
-        let direct = LlmClient::new(&format!("http://127.0.0.1:{port}/v1"), "m", "", 256).unwrap();
-        for needle in ["without output or [DONE]", "Bad request"] {
-            let err = direct
+            let direct =
+                LlmClient::new(&format!("http://127.0.0.1:{port}/v1"), "m", "", 256).unwrap();
+            for needle in ["without output or [DONE]", "Bad request"] {
+                let err = direct
+                    .complete_streaming("", "hi", "", "", StreamMode::Buffered)
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(err.to_string().contains(needle), "{err}");
+            }
+
+            let local =
+                LlmClient::new(&format!("http://localhost:{port}/v1"), "m", "", 256).unwrap();
+            let out = local
                 .complete_streaming("", "hi", "", "", StreamMode::Buffered)
                 .await
-                .err()
                 .unwrap();
-            assert!(err.to_string().contains(needle), "{err}");
-        }
-
-        let local = LlmClient::new(&format!("http://localhost:{port}/v1"), "m", "", 256).unwrap();
-        let out = local
-            .complete_streaming("", "hi", "", "", StreamMode::Buffered)
-            .await
-            .unwrap();
-        assert_eq!(out.content, "ok");
-        let _ = server.join();
+            assert_eq!(out.content, "ok");
+            let _ = server.join();
+            Ok(())
+        })
+        .unwrap();
     }
 }

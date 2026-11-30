@@ -791,117 +791,121 @@ mod tests {
         assert_eq!(turn2[1].content, "Turn1Ctx\n\nQuestion: Q1");
     }
 
-    #[tokio::test]
-    async fn test_resolve_cached_page_or_fetch_reuses_local_file_cache() {
-        let tmp = crate::fs_util::tempdir().unwrap();
-        let cache = Cache::with_dir(tmp.path().join("cache"), true);
-        let scraper = WebScraper::new().unwrap();
-        let file_path = tmp.path().join("notes.txt");
-        std::fs::write(&file_path, "Disk file content.").unwrap();
+    #[test]
+    fn test_resolve_cached_page_or_fetch_reuses_local_file_cache() {
+        crate::commands::block_on(async {
+            let tmp = crate::fs_util::tempdir().unwrap();
+            let cache = Cache::with_dir(tmp.path().join("cache"), true);
+            let scraper = WebScraper::new().unwrap();
+            let file_path = tmp.path().join("notes.txt");
+            std::fs::write(&file_path, "Disk file content.").unwrap();
 
-        let (doc, key, _) = load_file_with_cache(&file_path, &scraper, &cache)
-            .await
-            .unwrap();
-        let key = key.expect("file_cache_key should resolve");
-        assert_eq!(doc.content, "Disk file content.");
-
-        cache.set_page(
-            &key,
-            &crate::scraper::ScrapedPage {
-                url: format!("file://{}", file_path.display()),
-                title: Some("notes.txt".into()),
-                content: "Cached full document body.".into(),
-                word_count: 4,
-            },
-        );
-        let path_str = file_path.display().to_string();
-        assert_eq!(
-            resolve_cached_page_or_fetch(
-                &scraper,
-                &cache,
-                "file",
-                Some(&path_str),
-                "Fallback".into(),
-                "Summary".into()
-            )
-            .await,
-            ("notes.txt".into(), "Cached full document body.".into())
-        );
-
-        let args = <Cli as clap::Parser>::parse_from(["srz", "stats"]);
-        let doc_src = AskSource::Document(file_path);
-        let res = resolve_document_context(&doc_src, &scraper, &cache, &args, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            (&*res.0, &*res.1, &*res.2),
-            ("notes.txt", "Cached full document body.", "file")
-        );
-        let miss = AskSource::Document(tmp.path().join("missing.txt"));
-        assert!(
-            resolve_document_context(&miss, &scraper, &cache, &args, None)
+            let (doc, key, _) = load_file_with_cache(&file_path, &scraper, &cache)
                 .await
-                .is_err()
-        );
+                .unwrap();
+            let key = key.expect("file_cache_key should resolve");
+            assert_eq!(doc.content, "Disk file content.");
 
-        let db = cache.open_database().unwrap();
-        db.record_summary(
-            &crate::db::NewSummaryRecord {
-                target_type: "news",
-                title: "News: rust",
-                author: Some("5 news sources"),
-                url: Some("https://news.google.com/search?q=rust"),
-                style: "concise",
-                model: "gemma-4",
-                word_count: 100,
-                prompt_tokens: None,
-                completion_tokens: None,
-                duration_ms: 0,
-                tokens_per_second: None,
-                summary: "Rust 2024 news briefing summary.",
-                reasoning: None,
-            },
-            None,
-        )
-        .unwrap();
-        let news_id = db.get_latest_summary().unwrap().unwrap().meta.id;
+            cache.set_page(
+                &key,
+                &crate::scraper::ScrapedPage {
+                    url: format!("file://{}", file_path.display()),
+                    title: Some("notes.txt".into()),
+                    content: "Cached full document body.".into(),
+                    word_count: 4,
+                },
+            );
+            let path_str = file_path.display().to_string();
+            assert_eq!(
+                resolve_cached_page_or_fetch(
+                    &scraper,
+                    &cache,
+                    "file",
+                    Some(&path_str),
+                    "Fallback".into(),
+                    "Summary".into()
+                )
+                .await,
+                ("notes.txt".into(), "Cached full document body.".into())
+            );
 
-        for src in [
-            AskSource::LibraryId(news_id),
-            AskSource::LibraryQuery("rust".into()),
-            AskSource::Latest,
-        ] {
-            let res = resolve_document_context(&src, &scraper, &cache, &args, Some(&db))
+            let args = <Cli as clap::Parser>::parse_from(["srz", "stats"]);
+            let doc_src = AskSource::Document(file_path);
+            let res = resolve_document_context(&doc_src, &scraper, &cache, &args, None)
                 .await
                 .unwrap();
             assert_eq!(
                 (&*res.0, &*res.1, &*res.2),
-                ("News: rust", "Rust 2024 news briefing summary.", "news")
+                ("notes.txt", "Cached full document body.", "file")
             );
-        }
+            let miss = AskSource::Document(tmp.path().join("missing.txt"));
+            assert!(
+                resolve_document_context(&miss, &scraper, &cache, &args, None)
+                    .await
+                    .is_err()
+            );
 
-        let fallback = |title: &str, url: &str| {
-            let s = crate::db::ChatSession {
-                id: 1,
-                title: title.into(),
-                target_type: "web".into(),
-                target_url: Some(url.into()),
-                model: "gemma-4".into(),
-                message_count: 0,
-                last_question: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-                messages: Vec::new(),
+            let db = cache.open_database().unwrap();
+            db.record_summary(
+                &crate::db::NewSummaryRecord {
+                    target_type: "news",
+                    title: "News: rust",
+                    author: Some("5 news sources"),
+                    url: Some("https://news.google.com/search?q=rust"),
+                    style: "concise",
+                    model: "gemma-4",
+                    word_count: 100,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    duration_ms: 0,
+                    tokens_per_second: None,
+                    summary: "Rust 2024 news briefing summary.",
+                    reasoning: None,
+                },
+                None,
+            )
+            .unwrap();
+            let news_id = db.get_latest_summary().unwrap().unwrap().meta.id;
+
+            for src in [
+                AskSource::LibraryId(news_id),
+                AskSource::LibraryQuery("rust".into()),
+                AskSource::Latest,
+            ] {
+                let res = resolve_document_context(&src, &scraper, &cache, &args, Some(&db))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (&*res.0, &*res.1, &*res.2),
+                    ("News: rust", "Rust 2024 news briefing summary.", "news")
+                );
+            }
+
+            let fallback = |title: &str, url: &str| {
+                let s = crate::db::ChatSession {
+                    id: 1,
+                    title: title.into(),
+                    target_type: "web".into(),
+                    target_url: Some(url.into()),
+                    model: "gemma-4".into(),
+                    message_count: 0,
+                    last_question: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    messages: Vec::new(),
+                };
+                find_session_fallback_summary(&db, &s)
             };
-            find_session_fallback_summary(&db, &s)
-        };
-        assert_eq!(
-            fallback("Rust Async Guide", "https://a.com/x"),
-            "Rust Async Guide"
-        );
-        assert_eq!(
-            fallback("News: rust", "https://news.google.com/search?q=rust"),
-            "Rust 2024 news briefing summary."
-        );
+            assert_eq!(
+                fallback("Rust Async Guide", "https://a.com/x"),
+                "Rust Async Guide"
+            );
+            assert_eq!(
+                fallback("News: rust", "https://news.google.com/search?q=rust"),
+                "Rust 2024 news briefing summary."
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 }
