@@ -274,6 +274,7 @@ impl Cache {
             db.clear_cache_tables().map_err(std::io::Error::other)?;
         }
         let views = self.views_dir();
+        fs_util::reject_symlink(&views, "remove symlinked views directory")?;
         if views.exists() {
             fs::remove_dir_all(views)?;
         }
@@ -311,10 +312,17 @@ impl Cache {
         (removed, reclaimed)
     }
 
-    fn prune_lru_all(&self, db: &Database, max_bytes: u64) -> std::io::Result<(usize, u64)> {
-        let (db_entries, db_bytes) = db
-            .collect_cache_lru_entries()
-            .map_err(std::io::Error::other)?;
+    fn prune_lru_all(
+        &self,
+        db: Option<&Database>,
+        max_bytes: u64,
+    ) -> std::io::Result<(usize, u64)> {
+        let (db_entries, db_bytes) = match db {
+            Some(d) => d
+                .collect_cache_lru_entries()
+                .map_err(std::io::Error::other)?,
+            None => (Vec::new(), 0),
+        };
         let view_files = Self::collect_view_files(&self.views_dir());
         let views_bytes: u64 = view_files.iter().map(|v| v.1).sum();
         let mut cur_bytes = db_bytes.saturating_add(views_bytes);
@@ -356,8 +364,10 @@ impl Cache {
                 removed += 1;
             }
         }
-        db.remove_cache_entries(&db_to_remove)
-            .map_err(std::io::Error::other)?;
+        if let Some(d) = db {
+            d.remove_cache_entries(&db_to_remove)
+                .map_err(std::io::Error::other)?;
+        }
         Ok((removed, reclaimed))
     }
 
@@ -372,26 +382,33 @@ impl Cache {
             stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(bytes);
         };
 
-        let db = self.open_database().map_err(std::io::Error::other)?;
+        let db = self
+            .existing_database()
+            .transpose()
+            .map_err(std::io::Error::other)?;
         if let Some(max_age) = options.older_than {
-            add(db
-                .prune_cache_by_age(max_age)
-                .map_err(std::io::Error::other)?);
+            if let Some(ref d) = db {
+                add(d
+                    .prune_cache_by_age(max_age)
+                    .map_err(std::io::Error::other)?);
+            }
             add(self.prune_views_older_than(max_age));
         } else if use_policy_ttls || options.max_bytes.is_none() {
-            add(db
-                .prune_cache_with_ttls(
-                    self.policy.pages_ttl,
-                    self.policy.search_ttl,
-                    self.policy.caps_ttl,
-                    Some(self.policy.summaries_ttl),
-                )
-                .map_err(std::io::Error::other)?);
+            if let Some(ref d) = db {
+                add(d
+                    .prune_cache_with_ttls(
+                        self.policy.pages_ttl,
+                        self.policy.search_ttl,
+                        self.policy.caps_ttl,
+                        Some(self.policy.summaries_ttl),
+                    )
+                    .map_err(std::io::Error::other)?);
+            }
             add(self.prune_views_older_than(self.policy.views_ttl));
         }
 
         if let Some(max_bytes) = options.max_bytes {
-            add(self.prune_lru_all(&db, max_bytes)?);
+            add(self.prune_lru_all(db.as_ref(), max_bytes)?);
         }
 
         Ok(stats)
@@ -823,5 +840,13 @@ mod tests {
             .unwrap();
         assert_eq!(cache.stats().views, 0);
         assert!(cache.stats().total_bytes <= 2000);
+
+        let empty_tmp = crate::fs_util::tempdir().unwrap();
+        let empty_cache = Cache::with_dir(empty_tmp.path().to_path_buf(), true);
+        assert_eq!(
+            empty_cache.prune(PruneOptions::default()).unwrap(),
+            PruneStats::default()
+        );
+        assert!(!empty_cache.db_path().exists());
     }
 }

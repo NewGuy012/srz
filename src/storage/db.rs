@@ -308,17 +308,6 @@ fn format_csv_cell(cell: &str) -> String {
     }
 }
 
-fn init_schema_in_txn(write_txn: &redb::WriteTransaction) -> Result<()> {
-    let _ = write_txn.open_table(TABLE_HISTORY)?;
-    let _ = write_txn.open_table(TABLE_CACHE_KEY_TO_ID)?;
-    let _ = write_txn.open_table(TABLE_CHAT_SESSIONS)?;
-    let _ = write_txn.open_table(TABLE_CACHE_PAGES)?;
-    let _ = write_txn.open_table(TABLE_CACHE_SEARCH)?;
-    let _ = write_txn.open_table(TABLE_CACHE_CAPS)?;
-    let _ = write_txn.open_table(TABLE_META)?;
-    Ok(())
-}
-
 fn delete_cache_tables(write_txn: &redb::WriteTransaction) {
     let _ = write_txn.delete_table(TABLE_CACHE_PAGES);
     let _ = write_txn.delete_table(TABLE_CACHE_SEARCH);
@@ -412,12 +401,6 @@ impl Database {
         fs_util::default_data_dir().join("srz.db")
     }
 
-    fn from_redb(db: RedbDb) -> Result<Self> {
-        let this = Self { db: Arc::new(db) };
-        this.write_txn(init_schema_in_txn)?;
-        Ok(this)
-    }
-
     fn write_txn<T>(&self, f: impl FnOnce(&redb::WriteTransaction) -> Result<T>) -> Result<T> {
         let write_txn = self.db.begin_write()?;
         let res = f(&write_txn)?;
@@ -426,9 +409,7 @@ impl Database {
     }
 
     pub fn open_at(path: &Path) -> Result<Self> {
-        if fs_util::reject_symlink(path, "open database symlink").is_err() {
-            anyhow::bail!("Refusing to open database: {:?} is a symlink", path);
-        }
+        fs_util::reject_symlink(path, "open database symlink")?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && !parent.exists()
@@ -462,7 +443,7 @@ impl Database {
                 Ok(db) => {
                     let res = fs_util::set_unix_mode(path, 0o600)
                         .map_err(anyhow::Error::from)
-                        .and_then(|()| Self::from_redb(db));
+                        .map(|()| Self { db: Arc::new(db) });
                     if res.is_err() {
                         rm_empty_stub();
                     }
@@ -490,7 +471,7 @@ impl Database {
     #[cfg(test)]
     fn open_in_memory() -> Result<Self> {
         let db = redb::Builder::new().create_with_backend(redb::backends::InMemoryBackend::new())?;
-        Self::from_redb(db)
+        Ok(Self { db: Arc::new(db) })
     }
 
     pub fn reset(&self) -> Result<()> {
@@ -499,7 +480,7 @@ impl Database {
             let _ = write_txn.delete_table(TABLE_CHAT_SESSIONS);
             let _ = write_txn.delete_table(TABLE_META);
             delete_cache_tables(write_txn);
-            init_schema_in_txn(write_txn)
+            Ok(())
         })
     }
 
@@ -1108,7 +1089,7 @@ impl Database {
     pub(super) fn clear_cache_tables(&self) -> Result<()> {
         self.write_txn(|write_txn| {
             delete_cache_tables(write_txn);
-            init_schema_in_txn(write_txn)
+            Ok(())
         })
     }
 
