@@ -236,7 +236,7 @@ pub(crate) fn write_private_file_exclusive(
     }
 }
 
-/// Reads at most `max_bytes` from a regular file, validating type and size via the opened handle.
+/// Reads at most `max_bytes` from a regular file, validating type before open and type/size via the opened handle.
 pub(crate) fn read_file_bytes_limited(
     path: &Path,
     max_bytes: u64,
@@ -245,24 +245,42 @@ pub(crate) fn read_file_bytes_limited(
 ) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
 
+    let ensure_regular_file = |meta: &fs::Metadata| {
+        if !meta.is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("{label} path is not a regular file: {path:?}"),
+            ));
+        }
+        Ok(())
+    };
+    let ensure_path_regular_if_present = || -> std::io::Result<()> {
+        if let Ok(meta) = fs::metadata(path) {
+            ensure_regular_file(&meta)?;
+        }
+        Ok(())
+    };
+
     if reject_symlinks {
         reject_symlink(path, &format!("read {label} from symlink"))?;
     }
+    // Validate via stat before open so directories on Windows (where File::open fails with
+    // PermissionDenied) and blocking special files like FIFOs on Unix fail cleanly.
+    ensure_path_regular_if_present()?;
 
-    let file = fs::File::open(path).map_err(|err| {
-        Error::new(
-            err.kind(),
-            format!("Failed to open {label} file {path:?}: {err}"),
-        )
-    })?;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            ensure_path_regular_if_present()?;
+            return Err(Error::new(
+                err.kind(),
+                format!("Failed to open {label} file {path:?}: {err}"),
+            ));
+        }
+    };
 
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!("{label} path is not a regular file: {path:?}"),
-        ));
-    }
+    ensure_regular_file(&meta)?;
     if meta.len() > max_bytes {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -403,18 +421,17 @@ mod tests {
                 .to_string()
                 .contains("too large")
         );
-        assert!(
-            read_file_bytes_limited(tmp.path(), 1024, false, "Test")
-                .unwrap_err()
-                .to_string()
-                .contains("not a regular file")
-        );
-        assert!(
+        for reject_symlinks in [false, true] {
+            let err =
+                read_file_bytes_limited(tmp.path(), 1024, reject_symlinks, "Test").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("not a regular file"));
+        }
+        let missing_err =
             read_file_bytes_limited(&tmp.path().join("missing.bin"), 1024, false, "Test")
-                .unwrap_err()
-                .to_string()
-                .contains("Failed to open")
-        );
+                .unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+        assert!(missing_err.to_string().contains("Failed to open"));
 
         #[cfg(unix)]
         {
