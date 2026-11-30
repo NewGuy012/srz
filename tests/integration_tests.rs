@@ -45,20 +45,18 @@ fn test_cli_action_resolution_and_validation() {
         },
     );
 
-    for (cmd, source, q, interactive, resume) in [
+    for (cmd, source, q, interactive) in [
         (
             "srz ask --web https://a.com Why?",
             AskSource::Web("https://a.com".into()),
             Some("Why?"),
             false,
-            None,
         ),
         (
             "srz ask --document assets/document.pdf -i",
             AskSource::Document("assets/document.pdf".into()),
             None,
             true,
-            None,
         ),
         (
             "srz ask --book Hobbit --author Tolkien",
@@ -68,22 +66,14 @@ fn test_cli_action_resolution_and_validation() {
             },
             None,
             false,
-            None,
         ),
         (
             "srz ask --library rust 1.0?",
             AskSource::LibraryQuery("rust".into()),
             Some("1.0?"),
             false,
-            None,
         ),
-        (
-            "srz ask --resume 42",
-            AskSource::Latest,
-            None,
-            true,
-            Some(42),
-        ),
+        ("srz ask --resume 42", AskSource::Resume(42), None, true),
     ] {
         check_cmd(
             cmd,
@@ -92,7 +82,6 @@ fn test_cli_action_resolution_and_validation() {
                 question: q.map(str::to_string),
                 interactive,
                 list_chats: false,
-                resume,
                 show_chat: None,
                 delete_chat: None,
             },

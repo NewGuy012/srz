@@ -11,7 +11,7 @@ fn non_empty_env_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"))
 }
 
@@ -129,18 +129,9 @@ pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing to create directory at symlink path: {}",
-                    path.display()
-                ),
-            ));
-        }
-        Ok(m) if m.is_dir() => return Ok(()),
-        _ => {}
+    reject_symlink(path, "create directory at symlink path")?;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
     }
     #[cfg(unix)]
     {

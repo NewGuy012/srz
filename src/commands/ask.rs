@@ -108,6 +108,7 @@ async fn resolve_document_context(
                 Some(url),
             ))
         }
+        AskSource::Resume(_) => unreachable!("handled before resolve_document_context"),
         AskSource::LibraryQuery(_) | AskSource::LibraryId(_) | AskSource::Latest => {
             let db = db_opt.context("Database unavailable")?;
             let (target_type, url, title, fallback) = match source {
@@ -123,7 +124,7 @@ async fn resolve_document_context(
                     let item = db.get_library_item_by_id(hit.id).ok().flatten();
                     (
                         item.as_ref()
-                            .map_or_else(|| "web".to_string(), |i| i.target_type.clone()),
+                            .map_or(hit.target_type, |i| i.target_type.clone()),
                         hit.url,
                         hit.title,
                         item.map_or(hit.snippet, |i| i.summary),
@@ -306,18 +307,17 @@ fn find_session_fallback_summary(db: &Database, session: &crate::db::ChatSession
         .unwrap_or_else(|| session.title.clone())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_ask(
     source: &AskSource,
     question: Option<&str>,
     interactive: bool,
-    resume: Option<i64>,
     scraper: &WebScraper,
     llm: &LlmClient,
     cache: &Cache,
     args: &Cli,
 ) -> Result<()> {
-    let needs_db = resume.is_some()
+    let is_resume = matches!(source, AskSource::Resume(_));
+    let needs_db = is_resume
         || matches!(
             source,
             AskSource::LibraryQuery(_) | AskSource::LibraryId(_) | AskSource::Latest
@@ -327,10 +327,13 @@ pub(super) async fn handle_ask(
     } else {
         super::open_db_or_warn(cache)
     };
-    let mut chat_id = resume;
+    let mut chat_id = match source {
+        AskSource::Resume(id) => Some(*id),
+        _ => None,
+    };
     let mut history: Vec<(String, String)> = Vec::new();
 
-    let (title, content, target_type, target_url) = if let Some(res_id) = resume {
+    let (title, content, target_type, target_url) = if let AskSource::Resume(res_id) = *source {
         let db_ref = db.as_ref().context("Database unavailable")?;
         let (session, msgs) = db_ref
             .get_chat_session(res_id)?
@@ -395,7 +398,7 @@ pub(super) async fn handle_ask(
         )
     });
 
-    let is_interactive = interactive || question.is_none() || resume.is_some();
+    let is_interactive = interactive || question.is_none() || is_resume;
     let mut session_ctx = AskSessionContext {
         title: &title,
         safe_title: &safe_title,
@@ -430,9 +433,8 @@ pub(super) async fn handle_ask(
         return Ok(());
     }
 
-    session_ctx.single_turn_paging = None;
     let color = !args.plain && Ui::use_stdout_color();
-    let header = match (chat_id, resume.is_some()) {
+    let header = match (chat_id, is_resume) {
         (Some(cid), true) => format!(
             "=== Resumed Q&A Session #{cid} ({} past turns): {safe_title} ===",
             history.len()

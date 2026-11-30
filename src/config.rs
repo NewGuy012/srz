@@ -433,6 +433,7 @@ pub enum ConfigSubcommand {
 pub enum AskSource {
     #[default]
     Latest,
+    Resume(i64),
     Web(String),
     Document(PathBuf),
     Book {
@@ -466,7 +467,6 @@ pub enum ResolvedAction<'a> {
         question: Option<String>,
         interactive: bool,
         list_chats: bool,
-        resume: Option<i64>,
         show_chat: Option<i64>,
         delete_chat: Option<i64>,
     },
@@ -583,7 +583,9 @@ impl Cli {
                     );
                 }
 
-                let source = if let Some(url) = web {
+                let source = if let Some(id) = resume {
+                    AskSource::Resume(*id)
+                } else if let Some(url) = web {
                     AskSource::Web(validate_http_url("`--web`", url)?.to_string())
                 } else if let Some(path) = document {
                     AskSource::Document(validate_doc_path("`--document`", "`--web`", path)?)
@@ -605,7 +607,6 @@ impl Cli {
                     question: clean_question,
                     interactive: *interactive || resume.is_some(),
                     list_chats: *chats,
-                    resume: *resume,
                     show_chat: *show_chat,
                     delete_chat: *delete_chat,
                 })
@@ -734,15 +735,9 @@ pub(crate) fn expand_tilde(s: &str) -> PathBuf {
         s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
     };
     if let Some(sub) = rest
-        && let Some(home) = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        && let Some(home) = crate::fs_util::home_dir()
     {
-        return if sub.is_empty() {
-            PathBuf::from(home)
-        } else {
-            PathBuf::from(home).join(sub)
-        };
+        return if sub.is_empty() { home } else { home.join(sub) };
     }
     PathBuf::from(s)
 }

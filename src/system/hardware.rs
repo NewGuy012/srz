@@ -135,7 +135,7 @@ impl HardwareProfile {
         )
     }
 
-    fn one_pass_token_ceiling(&self) -> usize {
+    pub(crate) fn one_pass_token_ceiling(&self) -> usize {
         self.recommended_context * 7 / 10
     }
 

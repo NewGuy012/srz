@@ -394,25 +394,16 @@ pub(super) async fn handle_news(
     }
 
     let pb = Ui::spinner("Fetching and reading news articles...");
-    let sources = match news_client
+    let sources = news_client
         .collect_news_articles_with_cache(topic, timeframe, limit, scraper, Some(cache))
-        .await
-    {
-        Ok(sources) => {
-            Ui::finish_spinner(
-                &pb,
-                &format!(
-                    "Aggregated {} news article(s) on '{topic}' for briefing synthesis.",
-                    sources.len()
-                ),
-            );
-            sources
-        }
-        Err(err) => {
-            pb.finish_and_clear();
-            return Err(err);
-        }
-    };
+        .await?;
+    Ui::finish_spinner(
+        &pb,
+        &format!(
+            "Aggregated {} news article(s) on '{topic}' for briefing synthesis.",
+            sources.len()
+        ),
+    );
 
     let budget = llm.budget();
     let per_article_words =
@@ -794,10 +785,8 @@ pub(super) fn present_summary_outcome(
     cache: &Cache,
 ) -> Result<()> {
     if args.json {
-        return print_json(&outcome);
-    }
-
-    if let Some(output_path) = &args.output {
+        print_json(&outcome)?;
+    } else if let Some(output_path) = &args.output {
         let content = if is_html_path(output_path) {
             std::borrow::Cow::Owned(render_html_document_with_reasoning(
                 &outcome.title,
@@ -905,6 +894,47 @@ mod tests {
         ] {
             assert_eq!(target_type_for_url(url), expected, "{url}");
         }
+    }
+
+    #[test]
+    fn test_present_summary_outcome_json_persists_and_caches() {
+        use clap::Parser;
+
+        let tmp = crate::fs_util::tempdir().unwrap();
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+        let mut args =
+            Cli::try_parse_from(["srz", "--json", "web", "https://example.com"]).unwrap();
+        args.model = "gemma-4".to_string();
+
+        let outcome = SummaryOutcome {
+            target_type: "web",
+            title: "Example JSON Summary".to_string(),
+            author: None,
+            url: Some("https://example.com".to_string()),
+            summary: "Concise JSON test summary.".to_string(),
+            reasoning: None,
+            word_count: 4,
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            duration_ms: 12,
+            tokens_per_second: None,
+            hint: None,
+            streamed_to_stdout: false,
+            cached: false,
+            cache_key: Some("https://example.com".to_string()),
+        };
+
+        present_summary_outcome(outcome, &args, &cache).unwrap();
+
+        let cached = cache
+            .get_summary("web", "https://example.com", args.style, "gemma-4")
+            .unwrap();
+        assert_eq!(cached.title, "Example JSON Summary");
+        assert_eq!(cached.summary, "Concise JSON test summary.");
+
+        let db = cache.open_database().unwrap();
+        let stats = db.get_stats().unwrap();
+        assert_eq!(stats.total_summaries, 1);
     }
 
     #[test]

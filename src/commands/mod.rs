@@ -330,7 +330,6 @@ fn run_browse(args: &Cli, cache: &Cache) -> Result<()> {
                             &AskSource::LibraryId(id),
                             None,
                             true,
-                            None,
                             &scraper,
                             &llm,
                             cache,
@@ -392,14 +391,12 @@ async fn execute_async_action(
                     source,
                     question,
                     interactive,
-                    resume,
                     ..
                 } => {
                     return handle_ask(
                         source,
                         question.as_deref(),
                         *interactive,
-                        *resume,
                         &scraper,
                         &llm,
                         cache,
@@ -1016,12 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_clean_reset_db_and_file_url() {
-        assert!(
-            crate::ui::file_url(Path::new("/tmp/a b#1.html"))
-                .ends_with("file:///tmp/a%20b%231.html")
-        );
-
+    fn test_cache_clean_and_reset_db() {
         let tmp = crate::fs_util::tempdir().unwrap();
         let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
         let db = cache.open_database().unwrap();

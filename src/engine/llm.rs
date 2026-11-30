@@ -738,11 +738,13 @@ impl LlmClient {
                 .await;
         }
 
+        let mut state = SseStreamState::new(start_time, self.show_thinking);
         let mut guard = StreamGuard {
-            state: Some(SseStreamState::new(start_time, self.show_thinking)),
+            state: &mut state,
             pb: &pb,
+            active: true,
         };
-        let state_ref = guard.state.as_mut().expect("stream active");
+        let state_ref = &mut *guard.state;
         let mut line_buf = Vec::with_capacity(512);
         let (mut total_bytes, mut stream_done) = (0usize, false);
         while !stream_done {
@@ -773,7 +775,8 @@ impl LlmClient {
             state_ref.truncated = true;
         }
 
-        let mut state = guard.state.take().expect("stream active");
+        guard.active = false;
+        drop(guard);
         state.finish_stream(&pb, spinner_label, mode);
         state.flush_renderer();
 
@@ -919,7 +922,7 @@ impl LlmClient {
             let budget = self.budget();
             let hardware = crate::system::hardware::HardwareProfile::detect();
             if budget.n_ctx < hardware.recommended_context
-                && doc_token_count <= (hardware.recommended_context * 7 / 10)
+                && doc_token_count <= hardware.one_pass_token_ceiling()
             {
                 final_out.hint = Some(format!(
                     "💡 Tip: Ingested ~{}k tokens. Server context (n_ctx={}) compressed to fit single pass. For uncompressed full-fidelity summaries: {}",
@@ -1027,15 +1030,16 @@ impl LlmClient {
 }
 
 struct StreamGuard<'a> {
-    state: Option<SseStreamState>,
+    state: &'a mut SseStreamState,
     pb: &'a crate::ui::ProgressBar,
+    active: bool,
 }
 
 impl Drop for StreamGuard<'_> {
     fn drop(&mut self) {
-        if let Some(mut state) = self.state.take() {
+        if self.active {
             self.pb.finish_and_clear();
-            state.flush_renderer();
+            self.state.flush_renderer();
         }
     }
 }
