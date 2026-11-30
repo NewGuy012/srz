@@ -3,7 +3,7 @@
 **Project:** `srz` (Summarize CLI)  
 **Repository:** [github.com/NewGuy012/srz](https://github.com/NewGuy012/srz)  
 **Language & Platform:** Rust (Edition 2024) · macOS / Linux / Windows  
-**Cumulative Posture:** 🛡️ **100% Safe Rust** (`#![forbid(unsafe_code)]` enforced) · ✅ **Audit #1–#12 Findings Resolved** · ✅ **99 / 99 Consolidated Tests Passing (95 unit + 4 integration)**
+**Cumulative Posture:** 🛡️ **100% Safe Rust** (`#![forbid(unsafe_code)]` enforced) · ✅ **Audit #1–#13 Findings Resolved** · ✅ **89 / 89 Consolidated Tests Passing (86 unit + 3 integration)**
 
 This document serves as the reverse-chronological security audit ledger (latest audit first) for `srz`. Each audit section is recorded with its execution timestamp, assessed scope, identified vulnerabilities, implemented remediations, and verification results.
 
@@ -13,6 +13,7 @@ This document serves as the reverse-chronological security audit ledger (latest 
 
 | Audit | Execution Date & Time | Primary Focus | Issues Resolved | Status |
 |:---:|:---|:---|:---:|:---:|
+| **[Audit #13](#audit-13)** | **2026-11-29 17:45:00 PST** | Supply-Chain Slimming (`pdf-extract` -> `lopdf` w/o default features, `tokio/macros` removed, `Cargo.lock` 279 → 269), Unconditional Encrypted PDF Rejection (Pre-flight `/Encrypt` + Post-load Guards), TLS ≥ 1.2 Pinning, macOS Binary Path Pinning (`/usr/bin/{open,pbcopy}`), Symlink Guards (`Cache::clean`, `install.sh`, `fs_util`), Zero Non-Test `.unwrap()`/`.expect()`, `og:title` Double-Decode & `--json` Cache Fix, Architecture & Type Unification (`AskSource::Resume`, `sanitize_terminal_text`, `openlibrary_work_url`) | Hardening & Slimming | ✅ Complete |
 | **[Audit #12](#audit-12)** | **2026-11-18 17:30:00 PST** | Secret Redaction (`api_key` `Debug` + CLI warning + exclusive `0o600` config), Terminal CSI/OSC/ESC-Smuggling & BiDi Filter, Single-Doc CSP (`img-src 'self' data:;`), Prompt Title Fencing (`<source_document>`), Process Reaping, Installer/CI Checksum Validation & Log Masking, Test Suite Consolidation (`180` → `99`) | Hardening & Consolidation | ✅ Complete |
 | **[Audit #11](#audit-11)** | **2026-11-17 06:30:00 PST** | Supply-Chain Pruning (`ratatui` removal, `toml`/`tokio` slimming), `PublicDnsResolver` DNS-Rebinding Guard, LLM Base-URL/Credential/Redirect Hardening, PDF/EPUB/ZIP & O(N) Parser Bounds, Prompt Tag Attribute Escaping, UNC `//` URL Rejection, `0700`/`0600` & `sync_all` Storage Hardening, CLI Secret/Bounds Validation | Hardening Pass | ✅ Complete |
 | **[Audit #10](#audit-10)** | **2026-11-12 16:56:00 PST** | `ZipReader` & `tar.gz` Archive Bomb Hardening, Stream Markdown/SSE/Progress Terminal & Buffer Bounds, Document TOCTOU & PDF Text Layer Caps, Google News SSRF Validation, LLM Error UTF-8 Safety, and Chat Session Range / CSV Formula Hardening | 8 / 8 | ✅ Complete |
@@ -28,6 +29,22 @@ This document serves as the reverse-chronological security audit ledger (latest 
 
 * **[Cumulative Verification & Test Suite](#verification)**
 * **[Production Hardening & Residual Risk Recommendations](#recommendations)**
+
+---
+
+<a id="audit-13"></a>
+## 📅 Audit #13 — November 29, 2026 · 05:45 PM PST (Supply-Chain Slimming, Encrypted PDF Rejection, TLS 1.2 Pinning & Architectural Cleanup)
+
+### Overview & Scope
+- **Trigger:** Full codebase and supply-chain lean-down across `Cargo.toml`, `src/{system,storage,sources,engine,ui,commands,config}`, `scripts/install.sh`, and `tests/integration_tests.rs`.
+- **Outcome:** Reduced `Cargo.lock` from 279 to **269 crates** (−10 crates), removed `pdf-extract` and `tokio/macros`, closed `lopdf` encrypted-PDF and `ObjectStream` OOM/bypass vectors cleanly with `preflight_pdf_structure`, pinned TLS ≥ 1.2 across HTTP clients and absolute `/usr/bin/*` paths on macOS, eliminated every non-test `.unwrap()` / `.expect()` (**0 remaining**), fixed `--json` cache persistence and `og:title` double entity decoding, and streamlined tests to **89 high-signal checks** (`86` unit + `3` integration).
+
+### Key Hardening Controls Implemented
+* **Supply-Chain & Runtime Slimming (`Cargo.toml`, `src/commands/mod.rs`, `src/sources/document.rs`):** Replaced `pdf-extract` with direct `lopdf = { version = "0.42", default-features = false }` (shedding `adobe-cmap-parser`, `encoding_rs`, `lopdf/nom_parser`, `tokio-macros`, and `syn`/proc-macro async expansion overhead — 279 → 269 packages in `Cargo.lock`). Added lazy `current_thread` `block_on` and zero-macro `join2` (`std::future::poll_fn`) in `commands::mod`.
+* **Unconditional Encrypted PDF Rejection (`src/sources/document.rs`):** Rejected all encrypted PDFs prior to `lopdf::Document::load_mem_with_options` by generalizing dictionary scanning (`scan_pdf_dict_flags`, `find_following_dict`, `preflight_pdf_structure`) to catch `/Encrypt` (including hex-escaped `/#45ncrypt`) in both `trailer` and `/XRef` dictionaries before `Reader::load_encrypted_document` can decode unbounded object streams, plus post-load verification (`!doc.is_encrypted() && !doc.was_encrypted()`). Switched thread-local byte counter from `AtomicU64` to `Cell<u64>`.
+* **Transport, Subprocess, Path & Symlink Hardening (`src/sources/scraper.rs`, `src/system/{fs_util,upgrade}.rs`, `src/storage/cache.rs`, `src/ui/{render,tui,terminal}.rs`, `scripts/install.sh`):** Enforced `.min_tls_version(reqwest::tls::Version::TLS_1_2)` on `WebScraper` and `upgrade` HTTP clients; pinned macOS `Command::new("/usr/bin/open")` and `pipe_to_command("/usr/bin/pbcopy", ...)`; added symlink guards (`fs_util::reject_symlink`) in `Cache::clean()` and `scripts/install.sh`, simplified `fs_util::create_private_dir_all` via `reject_symlink`, and skipped creating empty `srz.db` during `Cache::run_prune` / `prune_lru_all` when no database exists yet (`existing_database()`).
+* **Zero Non-Test `.unwrap()` / `.expect()` & Bug Fixes (`src/engine/llm.rs`, `src/ui/tui.rs`, `src/commands/{summarize,ask}.rs`, `src/sources/{scraper,news,search}.rs`):** Replaced `Option<SseStreamState>` `.expect("stream active")` in `StreamGuard` with a stateful `&mut SseStreamState` + `active: bool` guard and `.unwrap()` in `TuiApp::ensure_preview_wrapped` with `.take()` / `.insert(...)`; fixed `--json` early return in `present_summary_outcome` so summaries still persist to `redb` and trigger `maybe_auto_prune()`; eliminated double HTML-entity decoding on `og:title` in `extract_title_from_html`; switched `scraper::clean_text` fence tracking to `ui::markdown::{parse_fence_open, is_fence_close}`; built Google News RPC payloads with `serde_json::json!` and unified `parse_google_news_url`; and unified Open Library work-URL SSRF validation into `sources::search::openlibrary_work_url`.
+* **API & Type Consolidation (`src/config.rs`, `src/ui/terminal.rs`, `src/storage/db.rs`, `src/commands/{mod,ask,diagnostics,library}.rs`):** Moved `--resume` into `AskSource::Resume(i64)` (dropping `resume: Option<i64>` from `ResolvedAction::Ask` and removing `#[allow(clippy::too_many_arguments)]` on `handle_ask`); unified `sanitize_terminal_text_cow` + `sanitize_terminal_text` into `sanitize_terminal_text -> Cow<'_, str>` and added `sanitize_path`; removed eager `init_schema_in_txn` DB writes on read-only opens; and reused `fs_util::home_dir()` and `HardwareProfile::one_pass_token_ceiling()`.
 
 ---
 
@@ -1404,13 +1421,13 @@ cargo clippy --locked --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 ```
 
-### Complete Test Suite Breakdown (99 Consolidated High-Signal Tests)
+### Complete Test Suite Breakdown (89 Consolidated High-Signal Tests)
 
 | Test Suite Target | Tests | Verified Security & Operational Controls | Result |
 |:---|:---:|:---|:---:|
-| **`src/lib.rs` (unit tests)** | 95 | Custom `ZipReader` entry-cap/symlink/deflate bounds, bounded `StreamMarkdownRenderer` & `ProgressBar` `Drop`/escape sanitization (CSI/OSC/ESC-smuggling/`NO_COLOR`), SSE `<think>` & reasoning limits, FD-based TOCTOU/symlink/exclusive `0600` `fs_util`, PDF `FlateDecode` pre-flight & text layer caps, `PublicDnsResolver` DNS-rebinding & SIIT/site-local IPv6 checks, LLM URL/credential/redirect guards, `srz upgrade` HTTPS-only redirect & rollback, EPUB decompression & manifest caps, `XmlScanner` / chunker O(N) invariants, UNC `\\`/`//`/`/\` URL & `MAX_DEPTH` blocking, single-doc HTML CSP (`img-src 'self' data:;`), `$PAGER` reap & bounded `read_line_bounded`, chat key-range & CSV escaping, `Cli` `api_key` `Debug` redaction & target/flag validation, `DynamicBudget`, cache TTL/LRU & SHA-256 keys, derived shell completions | ✅ Pass |
-| **`tests/integration_tests.rs` (integration)** | 4 | Cross-module CLI target resolution & typo guards, global flags & `stream_mode`, config TOML deserialization with `--profile`/`--max-tokens` merge/error validation, PDF asset extraction & search/news/LLM client construction | ✅ Pass |
-| **Total** | **99 / 99** | **Zero Failures · Zero Ignored · Zero Clippy/Rustdoc Warnings · `#![forbid(unsafe_code)]`** | ✅ **100% Pass** |
+| **`src/lib.rs` (unit tests)** | 86 | Custom `ZipReader` entry-cap/symlink/deflate bounds, bounded `StreamMarkdownRenderer` & `ProgressBar` `Drop`/escape sanitization (CSI/OSC/ESC-smuggling/`NO_COLOR`), SSE `<think>` & reasoning limits, FD-based TOCTOU/symlink/exclusive `0600` `fs_util`, `lopdf` `FlateDecode`/chained-filter/`/Encrypt` pre-flight & text layer caps, `PublicDnsResolver` DNS-rebinding & SIIT/site-local IPv6 checks, TLS ≥ 1.2 client config, LLM URL/credential/redirect guards, `srz upgrade` HTTPS-only redirect & rollback, EPUB decompression & manifest caps, `XmlScanner` / chunker O(N) invariants, UNC `\\`/`//`/`/\` URL & `MAX_DEPTH` blocking, single-doc HTML CSP (`img-src 'self' data:;`), `$PAGER` reap & bounded `read_line_bounded`, chat key-range & CSV escaping, `Cli` `api_key` `Debug` redaction & target/flag validation, `--json` cache/DB persistence, `DynamicBudget`, cache TTL/LRU/empty-prune & SHA-256 keys, derived shell completions | ✅ Pass |
+| **`tests/integration_tests.rs` (integration)** | 3 | Cross-module CLI target resolution (`AskSource::Resume`, typo guards), global flags & `stream_mode`, config TOML deserialization with `--profile`/`--max-tokens` merge/error validation | ✅ Pass |
+| **Total** | **89 / 89** | **Zero Failures · Zero Ignored · Zero Clippy/Rustdoc Warnings · 0 Non-Test `.unwrap()`/`.expect()` · `#![forbid(unsafe_code)]`** | ✅ **100% Pass** |
 
 ---
 
@@ -1429,7 +1446,7 @@ While `srz` is hardened for local CLI usage across macOS, Linux, and Windows, th
 * **Implementation:** Cache keys use 256-bit SHA-256 (`system::sha256::sha256_hex`) generating persistent 64-character lowercase hex digests, ensuring collision safety and cross-platform persistence.
 
 ### 4. Supply Chain Attack Surface Reduction & Dependency Elimination (✅ Completed)
-* **Implementation:** Eliminated redundant external dependencies (`ratatui`, `rustyline`, `termimad`, `tar`, `indicatif`, `zip`, `htmd`, `clap_complete`, `quick-xml`, `pulldown-cmark`, `scraper`, `duckdb`) and slimmed optional features on `toml`, `crossterm`, `clap`, and `tokio` (`current_thread`) in favor of `redb` plus zero-dependency in-tree streaming parsers (`text_util::XmlScanner`, `ui::markdown`), pure-`crossterm` TUI & terminal controls, deflate/ustar extractors, and `Cli::command()`-derived shell completions.
+* **Implementation:** Eliminated redundant external dependencies (`ratatui`, `rustyline`, `termimad`, `tar`, `indicatif`, `zip`, `htmd`, `clap_complete`, `quick-xml`, `pulldown-cmark`, `scraper`, `duckdb`, `pdf-extract`), switched to `lopdf` with `default-features = false`, and slimmed optional features on `toml`, `crossterm`, `clap`, and `tokio` (`current_thread` without `macros` via hand-rolled `block_on` + `join2`) in favor of `redb` plus zero-dependency in-tree streaming parsers (`text_util::XmlScanner`, `ui::markdown`), pure-`crossterm` TUI & terminal controls, deflate/ustar extractors, and `Cli::command()`-derived shell completions.
 
 ### 5. Symlink, TOCTOU & Path Normalization Hardening (✅ Completed)
 * **Implementation:** `Config::load_from_path` (plus Unix `0o077` permission checks when `api_key` is set), local document loading (`PdfExtractor`, `EpubExtractor`, `DocumentLoader`), `Database::open_at` (pre-created `0o600`), and `upgrade::replace_binary` (`write_staged_temp_file` with `sync_all`) refuse symlinks (`CWE-59`) and non-regular files inside `0o700` private directories. `fs_util::read_file_bytes_limited` opens the file first, validates `file.metadata()` on the live file descriptor to eliminate TOCTOU races, and caps reads with `.take(max_bytes + 1)`. Inside EPUB archives, `resolve_epub_path` decodes percent-encoded separators and normalizes both `/` and `\` traversal segments.

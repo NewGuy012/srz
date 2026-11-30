@@ -53,7 +53,7 @@ Following the pedagogical progression of the official [Rust Book](https://doc.ru
     - [10.1 Safe Global State with `std::sync::LazyLock`](#101-safe-global-state-with-stdsynclazylock)
     - [10.2 Eliminating Static Initialization Hazards](#102-eliminating-static-initialization-hazards)
   - [Chapter 11: Asynchronous Programming & Streaming I/O](#chapter-11-asynchronous-programming--streaming-io) *(Rust Book Ch 17)*
-    - [11.1 Async Entry Point (`#[tokio::main]`)](#111-async-entry-point-tokiomain)
+    - [11.1 Lazy Async Runtime & `join2` (`block_on`)](#111-lazy-async-runtime--join2-block_on)
     - [11.2 Work-Stealing Without Thread Bloat](#112-work-stealing-without-thread-bloat)
   - [Chapter 12: Advanced Features: Macros, Portability, and Safety Proofs](#chapter-12-advanced-features-macros-portability-and-safety-proofs) *(Rust Book Ch 14 & 19)*
     - [12.1 Declarative Derive Macros (`clap` & `serde`)](#121-declarative-derive-macros-clap--serde)
@@ -783,17 +783,24 @@ Because `LazyLock` is integrated directly into the standard library in modern Ru
 ## Chapter 11: Asynchronous Programming & Streaming I/O
 *(Rust Book Connection: [Ch 17: Async and Await](https://doc.rust-lang.org/book/ch17-00-async-await.html))*
 
-<a id="111-async-entry-point-tokiomain"></a>
-### 11.1 Async Entry Point (`#[tokio::main]`)
-- 💡 **Simple Analogy:** A busy restaurant waiter serving 10 tables at once. Instead of standing idle in the kitchen waiting for a steak to grill (blocking), the waiter delivers drinks to table 2, takes an order from table 3, and returns the second the steak is ready (non-blocking).
-- 💡 **The "Click" Moment: Work-Stealing Without Thread Bloat:** Operating systems only understand synchronous `fn main()`. The `#[tokio::main]` macro expands your `async fn main()` into a standard OS entry point that initializes a multi-threaded work-stealing thread pool. When waiting on LLM streaming or web network packets, threads don't sleep—they immediately pick up another pending task.
-- 🔍 **Real Code in `srz` ([src/main.rs](https://github.com/NewGuy012/srz/blob/master/src/main.rs#L10-L17)):**
+<a id="111-lazy-async-runtime--join2-block_on"></a>
+### 11.1 Lazy Async Runtime & `join2` (`block_on`)
+- 💡 **Simple Analogy:** A busy restaurant waiter serving tables without hiring a whole kitchen brigade upfront: offline orders are handed over immediately at the counter (`dispatch_sync`), and the full kitchen burner (`current_thread` Tokio `Runtime`) is only lit when a live async task actually needs network I/O.
+- 💡 **The "Click" Moment: Zero-Macro Async Without Proc-Macro Overhead:** Instead of eagerly wrapping `main()` in `#[tokio::main]` (which pulls in `tokio-macros` / `syn` proc-macro compilation and boots an async executor even for offline `--help`, `config`, or cache hits), `srz` keeps `fn main()` synchronous and constructs a lean `current_thread` Tokio `Builder` inside `block_on` only when needed. To overlap independent HTTP futures like `/props` probing and page scraping without the `tokio::join!` macro, `srz` polls both futures concurrently with a tiny generic `join2` helper backed by `std::future::poll_fn`.
+- 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L82-L106)):**
   ```rust
-  #[tokio::main]
-  async fn main() -> Result<()> {
-      let cmd = Cli::command();
-      let matches = cmd.get_matches();
-      // ...
+  pub(crate) fn block_on<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
+      tokio::runtime::Builder::new_current_thread()
+          .enable_all()
+          .build()?
+          .block_on(fut)
+  }
+
+  pub(crate) async fn join2<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
+      let mut f1 = std::pin::pin!(f1);
+      let mut f2 = std::pin::pin!(f2);
+      // ...poll both pinned futures until Ready...
+  }
   ```
 - 🔄 **If you know other languages:** In Node.js, async runs on a single event-loop thread. In Go, goroutines use a hidden runtime scheduler. In Rust, async is zero-cost: you only include a runtime (Tokio) when you need fast, asynchronous network I/O.
 - 📖 **The Rust Book Reference:** [Chapter 17: Async and Await](https://doc.rust-lang.org/book/ch17-00-async-await.html)
