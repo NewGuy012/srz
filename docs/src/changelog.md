@@ -22,6 +22,19 @@ All notable changes to `srz` are documented in this file.
 
 ---
 
+## v0.7.16
+
+### Summary
+
+> Replaces `pdf-extract` with `lopdf` and drops `tokio-macros`, eliminates all non-test `.unwrap()`/`.expect()` panics, fixes caching, HTML title, and streaming bugs, and tightens PDF, TLS, symlink, and terminal security.
+
+### Changes
+- **Slimmer Dependencies & Zero Non-Test Panics**: Replaced `pdf-extract` with `lopdf` (`default-features = false`) and removed `tokio-macros` via lightweight `block_on`/`join2` helpers (`Cargo.lock`: 279 → 269 crates), removed every non-test `.unwrap()`/`.expect()`, and deduplicated parsing, UI, storage, and config code.
+- **Caching, Extraction & Upgrade Fixes**: Fixed `--json` summaries skipping database/cache persistence, fixed `og:title` double HTML-entity decoding, fixed `redb` initialization lock contention and empty-DB prune creation, improved BM25 hyphen query matching and mid-delta `<think>` parsing, and allowed `api.github.com` release lookup redirects in `srz upgrade`.
+- **Encrypted PDF & Security Hardening**: Rejected all encrypted PDFs and oversized streams pre-load with panic-free `PdfWalker`, enforced TLS ≥ 1.2 on HTTP clients, pinned `/usr/bin/open` and `/usr/bin/pbcopy` on macOS, tightened ZIP/EPUB/SSE/terminal bounds, and guarded against symlinks in `Cache::clean()` and installer scripts.
+
+---
+
 ## v0.7.15
 
 ### Summary
