@@ -141,6 +141,10 @@ srz ask --web "https://youtu.be/5C_HPTJg5ek" "Key points?" # Ask web URL / YouTu
 srz ask -i                                                 # Interactive chat
 ```
 
+<p align="center">
+  <img src="assets/usage-cli.png" alt="Sample terminal session summarizing assets/document.pdf and asking a follow-up question with srz" width="760">
+</p>
+
 ### Library, Search & Telemetry
 ```bash
 srz browse                                      # Terminal dashboard (press 'a' for grounded chat)
@@ -149,6 +153,10 @@ srz stats                                       # Library and LLM telemetry
 srz export --format markdown ~/Notes/Vault/     # Export vault for Obsidian / Logseq
 srz export --format json library.json           # Export as structured JSON
 ```
+
+<p align="center">
+  <img src="assets/usage-browse.png" alt="Interactive srz browse terminal dashboard displaying saved summaries, telemetry, and preview" width="760">
+</p>
 
 ### Cache & Storage Maintenance
 ```bash
