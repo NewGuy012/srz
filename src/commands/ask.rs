@@ -1071,22 +1071,13 @@ mod tests {
 
             let db = cache.open_database().unwrap();
             db.record_summary(
-                &crate::db::NewSummaryRecord {
-                    target_type: "news",
-                    title: "News: rust",
-                    author: Some("5 news sources"),
-                    url: Some("https://news.google.com/search?q=rust"),
-                    style: "concise",
-                    model: "gemma-4",
-                    word_count: 100,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    duration_ms: 0,
-                    tokens_per_second: None,
-                    summary: "Rust 2024 news briefing summary.",
-                    reasoning: None,
-                    tags: &[],
-                },
+                &crate::storage::make_summary(
+                    "news",
+                    "News: rust",
+                    Some("5 news sources"),
+                    Some("https://news.google.com/search?q=rust"),
+                    "Rust 2024 news briefing summary.",
+                ),
                 None,
                 None,
             )
@@ -1119,23 +1110,18 @@ mod tests {
             }
 
             // Multi-source library Q&A offline grounding + srz://library?ids=... resume parsing.
+            let rust_tags = ["rust".into()];
             let id_a = db
                 .record_summary(
                     &crate::db::NewSummaryRecord {
-                        target_type: "web",
-                        title: "Async Cancellation",
-                        author: None,
-                        url: Some("https://example.com/async-cancel"),
-                        style: "concise",
-                        model: "gemma-4",
-                        word_count: 20,
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        duration_ms: 1,
-                        tokens_per_second: None,
-                        summary: "Drop futures cleanly on cancellation.",
-                        reasoning: None,
-                        tags: &["rust".into()],
+                        tags: &rust_tags,
+                        ..crate::storage::make_summary(
+                            "web",
+                            "Async Cancellation",
+                            None,
+                            Some("https://example.com/async-cancel"),
+                            "Drop futures cleanly on cancellation.",
+                        )
                     },
                     None,
                     None,
@@ -1144,20 +1130,14 @@ mod tests {
             let id_b = db
                 .record_summary(
                     &crate::db::NewSummaryRecord {
-                        target_type: "web",
-                        title: "Pinning Deep Dive",
-                        author: None,
-                        url: Some("https://example.com/pinning"),
-                        style: "concise",
-                        model: "gemma-4",
-                        word_count: 20,
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        duration_ms: 1,
-                        tokens_per_second: None,
-                        summary: "Pin keeps self-referential futures immovable.",
-                        reasoning: None,
-                        tags: &["rust".into()],
+                        tags: &rust_tags,
+                        ..crate::storage::make_summary(
+                            "web",
+                            "Pinning Deep Dive",
+                            None,
+                            Some("https://example.com/pinning"),
+                            "Pin keeps self-referential futures immovable.",
+                        )
                     },
                     None,
                     None,

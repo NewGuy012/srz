@@ -303,20 +303,14 @@ mod tests {
         let id = db
             .record_summary(
                 &crate::db::NewSummaryRecord {
-                    target_type: "web",
-                    title: "Zero-Cost Futures",
-                    author: None,
-                    url: Some("https://example.com/futures"),
-                    style: "concise",
-                    model: "gemma-4",
-                    word_count: 120,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    duration_ms: 42,
-                    tokens_per_second: None,
-                    summary: "Async Rust compiles state machines.",
-                    reasoning: None,
                     tags: &tags,
+                    ..crate::storage::make_summary(
+                        "web",
+                        "Zero-Cost Futures",
+                        None,
+                        Some("https://example.com/futures"),
+                        "Async Rust compiles state machines.",
+                    )
                 },
                 Some("https://example.com/futures"),
                 None,

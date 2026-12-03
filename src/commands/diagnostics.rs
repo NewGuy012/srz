@@ -314,7 +314,7 @@ mod tests {
     use crate::engine::ServerCapabilities;
 
     #[test]
-    fn test_diagnose_database_reuses_handle_and_works_without_cache() {
+    fn test_diagnose_database_lifecycle_and_lock_conflict() {
         for cache_enabled in [true, false] {
             let tmp = crate::fs_util::tempdir().unwrap();
             let cache = Cache::with_dir(tmp.path().to_path_buf(), cache_enabled);
@@ -331,10 +331,7 @@ mod tests {
             assert!(db_ok, "cache_enabled={cache_enabled}, err={err:?}");
             assert_eq!(count, 0);
         }
-    }
 
-    #[test]
-    fn test_diagnose_database_reports_external_lock_conflict() {
         let tmp = crate::fs_util::tempdir().unwrap();
         let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
         let _external_hold = crate::db::Database::open_at(cache.db_path()).unwrap();

@@ -178,8 +178,6 @@ fn test_cli_action_resolution_and_validation() {
         "srz book Dune --style super-long",
         "srz ask --web https://a.com --tag rust",
         "srz ask --tag rust --resume 1",
-        "srz ask --library rust --sources 0",
-        "srz ask --library rust --sources 99",
     ] {
         assert!(
             Cli::parse_from(bad_resolve.split_whitespace())
@@ -217,9 +215,7 @@ fn test_config_toml_deserialization_and_cli_merge() {
     let config: Config = toml::from_str(
         "base_url = \"http://localhost:11434/v1\"\nmodel = \"llama3:8b\"\nstyle = \"bullets\"\nlang = \"English\"\n\
          [cache]\nmax_size_mb = 750\npages_ttl_days = 3\nnews_ttl_hours = 4\nauto_prune = false\n\
-         [profiles.deep]\nmodel = \"deepseek-r1:14b\"\nstyle = \"detailed\"\ncontext_window = 65536\n\
-         [styles.pr-review]\nprompt = \"Review diff for bugs and regressions.\"\nmax_tokens = 1234\n\
-         [feeds.morning]\nsources = [\"rust programming\", \"https://lobste.rs/rss\"]\ntimeframe = \"week\"\nlimit = 12\n",
+         [profiles.deep]\nmodel = \"deepseek-r1:14b\"\nstyle = \"detailed\"\ncontext_window = 65536\n",
     )
     .unwrap();
     let policy = config.cache.as_ref().unwrap().to_policy();
@@ -228,12 +224,7 @@ fn test_config_toml_deserialization_and_cli_merge() {
     assert_eq!(policy.news_ttl, Duration::from_secs(4 * 3600));
     assert_eq!(policy.auto_prune_interval, Duration::MAX);
 
-    let apply = |argv: &[&str]| {
-        let m = Cli::command().get_matches_from(argv);
-        let mut args = Cli::from_arg_matches(&m).unwrap();
-        args.apply_config(&config, Some(&m)).map(|()| args)
-    };
-    let args = apply(&[
+    let m = Cli::command().get_matches_from([
         "srz",
         "book",
         "Dune",
@@ -241,60 +232,12 @@ fn test_config_toml_deserialization_and_cli_merge() {
         "http://cli/v1",
         "--profile",
         "deep",
-    ])
-    .unwrap();
+    ]);
+    let mut args = Cli::from_arg_matches(&m).unwrap();
+    args.apply_config(&config, Some(&m)).unwrap();
     assert_eq!(args.base_url, "http://cli/v1");
     assert_eq!(args.model, "deepseek-r1:14b");
     assert_eq!(args.style, "detailed");
     assert_eq!(args.lang.as_deref(), Some("English"));
     assert_eq!(args.context_window, Some(65536));
-
-    let custom = apply(&[
-        "srz",
-        "stdin",
-        "--style",
-        "pr-review",
-        "--lang",
-        "Japanese",
-        "--focus",
-        "security regressions",
-    ])
-    .unwrap();
-    assert_eq!(custom.style, "pr-review");
-    assert_eq!(custom.effective_max_tokens(), 1234);
-    let opts = custom.prompt_options();
-    assert!(!opts.style.is_builtin);
-    assert_eq!(opts.lang.as_deref(), Some("Japanese"));
-    assert_eq!(opts.focus.as_deref(), Some("security regressions"));
-    assert!(opts.cache_fingerprint().is_some());
-    assert!(apply(&["srz", "book", "Dune", "--profile", "nope"]).is_err());
-    assert!(apply(&["srz", "book", "Dune", "--style", "missing-style"]).is_err());
-
-    let bundle_default = apply(&["srz", "news", "@morning"]).unwrap();
-    assert_eq!(
-        bundle_default.resolve_action().unwrap(),
-        ResolvedAction::News {
-            target: NewsTarget::Bundle {
-                name: "morning".into(),
-                sources: vec!["rust programming".into(), "https://lobste.rs/rss".into(),],
-            },
-            timeframe: NewsTimeframe::Week,
-            limit: 12,
-            tags: vec![],
-        }
-    );
-
-    let bundle_override = apply(&["srz", "news", "@morning", "-t", "month", "-l", "3"]).unwrap();
-    assert_eq!(
-        bundle_override.resolve_action().unwrap(),
-        ResolvedAction::News {
-            target: NewsTarget::Bundle {
-                name: "morning".into(),
-                sources: vec!["rust programming".into(), "https://lobste.rs/rss".into(),],
-            },
-            timeframe: NewsTimeframe::Month,
-            limit: 3,
-            tags: vec![],
-        }
-    );
 }

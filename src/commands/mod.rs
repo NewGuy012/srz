@@ -1128,22 +1128,13 @@ mod tests {
         let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
         let db = cache.open_database().unwrap();
         db.record_summary(
-            &crate::db::NewSummaryRecord {
-                target_type: "web",
-                title: "Lock Safety",
-                author: None,
-                url: Some("https://example.com"),
-                style: "concise",
-                model: "gemma-4",
-                word_count: 10,
-                prompt_tokens: None,
-                completion_tokens: None,
-                duration_ms: 0,
-                tokens_per_second: None,
-                summary: "Summary text",
-                reasoning: None,
-                tags: &[],
-            },
+            &crate::storage::make_summary(
+                "web",
+                "Lock Safety",
+                None,
+                Some("https://example.com"),
+                "Summary text",
+            ),
             None,
             None,
         )
@@ -1165,20 +1156,14 @@ mod tests {
         let id = db
             .record_summary(
                 &crate::db::NewSummaryRecord {
-                    target_type: "web",
-                    title: "Cached Page",
-                    author: None,
-                    url: Some(url),
-                    style: "concise",
-                    model: "gemma-4",
-                    word_count: 50,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    duration_ms: 10,
-                    tokens_per_second: None,
-                    summary: "Cached summary text.",
-                    reasoning: None,
                     tags: &["initial".into()],
+                    ..crate::storage::make_summary(
+                        "web",
+                        "Cached Page",
+                        None,
+                        Some(url),
+                        "Cached summary text.",
+                    )
                 },
                 Some(url),
                 None,
