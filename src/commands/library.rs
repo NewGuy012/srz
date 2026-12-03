@@ -271,7 +271,7 @@ pub(super) fn handle_find(
 
 pub(super) fn update_index_dashboard(db: &Database, cache: &Cache) -> Result<PathBuf> {
     let stats = db.get_stats()?;
-    let entries = db.get_history(usize::MAX)?;
+    let entries = db.get_history_filtered(usize::MAX, &[])?;
     let index_path = render::ensure_index_file(&cache.views_dir(), &stats, &entries)?;
     Ok(index_path)
 }
@@ -329,7 +329,7 @@ mod tests {
         let db = cache.open_database().unwrap();
         let tags = vec!["rust".to_string(), "perf".to_string()];
         let id = db
-            .record_summary_with_opts(
+            .record_summary(
                 &crate::db::NewSummaryRecord {
                     target_type: "web",
                     title: "Zero-Cost Futures",

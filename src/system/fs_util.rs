@@ -147,7 +147,7 @@ pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     set_unix_mode(path, 0o700)
 }
 
-fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()

@@ -965,7 +965,7 @@ pub(super) fn present_summary_outcome(
             tags: &outcome.tags,
         };
         if let Err(err) =
-            db.record_summary_with_opts(&record, outcome.cache_key.as_deref(), opts_fp.as_deref())
+            db.record_summary(&record, outcome.cache_key.as_deref(), opts_fp.as_deref())
         {
             Ui::warn(&format!("Failed to save summary to database: {err:#}"));
         }

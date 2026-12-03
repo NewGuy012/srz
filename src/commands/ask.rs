@@ -1100,6 +1100,7 @@ mod tests {
                     tags: &[],
                 },
                 None,
+                None,
             )
             .unwrap();
             let news_id = db.get_latest_summary().unwrap().unwrap().meta.id;
@@ -1131,7 +1132,7 @@ mod tests {
 
             // Multi-source library Q&A offline grounding + srz://library?ids=... resume parsing.
             let id_a = db
-                .record_summary_with_opts(
+                .record_summary(
                     &crate::db::NewSummaryRecord {
                         target_type: "web",
                         title: "Async Cancellation",
@@ -1153,7 +1154,7 @@ mod tests {
                 )
                 .unwrap();
             let id_b = db
-                .record_summary_with_opts(
+                .record_summary(
                     &crate::db::NewSummaryRecord {
                         target_type: "web",
                         title: "Pinning Deep Dive",

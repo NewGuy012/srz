@@ -1145,6 +1145,7 @@ mod tests {
                 tags: &[],
             },
             None,
+            None,
         )
         .unwrap();
         assert_eq!(db.get_stats().unwrap().total_summaries, 1);
@@ -1162,7 +1163,7 @@ mod tests {
         let db = cache.open_database().unwrap();
         let url = "https://example.com/cached";
         let id = db
-            .record_summary_with_opts(
+            .record_summary(
                 &crate::db::NewSummaryRecord {
                     target_type: "web",
                     title: "Cached Page",

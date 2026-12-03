@@ -159,8 +159,8 @@ impl Cache {
         )
     }
 
-    #[doc(hidden)]
-    pub fn with_dir(base_dir: PathBuf, enabled: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_dir(base_dir: PathBuf, enabled: bool) -> Self {
         let db_path = base_dir.join("srz.db");
         Self::with_paths(base_dir, db_path, enabled, CachePolicy::default())
     }
@@ -716,6 +716,7 @@ mod tests {
                 )
             },
             Some(&key),
+            None,
         )
         .unwrap();
         assert!(
@@ -808,6 +809,7 @@ mod tests {
                 )
             },
             Some(&news_key),
+            None,
         )
         .unwrap();
         assert!(

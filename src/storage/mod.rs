@@ -2,7 +2,7 @@ pub mod cache;
 pub mod db;
 
 #[cfg(test)]
-fn make_summary<'a>(
+pub(crate) fn make_summary<'a>(
     target_type: &'a str,
     title: &'a str,
     author: Option<&'a str>,

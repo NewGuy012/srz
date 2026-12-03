@@ -42,6 +42,12 @@ impl CacheTable {
 pub const MAX_TAGS_PER_ITEM: usize = 16;
 pub const MAX_TAG_CHARS: usize = 48;
 
+fn has_all_tags(item_tags: &[String], required: &[String]) -> bool {
+    required
+        .iter()
+        .all(|req| item_tags.iter().any(|t| t == req))
+}
+
 /// Normalizes and validates user-provided `--tag` values (supports comma-separated lists and optional `#` prefix).
 pub fn normalize_tags(raw: &[String]) -> Result<Vec<String>> {
     let mut set = std::collections::BTreeSet::new();
@@ -55,15 +61,18 @@ pub fn normalize_tags(raw: &[String]) -> Result<Vec<String>> {
             if clean.is_empty() {
                 anyhow::bail!("Tag must not be empty");
             }
-            if clean.len() > MAX_TAG_CHARS {
-                anyhow::bail!("Tag '{clean}' exceeds maximum length of {MAX_TAG_CHARS} characters");
-            }
             if !clean
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
             {
                 anyhow::bail!(
                     "Invalid tag '{}': use only ASCII letters, digits, '-', '_', or ':'",
+                    crate::ui::sanitize_title(clean)
+                );
+            }
+            if clean.len() > MAX_TAG_CHARS {
+                anyhow::bail!(
+                    "Tag '{}' exceeds maximum length of {MAX_TAG_CHARS} characters",
                     crate::ui::sanitize_title(clean)
                 );
             }
@@ -469,12 +478,7 @@ impl Database {
 
     pub fn open_at(path: &Path) -> Result<Self> {
         fs_util::reject_symlink(path, "open database symlink")?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.exists()
-        {
-            fs_util::create_private_dir_all(parent)?;
-        }
+        fs_util::ensure_parent_dir(path)?;
 
         // Pre-create new DB files atomically with 0600 on Unix.
         #[cfg(unix)]
@@ -544,15 +548,6 @@ impl Database {
     }
 
     pub fn record_summary(
-        &self,
-        record: &NewSummaryRecord<'_>,
-        cache_key: Option<&str>,
-    ) -> Result<()> {
-        self.record_summary_with_opts(record, cache_key, None)
-            .map(|_| ())
-    }
-
-    pub fn record_summary_with_opts(
         &self,
         record: &NewSummaryRecord<'_>,
         cache_key: Option<&str>,
@@ -628,42 +623,19 @@ impl Database {
         })
     }
 
-    pub fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
-        self.get_history_filtered(limit, &[])
-    }
-
     pub fn get_history_filtered(&self, limit: usize, tags: &[String]) -> Result<Vec<HistoryEntry>> {
-        if tags.is_empty() {
-            return self.read_history_desc(limit);
-        }
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let read_txn = self.db.begin_read()?;
-        let Ok(table) = read_txn.open_table(TABLE_HISTORY) else {
-            return Ok(Vec::new());
-        };
-        let mut items = Vec::with_capacity(limit.min(128));
-        for item_res in table.iter()?.rev() {
-            let (_, val) = item_res?;
-            let Ok(item) = serde_json::from_slice::<HistoryEntry>(val.value()) else {
-                continue;
-            };
-            if tags.iter().all(|req| item.tags.iter().any(|t| t == req)) {
-                items.push(item);
-                if items.len() >= limit {
-                    break;
-                }
-            }
-        }
-        Ok(items)
+        self.read_history_desc_where(limit, |item: &HistoryEntry| has_all_tags(&item.tags, tags))
     }
 
     pub fn get_all_library_items(&self) -> Result<Vec<LibraryItem>> {
-        self.read_history_desc(usize::MAX)
+        self.read_history_desc_where(usize::MAX, |_| true)
     }
 
-    fn read_history_desc<T: DeserializeOwned>(&self, limit: usize) -> Result<Vec<T>> {
+    fn read_history_desc_where<T: DeserializeOwned>(
+        &self,
+        limit: usize,
+        mut pred: impl FnMut(&T) -> bool,
+    ) -> Result<Vec<T>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -678,9 +650,11 @@ impl Database {
             let Ok(item) = serde_json::from_slice::<T>(val.value()) else {
                 continue;
             };
-            items.push(item);
-            if items.len() >= limit {
-                break;
+            if pred(&item) {
+                items.push(item);
+                if items.len() >= limit {
+                    break;
+                }
             }
         }
         Ok(items)
@@ -700,7 +674,10 @@ impl Database {
     }
 
     pub fn get_latest_summary(&self) -> Result<Option<LibraryItem>> {
-        Ok(self.read_history_desc(1)?.into_iter().next())
+        Ok(self
+            .read_history_desc_where(1, |_| true)?
+            .into_iter()
+            .next())
     }
 
     pub fn delete_library_item(&self, id: i64) -> Result<()> {
@@ -978,10 +955,6 @@ impl Database {
         Ok(stats)
     }
 
-    pub fn search(&self, query: &str) -> Result<Vec<LibrarySearchResult>> {
-        self.search_filtered(Some(query), &[])
-    }
-
     pub fn search_filtered(
         &self,
         query: Option<&str>,
@@ -1003,70 +976,63 @@ impl Database {
         let mut results = Vec::new();
 
         for item in items {
-            if !tags.is_empty() && !tags.iter().all(|req| item.tags.iter().any(|t| t == req)) {
+            if !has_all_tags(&item.tags, tags) {
                 continue;
             }
-            if query_terms.is_empty() {
-                results.push(LibrarySearchResult {
-                    id: item.id,
-                    target_type: item.target_type.clone(),
-                    title: item.title.clone(),
-                    author: item.author.clone(),
-                    url: item.url.clone(),
-                    snippet: extract_snippet(&item.summary, "", &[]),
-                    created_at: item.created_at.clone(),
-                    tags: item.tags.clone(),
-                    score: None,
-                });
-                continue;
-            }
+            let (snippet, score) = if query_terms.is_empty() {
+                (extract_snippet(&item.summary, "", &[]), None)
+            } else {
+                let mut title_matches = 0usize;
+                let mut tag_matches = 0usize;
+                let mut body_matches = 0usize;
 
-            let mut title_matches = 0usize;
-            let mut tag_matches = 0usize;
-            let mut body_matches = 0usize;
+                for term in &query_terms {
+                    if crate::system::text_util::contains_case_insensitive(&item.title, term)
+                        || item.author.as_deref().is_some_and(|a| {
+                            crate::system::text_util::contains_case_insensitive(a, term)
+                        })
+                    {
+                        title_matches += 1;
+                    }
+                    if item
+                        .tags
+                        .iter()
+                        .any(|t| crate::system::text_util::contains_case_insensitive(t, term))
+                    {
+                        tag_matches += 1;
+                    }
+                    if crate::system::text_util::contains_case_insensitive(&item.summary, term)
+                        || item.url.as_deref().is_some_and(|u| {
+                            crate::system::text_util::contains_case_insensitive(u, term)
+                        })
+                    {
+                        body_matches += 1;
+                    }
+                }
 
-            for term in &query_terms {
-                if crate::system::text_util::contains_case_insensitive(&item.title, term)
-                    || item.author.as_deref().is_some_and(|a| {
-                        crate::system::text_util::contains_case_insensitive(a, term)
-                    })
-                {
-                    title_matches += 1;
+                if title_matches == 0 && tag_matches == 0 && body_matches == 0 {
+                    continue;
                 }
-                if item
-                    .tags
-                    .iter()
-                    .any(|t| crate::system::text_util::contains_case_insensitive(t, term))
-                {
-                    tag_matches += 1;
-                }
-                if crate::system::text_util::contains_case_insensitive(&item.summary, term)
-                    || item.url.as_deref().is_some_and(|u| {
-                        crate::system::text_util::contains_case_insensitive(u, term)
-                    })
-                {
-                    body_matches += 1;
-                }
-            }
-
-            if title_matches > 0 || tag_matches > 0 || body_matches > 0 {
                 let score = (title_matches as f64 * 10.0)
                     + (tag_matches as f64 * 5.0)
                     + (body_matches as f64);
-                let snippet = extract_snippet(&item.summary, trimmed.unwrap_or(""), &query_terms);
+                (
+                    extract_snippet(&item.summary, trimmed.unwrap_or(""), &query_terms),
+                    Some(score),
+                )
+            };
 
-                results.push(LibrarySearchResult {
-                    id: item.id,
-                    target_type: item.target_type.clone(),
-                    title: item.title.clone(),
-                    author: item.author.clone(),
-                    url: item.url.clone(),
-                    snippet,
-                    created_at: item.created_at.clone(),
-                    tags: item.tags.clone(),
-                    score: Some(score),
-                });
-            }
+            results.push(LibrarySearchResult {
+                id: item.id,
+                target_type: item.target_type.clone(),
+                title: item.title.clone(),
+                author: item.author.clone(),
+                url: item.url.clone(),
+                snippet,
+                created_at: item.created_at.clone(),
+                tags: item.tags.clone(),
+                score,
+            });
         }
 
         if !query_terms.is_empty() {
@@ -1645,6 +1611,7 @@ mod tests {
                     ..make_summary("web", "Title", None, Some(url), text)
                 },
                 Some(url),
+                None,
             )
             .unwrap();
         }
@@ -1661,7 +1628,7 @@ mod tests {
                 .summary,
             "Detailed summary"
         );
-        db.record_summary_with_opts(
+        db.record_summary(
             &NewSummaryRecord {
                 style: "concise",
                 model: "m1",
@@ -1710,6 +1677,7 @@ mod tests {
                 )
             },
             None,
+            None,
         )
         .unwrap();
         db.record_summary(
@@ -1728,10 +1696,11 @@ mod tests {
                 )
             },
             None,
+            None,
         )
         .unwrap();
 
-        let history = db.get_history(10).unwrap();
+        let history = db.get_history_filtered(10, &[]).unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].title, "Rust Lang");
         assert_eq!(db.get_latest_summary().unwrap().unwrap().title, "Rust Lang");
@@ -1750,7 +1719,7 @@ mod tests {
         assert_eq!(db.get_all_library_items().unwrap().len(), 1);
 
         db.reset().unwrap();
-        assert!(db.get_history(10).unwrap().is_empty());
+        assert!(db.get_history_filtered(10, &[]).unwrap().is_empty());
         assert_eq!(db.get_stats().unwrap().total_summaries, 0);
     }
 
@@ -1766,6 +1735,7 @@ mod tests {
                 "Summary content 1",
             ),
             None,
+            None,
         )
         .unwrap();
         let tagged_tags = vec!["rust".to_string(), "systems".to_string()];
@@ -1780,6 +1750,7 @@ mod tests {
                     "Summary content 2",
                 )
             },
+            None,
             None,
         )
         .unwrap();
@@ -1835,6 +1806,7 @@ mod tests {
                 "The rust compiler achieves zero-cost abstractions.",
             ),
             None,
+            None,
         )
         .unwrap();
         db.record_summary(
@@ -1846,17 +1818,29 @@ mod tests {
                 "Story of Jean Valjean, rust compiler, and 狐狸 🌟.",
             ),
             None,
+            None,
         )
         .unwrap();
 
-        let hits = db.search("Rust Compiler").unwrap();
+        let hits = db.search_filtered(Some("Rust Compiler"), &[]).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].title, "Rust Compiler Deep Dive");
         assert!(hits[0].score.unwrap() > hits[1].score.unwrap());
-        assert_eq!(db.search("Victor Hugo").unwrap().len(), 1);
-        assert!(db.search("狐狸").unwrap()[0].snippet.contains("狐狸"));
-        assert!(!db.search("MISÉRABLES").unwrap()[0].snippet.is_empty());
-        assert!(db.search("").unwrap().is_empty());
+        assert_eq!(
+            db.search_filtered(Some("Victor Hugo"), &[]).unwrap().len(),
+            1
+        );
+        assert!(
+            db.search_filtered(Some("狐狸"), &[]).unwrap()[0]
+                .snippet
+                .contains("狐狸")
+        );
+        assert!(
+            !db.search_filtered(Some("MISÉRABLES"), &[]).unwrap()[0]
+                .snippet
+                .is_empty()
+        );
+        assert!(db.search_filtered(Some(""), &[]).unwrap().is_empty());
 
         let item = db.get_latest_summary().unwrap().unwrap();
         assert!(item.matches_query("misérables"));
@@ -1867,8 +1851,16 @@ mod tests {
         let norm =
             normalize_tags(&["#Rust, perf".into(), "RUST".into(), "ml:notes_1".into()]).unwrap();
         assert_eq!(norm, vec!["ml:notes_1", "perf", "rust"]);
-        for bad_tag in ["", "   ", "#", "bad tag", "a/b"] {
-            assert!(normalize_tags(&[bad_tag.into()]).is_err(), "{bad_tag}");
+        for bad_tag in [
+            "",
+            "   ",
+            "#",
+            "bad tag",
+            "a/b",
+            &"x".repeat(MAX_TAG_CHARS + 1),
+        ] {
+            let err = normalize_tags(&[bad_tag.into()]).unwrap_err().to_string();
+            assert!(!err.contains('\x1b'), "{bad_tag}");
         }
         let first_id = hits[0].id;
         let merged = db.add_tags_to_item(first_id, &norm).unwrap();
@@ -1927,10 +1919,14 @@ mod tests {
         let db_path = tmp.path().join("reopen.db");
         {
             let db = Database::open_at(&db_path).unwrap();
-            db.record_summary(&make_summary("book", "Reopen", None, None, "Body"), None)
-                .unwrap();
+            db.record_summary(
+                &make_summary("book", "Reopen", None, None, "Body"),
+                None,
+                None,
+            )
+            .unwrap();
         }
         let db = Database::open_at(&db_path).unwrap();
-        assert_eq!(db.get_history(10).unwrap().len(), 1);
+        assert_eq!(db.get_history_filtered(10, &[]).unwrap().len(), 1);
     }
 }
