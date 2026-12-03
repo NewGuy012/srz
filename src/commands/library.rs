@@ -7,17 +7,6 @@ use crate::ui::{Ui, file_url, sanitize_path, sanitize_terminal_text, sanitize_ti
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-fn format_tag_badges(tags: &[String]) -> String {
-    if tags.is_empty() {
-        String::new()
-    } else {
-        tags.iter()
-            .map(|t| format!("#{t}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-}
-
 pub(super) fn handle_history(
     db: &Database,
     limit: usize,
@@ -34,7 +23,7 @@ pub(super) fn handle_history(
         } else {
             Ui::info(&format!(
                 "No summarization history found matching tags: {}",
-                format_tag_badges(tags)
+                render::format_tags(tags)
             ));
         }
         return Ok(());
@@ -43,7 +32,7 @@ pub(super) fn handle_history(
     let filter_note = if tags.is_empty() {
         String::new()
     } else {
-        format!(" [{}]", format_tag_badges(tags))
+        format!(" [{}]", render::format_tags(tags))
     };
     Ui::header(&format!(
         "Summarization History (last {} entries){filter_note}",
@@ -55,7 +44,7 @@ pub(super) fn handle_history(
         let tag_str = if entry.tags.is_empty() {
             String::new()
         } else {
-            format!(" | Tags: {}", format_tag_badges(&entry.tags))
+            format!(" | Tags: {}", render::format_tags(&entry.tags))
         };
         println!(
             "[#{}] {} \"{}\"{}",
@@ -87,24 +76,7 @@ pub(super) fn handle_show(db: &Database, id: i64, args: &Cli, cache: &Cache) -> 
     let item = db
         .get_library_item_by_id(id)?
         .with_context(|| format!("Library entry #{id} not found"))?;
-    let outcome = super::summarize::SummaryOutcome {
-        title: item.meta.title,
-        author: item.meta.author,
-        url: item.meta.url,
-        target_type: item.meta.target_type,
-        summary: item.summary,
-        reasoning: item.reasoning,
-        word_count: item.meta.word_count as usize,
-        streamed_to_stdout: false,
-        prompt_tokens: item.meta.prompt_tokens,
-        completion_tokens: item.meta.completion_tokens,
-        duration_ms: item.meta.duration_ms,
-        tokens_per_second: item.meta.tokens_per_second,
-        cached: true,
-        hint: None,
-        tags: item.meta.tags,
-        cache_key: None,
-    };
+    let outcome = super::summarize::SummaryOutcome::from_library_item(item);
     super::summarize::present_summary_outcome(outcome, args, cache)
 }
 
@@ -219,7 +191,7 @@ pub(super) fn handle_find(
         return print_json(&results);
     }
     let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
-    let tag_badges = format_tag_badges(tags);
+    let tag_badges = render::format_tags(tags);
     let criteria = match (clean_query, tags.is_empty()) {
         (Some(q), true) => format!("\"{}\"", sanitize_title(q)),
         (None, false) => tag_badges.clone(),
@@ -243,7 +215,7 @@ pub(super) fn handle_find(
         let res_tags = if res.tags.is_empty() {
             String::new()
         } else {
-            format!(" | {}", format_tag_badges(&res.tags))
+            format!(" | {}", render::format_tags(&res.tags))
         };
         println!(
             "[#{}] {} \"{}\"{} ({}){res_tags}",

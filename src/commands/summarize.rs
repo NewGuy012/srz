@@ -106,6 +106,27 @@ impl SummaryOutcome {
             cache_key: None,
         }
     }
+
+    pub(super) fn from_library_item(item: crate::db::LibraryItem) -> Self {
+        Self {
+            title: item.meta.title,
+            author: item.meta.author,
+            url: item.meta.url,
+            target_type: item.meta.target_type,
+            summary: item.summary,
+            reasoning: item.reasoning,
+            word_count: item.meta.word_count as usize,
+            streamed_to_stdout: false,
+            prompt_tokens: item.meta.prompt_tokens,
+            completion_tokens: item.meta.completion_tokens,
+            duration_ms: item.meta.duration_ms,
+            tokens_per_second: item.meta.tokens_per_second,
+            cached: true,
+            hint: None,
+            tags: item.meta.tags,
+            cache_key: None,
+        }
+    }
 }
 
 async fn fetch_or_cache_page_with<F>(
@@ -271,7 +292,7 @@ pub(super) async fn handle_file(
     let mode = args.stream_mode(&title);
     let prompt_opts = args.prompt_options();
     let output = llm
-        .summarize_document_counted(
+        .summarize_document(
             &title,
             Some(&canonical_str),
             &doc.content,
@@ -336,7 +357,7 @@ pub(super) async fn handle_stdin(
     let mode = args.stream_mode(&title);
     let prompt_opts = args.prompt_options();
     let output = llm
-        .summarize_document_counted(&title, Some("stdin"), &content, &prompt_opts, mode)
+        .summarize_document(&title, Some("stdin"), &content, &prompt_opts, mode)
         .await?;
 
     Ok(SummaryOutcome::from_llm(
@@ -361,7 +382,7 @@ pub(super) async fn summarize_fetched_web_page(
     let mode = args.stream_mode(&title_display);
     let prompt_opts = args.prompt_options();
     let output = llm
-        .summarize_document_counted(
+        .summarize_document(
             page.title.as_deref().unwrap_or("Untitled Webpage"),
             Some(url),
             &page.content,

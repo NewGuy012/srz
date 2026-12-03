@@ -252,7 +252,7 @@ pub(crate) fn format_author_by(author: Option<&str>) -> String {
 }
 
 // (target_type, icon, badge, filter_plural)
-const TARGET_TYPES: &[(&str, &str, &str, &str)] = &[
+pub(crate) const TARGET_TYPES: &[(&str, &str, &str, &str)] = &[
     ("book", "📚", "📚 Book", "Books"),
     ("web", "🌐", "🌐 Web", "Web"),
     ("youtube", "📺", "📺 Video", "Videos"),
@@ -260,6 +260,13 @@ const TARGET_TYPES: &[(&str, &str, &str, &str)] = &[
     ("file", "📄", "📄 File", "Files"),
     ("stdin", "⌨️", "⌨️ Stdin", "Stdin"),
 ];
+
+pub(crate) fn format_tags(tags: &[String]) -> String {
+    tags.iter()
+        .map(|t| format!("#{}", super::sanitize_title(t)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub(crate) fn target_icon(target_type: &str) -> &'static str {
     TARGET_TYPES
@@ -324,7 +331,7 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
                 entry.author.as_deref().unwrap_or(""),
                 entry.model,
                 entry.target_type,
-                entry.tags.join(" ")
+                format_tags(&entry.tags)
             );
 
             let _ = write!(
@@ -426,7 +433,7 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
     </div>
 
     <div class="controls">
-      <input type="text" id="search" class="search-box" placeholder="Search summaries by title, author, or model...">
+      <input type="text" id="search" class="search-box" placeholder="Search summaries by title, author, model, or #tag...">
 {filter_buttons}    </div>
 
     <div id="entries-list">

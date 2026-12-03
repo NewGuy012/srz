@@ -6,8 +6,20 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub const SECS_PER_DAY: u64 = 86_400;
+pub(crate) const MAX_ASK_SOURCES: usize = 10;
 const DEFAULT_NEWS_LIMIT: usize = 5;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn sorted_keys<V>(map: &HashMap<String, V>) -> Vec<&str> {
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn lookup_ci<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<(&'a String, &'a V)> {
+    map.get_key_value(key)
+        .or_else(|| map.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+}
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,7 +41,7 @@ impl SummaryStyle {
         }
     }
 
-    pub fn from_str_name(s: &str) -> Option<Self> {
+    fn from_str_name(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("concise") {
             Some(Self::Concise)
@@ -51,7 +63,7 @@ impl SummaryStyle {
         }
     }
 
-    pub fn prompt_guidance(&self) -> &'static str {
+    fn prompt_guidance(&self) -> &'static str {
         match self {
             Self::Concise => {
                 "Provide a concise, high-level summary capturing the core message in 2-3 brief paragraphs."
@@ -96,13 +108,7 @@ impl ResolvedStyle {
 
     pub fn resolve(raw_name: &str, custom_styles: &HashMap<String, StyleConfig>) -> Result<Self> {
         let name = validate_inline_option("--style", raw_name, 64)?;
-        let custom = custom_styles.get_key_value(name).or_else(|| {
-            custom_styles
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        });
-
-        if let Some((matched_name, cfg)) = custom {
+        if let Some((matched_name, cfg)) = lookup_ci(custom_styles, name) {
             let prompt = cfg.prompt.trim();
             if prompt.is_empty() {
                 anyhow::bail!(
@@ -138,11 +144,9 @@ impl ResolvedStyle {
                 "Unknown summary style '{safe_name}'. Built-in styles: concise, bullets, detailed"
             );
         }
-        let mut custom_names: Vec<&str> = custom_styles.keys().map(String::as_str).collect();
-        custom_names.sort_unstable();
         anyhow::bail!(
             "Unknown summary style '{safe_name}'. Built-in styles: concise, bullets, detailed (custom: {})",
-            custom_names.join(", ")
+            sorted_keys(custom_styles).join(", ")
         );
     }
 }
@@ -676,7 +680,10 @@ pub enum ResolvedAction<'a> {
 fn validate_http_url<'a>(label: &str, url: &'a str) -> Result<&'a str> {
     let trimmed = url.trim();
     if !crate::system::text_util::is_http_url(trimmed) {
-        anyhow::bail!("{label} requires an http:// or https:// URL (got '{trimmed}')");
+        anyhow::bail!(
+            "{label} requires an http:// or https:// URL (got '{}')",
+            crate::ui::sanitize_title(trimmed)
+        );
     }
     Ok(trimmed)
 }
@@ -711,13 +718,30 @@ fn validate_inline_option<'a>(label: &str, value: &'a str, max_chars: usize) -> 
     Ok(trimmed)
 }
 
+fn validate_news_limit(limit: Option<usize>) -> Result<usize> {
+    let resolved = limit.unwrap_or(DEFAULT_NEWS_LIMIT);
+    let max_limit = crate::sources::news::MAX_NEWS_LIMIT;
+    if resolved == 0 || resolved > max_limit {
+        anyhow::bail!("--limit must be between 1 and {max_limit}");
+    }
+    Ok(resolved)
+}
+
+fn normalize_news_source(src: &str) -> String {
+    if crate::sources::news::GoogleNewsClient::is_direct_feed(src) {
+        src.to_string()
+    } else {
+        clean_news_query(src)
+    }
+}
+
 fn trim_non_empty(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl Cli {
     /// Returns the resolved style (`config.styles` or built-in preset).
-    pub fn resolved_style(&self) -> ResolvedStyle {
+    fn resolved_style(&self) -> ResolvedStyle {
         self.resolved_style.clone().unwrap_or_else(|| {
             ResolvedStyle::resolve(&self.style, &HashMap::new())
                 .unwrap_or_else(|_| ResolvedStyle::from_builtin(SummaryStyle::Concise))
@@ -832,8 +856,8 @@ impl Cli {
                 if author.is_some() && book.is_none() {
                     anyhow::bail!("--author can only be used with --book");
                 }
-                if *sources == 0 || *sources > 10 {
-                    anyhow::bail!("--sources must be between 1 and 10");
+                if *sources == 0 || *sources > MAX_ASK_SOURCES {
+                    anyhow::bail!("--sources must be between 1 and {MAX_ASK_SOURCES}");
                 }
                 let norm_tags = crate::db::normalize_tags(tags)?;
                 if !norm_tags.is_empty() && (web.is_some() || document.is_some() || book.is_some())
@@ -898,17 +922,13 @@ impl Cli {
                 limit,
                 tags,
             } => {
-                let max_limit = crate::sources::news::MAX_NEWS_LIMIT;
                 let max_bundle = crate::sources::news::MAX_BUNDLE_SOURCES;
                 let norm_tags = crate::db::normalize_tags(tags)?;
                 if topic.is_some() && opml.is_some() {
                     anyhow::bail!("Cannot combine a news topic/bundle with `--opml`");
                 }
                 if let Some(opml_path) = opml {
-                    let resolved_limit = limit.unwrap_or(DEFAULT_NEWS_LIMIT);
-                    if resolved_limit == 0 || resolved_limit > max_limit {
-                        anyhow::bail!("--limit must be between 1 and {max_limit}");
-                    }
+                    let resolved_limit = validate_news_limit(*limit)?;
                     let path = validate_doc_path(
                         "--opml",
                         "`srz news <FEED_URL>`",
@@ -928,27 +948,17 @@ impl Cli {
                 let trimmed = validate_non_empty("News topic, feed URL, or @bundle", raw_topic)?;
                 if let Some(raw_bundle) = trimmed.strip_prefix('@') {
                     let bundle_name = validate_inline_option("@bundle", raw_bundle, 64)?;
-                    let (matched_name, bundle) = self
-                        .configured_feeds
-                        .get_key_value(bundle_name)
-                        .or_else(|| {
-                            self.configured_feeds
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(bundle_name))
-                        })
-                        .ok_or_else(|| {
+                    let (matched_name, bundle) =
+                        lookup_ci(&self.configured_feeds, bundle_name).ok_or_else(|| {
                             let safe = crate::ui::sanitize_title(bundle_name);
                             if self.configured_feeds.is_empty() {
                                 anyhow::anyhow!(
                                     "Unknown feed bundle '@{safe}'. Define bundles under `[feeds.<name>]` in config.toml."
                                 )
                             } else {
-                                let mut names: Vec<&str> =
-                                    self.configured_feeds.keys().map(String::as_str).collect();
-                                names.sort_unstable();
                                 anyhow::anyhow!(
                                     "Unknown feed bundle '@{safe}'. Configured bundles: {}",
-                                    names.join(", ")
+                                    sorted_keys(&self.configured_feeds).join(", ")
                                 )
                             }
                         })?;
@@ -964,42 +974,23 @@ impl Cli {
                     let mut cleaned_sources = Vec::with_capacity(bundle.sources.len());
                     for src in &bundle.sources {
                         let s = validate_non_empty("Feed bundle source", src)?;
-                        if crate::sources::news::GoogleNewsClient::is_direct_feed(s) {
-                            cleaned_sources.push(s.to_string());
-                        } else {
-                            cleaned_sources.push(clean_news_query(s));
-                        }
+                        cleaned_sources.push(normalize_news_source(s));
                     }
-                    let resolved_limit = limit.or(bundle.limit).unwrap_or(DEFAULT_NEWS_LIMIT);
-                    if resolved_limit == 0 || resolved_limit > max_limit {
-                        anyhow::bail!("--limit must be between 1 and {max_limit}");
-                    }
-                    let resolved_tf = timeframe.or(bundle.timeframe).unwrap_or_default();
                     return Ok(ResolvedAction::News {
                         target: NewsTarget::Bundle {
                             name: matched_name.clone(),
                             sources: cleaned_sources,
                         },
-                        timeframe: resolved_tf,
-                        limit: resolved_limit,
+                        timeframe: timeframe.or(bundle.timeframe).unwrap_or_default(),
+                        limit: validate_news_limit(limit.or(bundle.limit))?,
                         tags: norm_tags,
                     });
                 }
 
-                let resolved_limit = limit.unwrap_or(DEFAULT_NEWS_LIMIT);
-                if resolved_limit == 0 || resolved_limit > max_limit {
-                    anyhow::bail!("--limit must be between 1 and {max_limit}");
-                }
-                let clean_topic = if crate::sources::news::GoogleNewsClient::is_direct_feed(trimmed)
-                {
-                    trimmed.to_string()
-                } else {
-                    clean_news_query(trimmed)
-                };
                 Ok(ResolvedAction::News {
-                    target: NewsTarget::TopicOrFeed(clean_topic),
+                    target: NewsTarget::TopicOrFeed(normalize_news_source(trimmed)),
                     timeframe: timeframe.unwrap_or_default(),
-                    limit: resolved_limit,
+                    limit: validate_news_limit(*limit)?,
                     tags: norm_tags,
                 })
             }
@@ -1025,7 +1016,7 @@ impl Cli {
             Some(name) => Some(config.profiles.get(name).ok_or_else(|| {
                 anyhow::anyhow!(
                     "Unknown configuration profile '{}' (not found in config.toml)",
-                    name
+                    crate::ui::sanitize_title(name)
                 )
             })?),
             None => None,
@@ -1517,6 +1508,19 @@ mod tests {
             )
             .is_err()
         );
+        let missing_profile = apply(
+            &["srz", "book", "Dune", "--profile", "evil\x1b[31m"],
+            &cfg,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!missing_profile.contains('\x1b'));
+        let bad_url_err = Cli::parse_from(["srz", "web", "bad\x1b[31murl"])
+            .resolve_action()
+            .unwrap_err()
+            .to_string();
+        assert!(!bad_url_err.contains('\x1b'));
 
         for invalid in [
             &["srz", "book", "Dune", "--model", "   "][..],

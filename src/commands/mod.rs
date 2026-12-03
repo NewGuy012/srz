@@ -228,28 +228,28 @@ fn handle_config(
             if let Some(profile_name) = &args.profile {
                 println!("active_profile = {:?}", profile_name);
             }
-            if !config.profiles.is_empty() {
-                println!("\n# Configured profiles in config.toml:");
-                let mut names: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
-                names.sort_unstable();
-                for name in names {
-                    println!("- {}", crate::ui::sanitize_title(name));
-                }
-            }
-            if !config.styles.is_empty() {
-                println!("\n# Configured custom styles in config.toml:");
-                let mut names: Vec<&str> = config.styles.keys().map(String::as_str).collect();
-                names.sort_unstable();
-                for name in names {
-                    println!("- {}", crate::ui::sanitize_title(name));
-                }
-            }
-            if !config.feeds.is_empty() {
-                println!("\n# Configured feed bundles in config.toml:");
-                let mut names: Vec<&str> = config.feeds.keys().map(String::as_str).collect();
-                names.sort_unstable();
-                for name in names {
-                    println!("- @{}", crate::ui::sanitize_title(name));
+            for (heading, prefix, names) in [
+                (
+                    "Configured profiles in config.toml",
+                    "",
+                    crate::config::sorted_keys(&config.profiles),
+                ),
+                (
+                    "Configured custom styles in config.toml",
+                    "",
+                    crate::config::sorted_keys(&config.styles),
+                ),
+                (
+                    "Configured feed bundles in config.toml",
+                    "@",
+                    crate::config::sorted_keys(&config.feeds),
+                ),
+            ] {
+                if !names.is_empty() {
+                    println!("\n# {heading}:");
+                    for name in names {
+                        println!("- {prefix}{}", crate::ui::sanitize_title(name));
+                    }
                 }
             }
         }

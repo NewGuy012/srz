@@ -156,7 +156,7 @@ impl ProgressBar {
     }
 }
 
-pub(super) fn char_display_width(c: char) -> usize {
+fn char_display_width(c: char) -> usize {
     if c == '\t' {
         return 2;
     }
@@ -260,7 +260,7 @@ impl Ui {
         VERBOSE.store(verbose, Ordering::Relaxed);
     }
 
-    pub(crate) fn is_verbose() -> bool {
+    fn is_verbose() -> bool {
         VERBOSE.load(Ordering::Relaxed)
     }
 

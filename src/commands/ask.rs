@@ -8,7 +8,7 @@ use crate::db::Database;
 use crate::engine::compressor::{select_multi_source_context_bm25, select_relevant_context_bm25};
 use crate::engine::llm::{LlmClient, RequestMessage, StreamMode};
 use crate::engine::prompts::format_untrusted_section;
-use crate::render::target_icon;
+use crate::render::{format_tags, target_icon};
 use crate::scraper::WebScraper;
 use crate::system::text_util::is_http_url;
 use crate::ui::{
@@ -59,6 +59,28 @@ fn lookup_cached_page_offline(
     }
 }
 
+async fn resolve_library_item(
+    item: crate::db::LibraryItem,
+    scraper: &WebScraper,
+    cache: &Cache,
+) -> (String, AskCorpus, String, Option<String>) {
+    let (title, content) = resolve_cached_page_or_fetch(
+        scraper,
+        cache,
+        &item.meta.target_type,
+        item.meta.url.as_deref(),
+        item.meta.title,
+        item.summary,
+    )
+    .await;
+    (
+        title,
+        AskCorpus::Single(content),
+        item.meta.target_type,
+        item.meta.url,
+    )
+}
+
 async fn resolve_cached_page_or_fetch(
     scraper: &WebScraper,
     cache: &Cache,
@@ -90,16 +112,10 @@ async fn resolve_cached_page_or_fetch(
 }
 
 fn format_library_scope_title(query: Option<&str>, tags: &[String]) -> String {
-    match (query, tags.is_empty()) {
+    match (query.map(sanitize_title), tags.is_empty()) {
         (Some(q), true) => format!("Library search: {q}"),
-        (None, false) => {
-            let tag_list: Vec<String> = tags.iter().map(|t| format!("#{t}")).collect();
-            format!("Library tags: {}", tag_list.join(" "))
-        }
-        (Some(q), false) => {
-            let tag_list: Vec<String> = tags.iter().map(|t| format!("#{t}")).collect();
-            format!("Library search: {q} ({})", tag_list.join(" "))
-        }
+        (None, false) => format!("Library tags: {}", format_tags(tags)),
+        (Some(q), false) => format!("Library search: {q} ({})", format_tags(tags)),
         (None, true) => "Library".to_string(),
     }
 }
@@ -109,6 +125,7 @@ fn parse_library_ids_url(url: &str) -> Option<Vec<i64>> {
     let ids: Vec<i64> = raw
         .split(',')
         .filter_map(|s| s.trim().parse::<i64>().ok().filter(|&id| id > 0))
+        .take(crate::config::MAX_ASK_SOURCES)
         .collect();
     (!ids.is_empty()).then_some(ids)
 }
@@ -231,21 +248,7 @@ async fn resolve_document_context(
                     item.meta.id,
                     sanitize_title(&item.meta.title)
                 ));
-                let (title, content) = resolve_cached_page_or_fetch(
-                    scraper,
-                    cache,
-                    &item.meta.target_type,
-                    item.meta.url.as_deref(),
-                    item.meta.title,
-                    item.summary,
-                )
-                .await;
-                return Ok((
-                    title,
-                    AskCorpus::Single(content),
-                    item.meta.target_type,
-                    item.meta.url,
-                ));
+                return Ok(resolve_library_item(item, scraper, cache).await);
             }
 
             let sources = load_multi_library_corpus(db, cache, &selected_ids)?;
@@ -290,21 +293,7 @@ async fn resolve_document_context(
                 }
                 _ => unreachable!(),
             };
-            let (title, content) = resolve_cached_page_or_fetch(
-                scraper,
-                cache,
-                &item.meta.target_type,
-                item.meta.url.as_deref(),
-                item.meta.title,
-                item.summary,
-            )
-            .await;
-            Ok((
-                title,
-                AskCorpus::Single(content),
-                item.meta.target_type,
-                item.meta.url,
-            ))
+            Ok(resolve_library_item(item, scraper, cache).await)
         }
     }
 }
@@ -835,11 +824,10 @@ async fn ask_turn(
                 None,
             )?;
         } else {
-            let safe_content = sanitize_terminal_text(&output.content);
             let text = if ctx.args.plain || !Ui::use_stdout_color() {
-                safe_content
+                sanitize_terminal_text(&output.content)
             } else {
-                Cow::Owned(render_markdown(safe_content.as_ref()))
+                Cow::Owned(render_markdown(&output.content))
             };
             let body = crate::ui::wrap_for_terminal(text, crate::ui::terminal_width());
             println!("{body}\n");
@@ -1202,6 +1190,12 @@ mod tests {
             assert_eq!(multi_res.3.as_deref(), Some(expected_url.as_str()));
             let parsed_ids = parse_library_ids_url(&expected_url).unwrap();
             assert_eq!(parsed_ids, vec![id_b, id_a]);
+            assert_eq!(
+                parse_library_ids_url("srz://library?ids=1,2,3,4,5,6,7,8,9,10,11,12")
+                    .unwrap()
+                    .len(),
+                crate::config::MAX_ASK_SOURCES
+            );
             let reloaded = load_multi_library_corpus(&db, &cache, &parsed_ids).unwrap();
             assert_eq!(reloaded.len(), 2);
             assert!(reloaded[0].2.contains("Unpin bounds"));

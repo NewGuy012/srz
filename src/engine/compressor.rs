@@ -359,13 +359,13 @@ pub(crate) fn select_multi_source_context_bm25(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     // Reserve one top-scoring chunk per source first (ordered by source max relevance) so one verbose doc cannot crowd out others.
-    let mut best_per_src: Vec<(usize, usize, f64)> = Vec::new();
+    let mut best_per_src: Vec<usize> = Vec::new();
     let mut seen_src = vec![false; sources.len()];
-    for &(chunk_idx, score) in &ranked {
+    for &(chunk_idx, _) in &ranked {
         let src_idx = all_chunks[chunk_idx].0;
         if !seen_src[src_idx] {
             seen_src[src_idx] = true;
-            best_per_src.push((chunk_idx, src_idx, score));
+            best_per_src.push(chunk_idx);
         }
     }
 
@@ -375,13 +375,12 @@ pub(crate) fn select_multi_source_context_bm25(
     let mut selected_order = Vec::with_capacity(n_docs);
     let mut token_sum = 0usize;
 
-    let try_select = |chunk_idx: usize,
-                      selected: &mut [bool],
-                      src_selected: &mut [bool],
-                      selected_order: &mut Vec<usize>,
-                      token_sum: &mut usize| {
+    for chunk_idx in best_per_src
+        .into_iter()
+        .chain(ranked.iter().map(|&(idx, _)| idx))
+    {
         if selected[chunk_idx] {
-            return;
+            continue;
         }
         let (src_idx, _, _, chunk_toks) = all_chunks[chunk_idx];
         let hdr_cost = if src_selected[src_idx] {
@@ -394,27 +393,8 @@ pub(crate) fn select_multi_source_context_bm25(
             selected[chunk_idx] = true;
             src_selected[src_idx] = true;
             selected_order.push(chunk_idx);
-            *token_sum = token_sum.saturating_add(cost);
+            token_sum = token_sum.saturating_add(cost);
         }
-    };
-
-    for (chunk_idx, _, _) in best_per_src {
-        try_select(
-            chunk_idx,
-            &mut selected,
-            &mut src_selected,
-            &mut selected_order,
-            &mut token_sum,
-        );
-    }
-    for &(chunk_idx, _) in &ranked {
-        try_select(
-            chunk_idx,
-            &mut selected,
-            &mut src_selected,
-            &mut selected_order,
-            &mut token_sum,
-        );
     }
 
     if selected_order.is_empty()

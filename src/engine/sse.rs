@@ -508,7 +508,7 @@ impl SseStreamState {
         false
     }
 
-    pub(crate) fn finish_thinking_ui(
+    fn finish_thinking_ui(
         &mut self,
         pb: &crate::ui::ProgressBar,
         spinner_label: &str,
@@ -652,10 +652,7 @@ fn extract_reasoning_step(reasoning: &str) -> Option<String> {
         })
 }
 
-pub(crate) fn compute_tokens_per_second(
-    completion_tokens: Option<u32>,
-    elapsed: Duration,
-) -> Option<f64> {
+fn compute_tokens_per_second(completion_tokens: Option<u32>, elapsed: Duration) -> Option<f64> {
     completion_tokens.and_then(|c| {
         let s = elapsed.as_secs_f64();
         if s > 0.05 { Some(c as f64 / s) } else { None }

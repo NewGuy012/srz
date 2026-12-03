@@ -36,52 +36,27 @@ struct PreviewCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum TargetFilter {
-    #[default]
-    All,
-    Web,
-    Youtube,
-    File,
-    Book,
-    News,
-    Stdin,
-}
+struct TargetFilter(usize);
 
 impl TargetFilter {
-    const fn next(self) -> Self {
-        match self {
-            Self::All => Self::Web,
-            Self::Web => Self::Youtube,
-            Self::Youtube => Self::File,
-            Self::File => Self::Book,
-            Self::Book => Self::News,
-            Self::News => Self::Stdin,
-            Self::Stdin => Self::All,
-        }
+    const ALL: Self = Self(0);
+
+    fn next(self) -> Self {
+        Self((self.0 + 1) % (render::TARGET_TYPES.len() + 1))
     }
 
-    const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Web => "Web",
-            Self::Youtube => "YouTube",
-            Self::File => "Files",
-            Self::Book => "Books",
-            Self::News => "News",
-            Self::Stdin => "Stdin",
-        }
+    fn label(self) -> &'static str {
+        self.0
+            .checked_sub(1)
+            .and_then(|i| render::TARGET_TYPES.get(i))
+            .map_or("All", |&(_, _, _, plural)| plural)
     }
 
     fn matches(self, target_type: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Web => target_type == "web",
-            Self::Youtube => target_type == "youtube",
-            Self::File => target_type == "file",
-            Self::Book => target_type == "book",
-            Self::News => target_type == "news",
-            Self::Stdin => target_type == "stdin",
-        }
+        self.0
+            .checked_sub(1)
+            .and_then(|i| render::TARGET_TYPES.get(i))
+            .is_none_or(|&(key, ..)| target_type == key)
     }
 }
 
@@ -130,7 +105,7 @@ impl AppState {
             list_offset: 0,
             scroll_offset: 0,
             filter_query: String::new(),
-            target_filter: TargetFilter::All,
+            target_filter: TargetFilter::ALL,
             is_filtering: false,
             focus: FocusPane::List,
             status_message: None,
@@ -313,8 +288,8 @@ fn handle_key_event(
                 state.filter_query.clear();
                 state.apply_filter();
                 state.set_status("Filter cleared");
-            } else if state.target_filter != TargetFilter::All {
-                state.target_filter = TargetFilter::All;
+            } else if state.target_filter != TargetFilter::ALL {
+                state.target_filter = TargetFilter::ALL;
                 state.apply_filter();
                 state.set_status("Filter: All");
             } else {
@@ -652,8 +627,7 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
             let tag_suffix = if item.tags.is_empty() {
                 String::new()
             } else {
-                let joined: Vec<String> = item.tags.iter().map(|t| format!("#{t}")).collect();
-                format!(" \x1b[35m{}", joined.join(" "))
+                format!(" \x1b[35m{}", render::format_tags(&item.tags))
             };
             list_owned.push((
                 format!(
@@ -670,7 +644,7 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
     } else {
         DARK
     };
-    let list_title = if state.target_filter == TargetFilter::All {
+    let list_title = if state.target_filter == TargetFilter::ALL {
         " Summaries ".to_string()
     } else {
         format!(" Summaries [{}] ", state.target_filter.label())
@@ -700,8 +674,10 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
         let tags_line = if item.tags.is_empty() {
             String::new()
         } else {
-            let joined: Vec<String> = item.tags.iter().map(|t| format!("#{t}")).collect();
-            format!("  \x1b[36mTags: \x1b[35m{}", joined.join(" "))
+            format!(
+                "  \x1b[36mTags: \x1b[35m{}",
+                render::format_tags(&item.tags)
+            )
         };
         let meta_owned = [
             format!("\x1b[36mTitle:     \x1b[1;97m{}\x1b[0m", item.title),
@@ -885,10 +861,13 @@ mod tests {
         state.filter_query.clear();
         state.apply_filter();
         handle_key_event(KeyEvent::from(KeyCode::Char('f')), &mut state, |_| true);
-        assert_eq!(state.target_filter, TargetFilter::Web);
+        assert_eq!(state.target_filter.label(), "Books");
+        assert_eq!(state.filtered_indices.len(), 1);
+        handle_key_event(KeyEvent::from(KeyCode::Char('f')), &mut state, |_| true);
+        assert_eq!(state.target_filter.label(), "Web");
         assert_eq!(state.filtered_indices.len(), 1);
         handle_key_event(KeyEvent::from(KeyCode::Esc), &mut state, |_| true);
-        assert_eq!(state.target_filter, TargetFilter::All);
+        assert_eq!(state.target_filter, TargetFilter::ALL);
         assert_eq!(state.filtered_indices.len(), 2);
         state.filter_query = "missing".into();
         state.apply_filter();

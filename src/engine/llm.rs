@@ -801,7 +801,7 @@ impl LlmClient {
         ))
     }
 
-    pub async fn complete_streaming(
+    async fn complete_streaming(
         &self,
         system_prompt: &str,
         user_prompt: &str,
@@ -899,7 +899,7 @@ impl LlmClient {
         )
     }
 
-    pub async fn summarize_document_counted(
+    pub async fn summarize_document(
         &self,
         title: &str,
         source_label: Option<&str>,
