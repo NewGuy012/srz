@@ -192,10 +192,10 @@ pub(super) async fn send_checked(
 /// Reads response body bytes up to `max_bytes`, failing if content length or streamed bytes exceed `max_bytes`.
 fn maybe_gunzip(bytes: Vec<u8>, is_gzip: bool, max_bytes: usize) -> Result<Vec<u8>> {
     use std::io::Read;
-    if !is_gzip {
+    if !is_gzip || bytes.is_empty() {
         return Ok(bytes);
     }
-    let decoder = flate2::read::GzDecoder::new(bytes.as_slice());
+    let decoder = flate2::read::MultiGzDecoder::new(bytes.as_slice());
     let mut out = Vec::new();
     decoder
         .take((max_bytes as u64).saturating_add(1))
@@ -1108,6 +1108,10 @@ mod tests {
         enc.write_all(&vec![b'a'; 1024]).unwrap();
         let gz = enc.finish().unwrap();
         assert_eq!(maybe_gunzip(gz.clone(), true, 1024).unwrap().len(), 1024);
-        assert!(maybe_gunzip(gz, true, 512).is_err());
+        assert!(maybe_gunzip(gz.clone(), true, 512).is_err());
+        let mut multi = gz.clone();
+        multi.extend_from_slice(&gz);
+        assert_eq!(maybe_gunzip(multi, true, 2048).unwrap().len(), 2048);
+        assert!(maybe_gunzip(Vec::new(), true, 1024).unwrap().is_empty());
     }
 }

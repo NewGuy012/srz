@@ -100,10 +100,12 @@ impl GoogleNewsClient {
         let base64_id = extract_article_id(google_url)?;
 
         // Must use /rss/articles/ because /articles/ triggers Google HTTP 429 protection.
-        let page_url = format!("https://news.google.com/rss/articles/{base64_id}");
+        // Include locale params directly to avoid an extra 302 redirect round-trip.
+        let page_url =
+            format!("https://news.google.com/rss/articles/{base64_id}?hl=en-US&gl=US&ceid=US:en");
         let html = crate::scraper::fetch_text_limited(
-            self.client.get(&page_url).timeout(Duration::from_secs(4)),
-            256 * 1024,
+            self.client.get(&page_url).timeout(Duration::from_secs(6)),
+            crate::scraper::MAX_SCRAPE_BYTES,
             "Google News article page",
         )
         .await
@@ -560,7 +562,7 @@ fn snippet_digest_source(item: &NewsArticleItem, min_words: usize) -> Option<New
 fn extract_gnews_sig_ts(html: &str) -> Option<(String, i64)> {
     let mut sig = None;
     let mut ts = None;
-    let mut scanner = XmlScanner::new(html);
+    let mut scanner = XmlScanner::new(html).skip_boilerplate(false);
     while let Some(ev) = scanner.next_event() {
         if let XmlEvent::Start { attrs, .. } = ev {
             if sig.is_none()
@@ -1061,7 +1063,7 @@ mod tests {
             assert_eq!(decode_google_news_url(bad), None, "should reject {bad}");
         }
 
-        let sig_html = r#"<div data-n-a-sg="ABC123xyz" data-n-a-ts="1714200000"></div>"#;
+        let sig_html = r#"<head><script>if (a<b && s==="can't") { var x = '<div data-n-a-sg="fake">'; }</script></head><body><div data-n-a-sg="ABC123xyz" data-n-a-ts="1714200000"></div></body>"#;
         assert_eq!(
             extract_gnews_sig_ts(sig_html),
             Some(("ABC123xyz".to_string(), 1714200000))
