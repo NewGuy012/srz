@@ -39,6 +39,43 @@ impl CacheTable {
     }
 }
 
+pub const MAX_TAGS_PER_ITEM: usize = 16;
+pub const MAX_TAG_CHARS: usize = 48;
+
+/// Normalizes and validates user-provided `--tag` values (supports comma-separated lists and optional `#` prefix).
+pub fn normalize_tags(raw: &[String]) -> Result<Vec<String>> {
+    let mut set = std::collections::BTreeSet::new();
+    for entry in raw {
+        let trimmed_entry = entry.trim();
+        if trimmed_entry.is_empty() {
+            anyhow::bail!("Tag must not be empty");
+        }
+        for part in trimmed_entry.split(',') {
+            let clean = part.trim().trim_start_matches('#');
+            if clean.is_empty() {
+                anyhow::bail!("Tag must not be empty");
+            }
+            if clean.len() > MAX_TAG_CHARS {
+                anyhow::bail!("Tag '{clean}' exceeds maximum length of {MAX_TAG_CHARS} characters");
+            }
+            if !clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+            {
+                anyhow::bail!(
+                    "Invalid tag '{}': use only ASCII letters, digits, '-', '_', or ':'",
+                    crate::ui::sanitize_title(clean)
+                );
+            }
+            set.insert(clean.to_ascii_lowercase());
+            if set.len() > MAX_TAGS_PER_ITEM {
+                anyhow::bail!("Cannot attach more than {MAX_TAGS_PER_ITEM} tags to one summary");
+            }
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
 pub struct NewSummaryRecord<'a> {
     pub target_type: &'a str,
     pub title: &'a str,
@@ -53,6 +90,7 @@ pub struct NewSummaryRecord<'a> {
     pub tokens_per_second: Option<f64>,
     pub summary: &'a str,
     pub reasoning: Option<&'a str>,
+    pub tags: &'a [String],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +108,8 @@ pub struct HistoryEntry {
     pub duration_ms: u64,
     pub tokens_per_second: Option<f64>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,10 +142,15 @@ impl LibraryItem {
             return true;
         }
         let has = |field: &str| crate::system::text_util::contains_case_insensitive(field, q);
+        let q_tag = q.strip_prefix('#').unwrap_or(q);
         has(&self.title)
             || has(&self.target_type)
             || self.author.as_deref().is_some_and(has)
             || self.url.as_deref().is_some_and(has)
+            || self
+                .tags
+                .iter()
+                .any(|t| crate::system::text_util::contains_case_insensitive(t, q_tag))
             || has(&self.summary)
     }
 }
@@ -119,6 +164,8 @@ pub struct LibrarySearchResult {
     pub url: Option<String>,
     pub snippet: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
 }
@@ -528,6 +575,7 @@ impl Database {
                     duration_ms: record.duration_ms,
                     tokens_per_second: record.tokens_per_second,
                     created_at: format_iso_from_timestamp(now_unix_secs()),
+                    tags: record.tags.to_vec(),
                 },
                 summary: record.summary.to_string(),
                 reasoning: record.reasoning.map(str::to_string),
@@ -552,8 +600,63 @@ impl Database {
         })
     }
 
+    pub fn add_tags_to_item(&self, id: i64, new_tags: &[String]) -> Result<Vec<String>> {
+        if id <= 0 || new_tags.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write_txn(|write_txn| {
+            let mut table = write_txn.open_table(TABLE_HISTORY)?;
+            let Some(val) = table.get(id as u64)? else {
+                return Ok(Vec::new());
+            };
+            let mut item: LibraryItem = serde_json::from_slice(val.value())?;
+            drop(val);
+
+            let mut merged: std::collections::BTreeSet<String> =
+                item.meta.tags.iter().cloned().collect();
+            merged.extend(new_tags.iter().cloned());
+            if merged.len() > MAX_TAGS_PER_ITEM {
+                anyhow::bail!("Cannot attach more than {MAX_TAGS_PER_ITEM} tags to one summary");
+            }
+            let next_tags: Vec<String> = merged.into_iter().collect();
+            if next_tags != item.meta.tags {
+                item.meta.tags = next_tags;
+                let bytes = serde_json::to_vec(&item)?;
+                table.insert(id as u64, bytes.as_slice())?;
+            }
+            Ok(item.meta.tags)
+        })
+    }
+
     pub fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
-        self.read_history_desc(limit)
+        self.get_history_filtered(limit, &[])
+    }
+
+    pub fn get_history_filtered(&self, limit: usize, tags: &[String]) -> Result<Vec<HistoryEntry>> {
+        if tags.is_empty() {
+            return self.read_history_desc(limit);
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let read_txn = self.db.begin_read()?;
+        let Ok(table) = read_txn.open_table(TABLE_HISTORY) else {
+            return Ok(Vec::new());
+        };
+        let mut items = Vec::with_capacity(limit.min(128));
+        for item_res in table.iter()?.rev() {
+            let (_, val) = item_res?;
+            let Ok(item) = serde_json::from_slice::<HistoryEntry>(val.value()) else {
+                continue;
+            };
+            if tags.iter().all(|req| item.tags.iter().any(|t| t == req)) {
+                items.push(item);
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(items)
     }
 
     pub fn get_all_library_items(&self) -> Result<Vec<LibraryItem>> {
@@ -876,12 +979,23 @@ impl Database {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<LibrarySearchResult>> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        self.search_filtered(Some(query), &[])
+    }
+
+    pub fn search_filtered(
+        &self,
+        query: Option<&str>,
+        tags: &[String],
+    ) -> Result<Vec<LibrarySearchResult>> {
+        let trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+        let query_terms = match trimmed {
+            Some(q) => tokenize_search_terms(q),
+            None => Vec::new(),
+        };
+        if query_terms.is_empty() && tags.is_empty() {
             return Ok(Vec::new());
         }
-        let query_terms = tokenize_search_terms(trimmed);
-        if query_terms.is_empty() {
+        if trimmed.is_some() && query_terms.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -889,7 +1003,26 @@ impl Database {
         let mut results = Vec::new();
 
         for item in items {
+            if !tags.is_empty() && !tags.iter().all(|req| item.tags.iter().any(|t| t == req)) {
+                continue;
+            }
+            if query_terms.is_empty() {
+                results.push(LibrarySearchResult {
+                    id: item.id,
+                    target_type: item.target_type.clone(),
+                    title: item.title.clone(),
+                    author: item.author.clone(),
+                    url: item.url.clone(),
+                    snippet: extract_snippet(&item.summary, "", &[]),
+                    created_at: item.created_at.clone(),
+                    tags: item.tags.clone(),
+                    score: None,
+                });
+                continue;
+            }
+
             let mut title_matches = 0usize;
+            let mut tag_matches = 0usize;
             let mut body_matches = 0usize;
 
             for term in &query_terms {
@@ -900,6 +1033,13 @@ impl Database {
                 {
                     title_matches += 1;
                 }
+                if item
+                    .tags
+                    .iter()
+                    .any(|t| crate::system::text_util::contains_case_insensitive(t, term))
+                {
+                    tag_matches += 1;
+                }
                 if crate::system::text_util::contains_case_insensitive(&item.summary, term)
                     || item.url.as_deref().is_some_and(|u| {
                         crate::system::text_util::contains_case_insensitive(u, term)
@@ -909,9 +1049,11 @@ impl Database {
                 }
             }
 
-            if title_matches > 0 || body_matches > 0 {
-                let score = (title_matches as f64 * 10.0) + (body_matches as f64);
-                let snippet = extract_snippet(&item.summary, trimmed, &query_terms);
+            if title_matches > 0 || tag_matches > 0 || body_matches > 0 {
+                let score = (title_matches as f64 * 10.0)
+                    + (tag_matches as f64 * 5.0)
+                    + (body_matches as f64);
+                let snippet = extract_snippet(&item.summary, trimmed.unwrap_or(""), &query_terms);
 
                 results.push(LibrarySearchResult {
                     id: item.id,
@@ -921,17 +1063,20 @@ impl Database {
                     url: item.url.clone(),
                     snippet,
                     created_at: item.created_at.clone(),
+                    tags: item.tags.clone(),
                     score: Some(score),
                 });
             }
         }
 
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.id.cmp(&a.id))
-        });
+        if !query_terms.is_empty() {
+            results.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+        }
 
         Ok(results)
     }
@@ -939,7 +1084,7 @@ impl Database {
     pub fn export_csv(&self, path: &Path) -> Result<()> {
         let items = self.get_all_library_items()?;
         let mut csv = String::from(
-            "id,target_type,title,author,url,style,model,word_count,prompt_tokens,completion_tokens,duration_ms,tokens_per_second,created_at,summary\n",
+            "id,target_type,title,author,url,style,model,word_count,prompt_tokens,completion_tokens,duration_ms,tokens_per_second,created_at,tags,summary\n",
         );
         for item in items {
             let _ = write!(
@@ -967,8 +1112,9 @@ impl Database {
             }
             let _ = writeln!(
                 csv,
-                ",{},{}",
+                ",{},{},{}",
                 format_csv_cell(&item.created_at),
+                format_csv_cell(&item.tags.join(";")),
                 format_csv_cell(&item.summary),
             );
         }
@@ -1022,6 +1168,14 @@ impl Database {
                 "created_at: \"{}\"",
                 escape_yaml_string(&item.created_at)
             );
+            if !item.tags.is_empty() {
+                let yaml_tags: Vec<String> = item
+                    .tags
+                    .iter()
+                    .map(|t| format!("\"{}\"", escape_yaml_string(t)))
+                    .collect();
+                let _ = writeln!(content, "tags: [{}]", yaml_tags.join(", "));
+            }
             let clean_title = item.title.replace(['\n', '\r'], " ");
             let _ = writeln!(content, "---\n\n# {}\n\n{}", clean_title, item.summary);
 
@@ -1107,12 +1261,14 @@ impl Database {
             && now_unix_secs().saturating_sub(created_secs) <= ttl.as_secs()
         {
             Some(crate::storage::cache::CachedSummary {
+                id: item.meta.id,
                 title: item.meta.title,
                 author: item.meta.author,
                 url: item.meta.url,
                 summary: item.summary,
                 word_count: item.meta.word_count as usize,
                 reasoning: item.reasoning,
+                tags: item.meta.tags,
             })
         } else {
             None
@@ -1612,14 +1768,18 @@ mod tests {
             None,
         )
         .unwrap();
+        let tagged_tags = vec!["rust".to_string(), "systems".to_string()];
         db.record_summary(
-            &make_summary(
-                "web",
-                "Article with \"Quotes\" and \nNewlines and \\Backslash",
-                Some("Author 2"),
-                Some("https://example.com/different"),
-                "Summary content 2",
-            ),
+            &NewSummaryRecord {
+                tags: &tagged_tags,
+                ..make_summary(
+                    "web",
+                    "Article with \"Quotes\" and \nNewlines and \\Backslash",
+                    Some("Author 2"),
+                    Some("https://example.com/different"),
+                    "Summary content 2",
+                )
+            },
             None,
         )
         .unwrap();
@@ -1635,21 +1795,23 @@ mod tests {
 
         let csv_path = tmp.path().join("export.csv");
         db.export_csv(&csv_path).unwrap();
-        assert!(
-            std::fs::read_to_string(&csv_path)
-                .unwrap()
-                .contains("Summary content 2")
-        );
+        let csv_str = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_str.contains("Summary content 2") && csv_str.contains("rust;systems"));
 
         let vault_dir = tmp.path().join("vault");
         assert_eq!(db.export_markdown_vault(&vault_dir).unwrap(), 2);
+        let mut saw_tags_yaml = false;
         for entry in std::fs::read_dir(&vault_dir).unwrap() {
             let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             let frontmatter = content.split("---").nth(1).expect("frontmatter");
             assert!(!frontmatter.contains("\nInjectedField:"));
             assert!(!frontmatter.contains("\nmalicious_key:"));
             assert!(frontmatter.contains("\\\"Quotes\\\""));
+            if frontmatter.contains("tags: [\"rust\", \"systems\"]") {
+                saw_tags_yaml = true;
+            }
         }
+        assert!(saw_tags_yaml);
 
         #[cfg(unix)]
         {
@@ -1700,6 +1862,42 @@ mod tests {
         assert!(item.matches_query("misérables"));
         assert!(item.matches_query("hugo"));
         assert!(!item.matches_query("sandworms"));
+
+        // Tags: normalization, merging, filtered search/history, and legacy JSON compatibility.
+        let norm =
+            normalize_tags(&["#Rust, perf".into(), "RUST".into(), "ml:notes_1".into()]).unwrap();
+        assert_eq!(norm, vec!["ml:notes_1", "perf", "rust"]);
+        for bad_tag in ["", "   ", "#", "bad tag", "a/b"] {
+            assert!(normalize_tags(&[bad_tag.into()]).is_err(), "{bad_tag}");
+        }
+        let first_id = hits[0].id;
+        let merged = db.add_tags_to_item(first_id, &norm).unwrap();
+        assert_eq!(merged, norm);
+        assert_eq!(
+            db.get_history_filtered(10, &["rust".into()]).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.search_filtered(None, &["perf".into(), "rust".into()])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            db.search_filtered(Some("Victor"), &["rust".into()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.get_library_item_by_id(first_id)
+                .unwrap()
+                .unwrap()
+                .matches_query("#perf")
+        );
+
+        let legacy_json = r#"{"id":9,"target_type":"web","title":"Legacy","author":null,"url":null,"style":"concise","model":"m","word_count":10,"prompt_tokens":null,"completion_tokens":null,"duration_ms":1,"tokens_per_second":null,"created_at":"2026-01-01T00:00:00Z","summary":"Old"}"#;
+        let parsed_legacy: LibraryItem = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed_legacy.tags.is_empty());
     }
 
     #[test]

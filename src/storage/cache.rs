@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedSummary {
+    #[serde(default)]
+    pub id: i64,
     pub title: String,
     #[serde(default)]
     pub author: Option<String>,
@@ -25,6 +27,8 @@ pub struct CachedSummary {
     pub word_count: usize,
     #[serde(default)]
     pub reasoning: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

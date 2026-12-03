@@ -20,13 +20,22 @@ fn test_cli_action_resolution_and_validation() {
         "srz web https://a.com",
         ResolvedAction::Web {
             url: "https://a.com",
+            tags: vec![],
         },
     );
-    check_cmd("srz stdin", ResolvedAction::Stdin);
+    check_cmd(
+        "srz web https://a.com --tag rust --tag perf",
+        ResolvedAction::Web {
+            url: "https://a.com",
+            tags: vec!["perf".into(), "rust".into()],
+        },
+    );
+    check_cmd("srz stdin", ResolvedAction::Stdin { tags: vec![] });
     check_cmd(
         "srz document Cargo.toml",
         ResolvedAction::Document {
             path: "Cargo.toml".into(),
+            tags: vec![],
         },
     );
     check_cmd(
@@ -34,6 +43,7 @@ fn test_cli_action_resolution_and_validation() {
         ResolvedAction::Book {
             title: "Dune",
             author: Some("Herbert"),
+            tags: vec![],
         },
     );
     check_cmd(
@@ -42,8 +52,27 @@ fn test_cli_action_resolution_and_validation() {
             topic: "ai".into(),
             timeframe: NewsTimeframe::Day,
             limit: 8,
+            tags: vec![],
         },
     );
+    assert!(matches!(
+        Cli::parse_from(["srz", "show", "42"])
+            .resolve_action()
+            .unwrap(),
+        ResolvedAction::Subcommand(Commands::Show { id: 42 })
+    ));
+    assert!(matches!(
+        Cli::parse_from(["srz", "find", "--tag", "rust"])
+            .resolve_action()
+            .unwrap(),
+        ResolvedAction::Subcommand(Commands::Find { .. })
+    ));
+    assert!(
+        Cli::parse_from(["srz", "show", "0"])
+            .resolve_action()
+            .is_err()
+    );
+    assert!(Cli::parse_from(["srz", "find"]).resolve_action().is_err());
 
     for (cmd, source, q, interactive) in [
         (

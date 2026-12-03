@@ -30,7 +30,7 @@ pub(super) struct SummaryOutcome {
     pub title: String,
     pub author: Option<String>,
     pub url: Option<String>,
-    pub target_type: &'static str,
+    pub target_type: String,
     pub summary: String,
     pub reasoning: Option<String>,
     pub word_count: usize,
@@ -42,6 +42,8 @@ pub(super) struct SummaryOutcome {
     pub tokens_per_second: Option<f64>,
     pub cached: bool,
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(skip_serializing)]
     pub cache_key: Option<String>,
 }
@@ -64,7 +66,7 @@ impl SummaryOutcome {
             title,
             author,
             url,
-            target_type,
+            target_type: target_type.to_string(),
             summary: output.content,
             reasoning: output.reasoning,
             word_count,
@@ -75,6 +77,7 @@ impl SummaryOutcome {
             tokens_per_second: output.tokens_per_second,
             cached: false,
             hint: output.hint,
+            tags: Vec::new(),
             cache_key,
         }
     }
@@ -88,7 +91,7 @@ impl SummaryOutcome {
             title: cached.title,
             author: cached.author,
             url: cached.url.or(fallback_url),
-            target_type,
+            target_type: target_type.to_string(),
             summary: cached.summary,
             reasoning: cached.reasoning,
             word_count: cached.word_count,
@@ -99,6 +102,7 @@ impl SummaryOutcome {
             tokens_per_second: None,
             cached: true,
             hint: None,
+            tags: cached.tags,
             cache_key: None,
         }
     }
@@ -870,7 +874,7 @@ pub(super) fn present_summary_outcome(
         let prompt_opts = args.prompt_options();
         let opts_fp = prompt_opts.cache_fingerprint();
         let record = NewSummaryRecord {
-            target_type: outcome.target_type,
+            target_type: &outcome.target_type,
             title: &outcome.title,
             author: outcome.author.as_deref(),
             url: outcome.url.as_deref(),
@@ -883,6 +887,7 @@ pub(super) fn present_summary_outcome(
             tokens_per_second: outcome.tokens_per_second,
             summary: &outcome.summary,
             reasoning: outcome.reasoning.as_deref(),
+            tags: &outcome.tags,
         };
         if let Err(err) =
             db.record_summary_with_opts(&record, outcome.cache_key.as_deref(), opts_fp.as_deref())
@@ -928,7 +933,7 @@ mod tests {
         args.model = "gemma-4".to_string();
 
         let outcome = SummaryOutcome {
-            target_type: "web",
+            target_type: "web".to_string(),
             title: "Example JSON Summary".to_string(),
             author: None,
             url: Some("https://example.com".to_string()),
@@ -940,6 +945,7 @@ mod tests {
             duration_ms: 12,
             tokens_per_second: None,
             hint: None,
+            tags: Vec::new(),
             streamed_to_stdout: false,
             cached: false,
             cache_key: Some("https://example.com".to_string()),

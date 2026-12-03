@@ -35,6 +35,56 @@ struct PreviewCache {
     line_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TargetFilter {
+    #[default]
+    All,
+    Web,
+    Youtube,
+    File,
+    Book,
+    News,
+    Stdin,
+}
+
+impl TargetFilter {
+    const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Web,
+            Self::Web => Self::Youtube,
+            Self::Youtube => Self::File,
+            Self::File => Self::Book,
+            Self::Book => Self::News,
+            Self::News => Self::Stdin,
+            Self::Stdin => Self::All,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Web => "Web",
+            Self::Youtube => "YouTube",
+            Self::File => "Files",
+            Self::Book => "Books",
+            Self::News => "News",
+            Self::Stdin => "Stdin",
+        }
+    }
+
+    fn matches(self, target_type: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Web => target_type == "web",
+            Self::Youtube => target_type == "youtube",
+            Self::File => target_type == "file",
+            Self::Book => target_type == "book",
+            Self::News => target_type == "news",
+            Self::Stdin => target_type == "stdin",
+        }
+    }
+}
+
 struct AppState {
     items: Vec<LibraryItem>,
     filtered_indices: Vec<usize>,
@@ -42,6 +92,7 @@ struct AppState {
     list_offset: usize,
     scroll_offset: u16,
     filter_query: String,
+    target_filter: TargetFilter,
     is_filtering: bool,
     focus: FocusPane,
     status_message: Option<(String, Instant)>,
@@ -64,6 +115,9 @@ impl AppState {
             for opt in [&mut meta.author, &mut meta.url].into_iter().flatten() {
                 *opt = crate::ui::sanitize_title(opt);
             }
+            for tag in &mut meta.tags {
+                *tag = crate::ui::sanitize_title(tag);
+            }
             item.summary = crate::ui::sanitize_terminal_text(&item.summary).into_owned();
         }
 
@@ -76,6 +130,7 @@ impl AppState {
             list_offset: 0,
             scroll_offset: 0,
             filter_query: String::new(),
+            target_filter: TargetFilter::All,
             is_filtering: false,
             focus: FocusPane::List,
             status_message: None,
@@ -87,13 +142,11 @@ impl AppState {
     fn apply_filter(&mut self) {
         let q = self.filter_query.trim();
         self.filtered_indices.clear();
-        if q.is_empty() {
-            self.filtered_indices.extend(0..self.items.len());
-        } else {
-            for (idx, item) in self.items.iter().enumerate() {
-                if item.matches_query(q) {
-                    self.filtered_indices.push(idx);
-                }
+        for (idx, item) in self.items.iter().enumerate() {
+            if self.target_filter.matches(&item.target_type)
+                && (q.is_empty() || item.matches_query(q))
+            {
+                self.filtered_indices.push(idx);
             }
         }
         self.selected = (!self.filtered_indices.is_empty()).then_some(0);
@@ -260,9 +313,18 @@ fn handle_key_event(
                 state.filter_query.clear();
                 state.apply_filter();
                 state.set_status("Filter cleared");
+            } else if state.target_filter != TargetFilter::All {
+                state.target_filter = TargetFilter::All;
+                state.apply_filter();
+                state.set_status("Filter: All");
             } else {
                 return KeyOutcome::Done(TuiAction::Exit);
             }
+        }
+        KeyCode::Char('f') => {
+            state.target_filter = state.target_filter.next();
+            state.apply_filter();
+            state.set_status(format!("Filter: {}", state.target_filter.label()));
         }
         KeyCode::Char('a') => {
             if let Some(item) = state.selected_item() {
@@ -587,9 +649,15 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
                 format!("{prefix}\x1b[33m{badge} \x1b[1;97m{}\x1b[0m", item.title),
                 bg,
             ));
+            let tag_suffix = if item.tags.is_empty() {
+                String::new()
+            } else {
+                let joined: Vec<String> = item.tags.iter().map(|t| format!("#{t}")).collect();
+                format!(" \x1b[35m{}", joined.join(" "))
+            };
             list_owned.push((
                 format!(
-                    "    \x1b[32m[{}]\x1b[90m {date} • {} words\x1b[0m",
+                    "    \x1b[32m[{}]\x1b[90m {date} • {} words{tag_suffix}\x1b[0m",
                     item.style, item.word_count
                 ),
                 bg,
@@ -602,7 +670,12 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
     } else {
         DARK
     };
-    let list_rows = render_box(left_w, list_h, " Summaries ", list_border, list_owned);
+    let list_title = if state.target_filter == TargetFilter::All {
+        " Summaries ".to_string()
+    } else {
+        format!(" Summaries [{}] ", state.target_filter.label())
+    };
+    let list_rows = render_box(left_w, list_h, &list_title, list_border, list_owned);
 
     let meta_h = 7usize.min(main_h.saturating_sub(3));
     let preview_h = main_h.saturating_sub(meta_h);
@@ -624,6 +697,12 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
             .tokens_per_second
             .map(|tps| format!("{tps:.1} tok/s"))
             .unwrap_or_else(|| "N/A".to_string());
+        let tags_line = if item.tags.is_empty() {
+            String::new()
+        } else {
+            let joined: Vec<String> = item.tags.iter().map(|t| format!("#{t}")).collect();
+            format!("  \x1b[36mTags: \x1b[35m{}", joined.join(" "))
+        };
         let meta_owned = [
             format!("\x1b[36mTitle:     \x1b[1;97m{}\x1b[0m", item.title),
             format!("\x1b[36mSource:    \x1b[90m{source}\x1b[0m"),
@@ -632,7 +711,10 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
                 item.model, item.style
             ),
             format!("\x1b[36mTokens:    \x1b[97m{tokens}  \x1b[36mSpeed: \x1b[33m{speed}\x1b[0m"),
-            format!("\x1b[36mGenerated: \x1b[90m{}\x1b[0m", item.created_at),
+            format!(
+                "\x1b[36mGenerated: \x1b[90m{}{tags_line}\x1b[0m",
+                item.created_at
+            ),
         ];
         let meta_box = render_box(
             right_w,
@@ -691,7 +773,7 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
     let footer_raw = if let Some((msg, _)) = &state.status_message {
         format!("\x1b[1;30;42m {msg} \x1b[0m")
     } else {
-        "\x1b[36m [↑/↓/j/k]\x1b[0m Navigate \x1b[36m[/]\x1b[0m Search \x1b[36m[Tab]\x1b[0m Focus \x1b[36m[a]\x1b[0m Ask/Chat \x1b[36m[Enter/b]\x1b[0m Browser \x1b[36m[y]\x1b[0m Copy \x1b[36m[d]\x1b[0m Delete \x1b[36m[q]\x1b[0m Quit ".to_string()
+        "\x1b[36m [↑/↓/j/k]\x1b[0m Nav \x1b[36m[/]\x1b[0m Search \x1b[36m[f]\x1b[0m Type \x1b[36m[Tab]\x1b[0m Focus \x1b[36m[a]\x1b[0m Ask \x1b[36m[Enter/b]\x1b[0m Open \x1b[36m[y]\x1b[0m Copy \x1b[36m[d]\x1b[0m Del \x1b[36m[q]\x1b[0m Quit ".to_string()
     };
     let footer_line = fit_padded_line(&footer_raw, cols, None);
 
@@ -764,6 +846,7 @@ mod tests {
                 duration_ms: 100,
                 tokens_per_second: None,
                 created_at: "2026-10-28 12:00".into(),
+                tags: Vec::new(),
             },
             summary: summary.into(),
             reasoning: None,
@@ -772,12 +855,13 @@ mod tests {
 
     #[test]
     fn test_app_state_sanitization_filter_and_ctrl_keys() {
-        let dirty = make_item(
+        let mut dirty = make_item(
             1,
             "web",
             "\x1b[31mRed Title\x1b[0m\nSecond",
             "Malicious \x1b[31;1mANSI\x1b[0m and \u{202E}BiDi",
         );
+        dirty.meta.tags = vec!["rust".into()];
         let dune = make_item(2, "book", "Dune", "Spice and sandworms on Arrakis");
         let mut state = AppState::new(vec![dirty, dune], PathBuf::from("/tmp"));
 
@@ -788,11 +872,26 @@ mod tests {
         assert!(!state.items[0].summary.contains('\u{202E}'));
         assert_eq!(state.items[0].style, "concise");
 
-        for (q, expected) in [("arrakis", Some("Dune")), ("missing", None)] {
+        for (q, expected) in [
+            ("arrakis", Some("Dune")),
+            ("#rust", Some("Red Title Second")),
+            ("missing", None),
+        ] {
             state.filter_query = q.into();
             state.apply_filter();
             assert_eq!(state.selected_item().map(|i| i.title.as_str()), expected);
         }
+
+        state.filter_query.clear();
+        state.apply_filter();
+        handle_key_event(KeyEvent::from(KeyCode::Char('f')), &mut state, |_| true);
+        assert_eq!(state.target_filter, TargetFilter::Web);
+        assert_eq!(state.filtered_indices.len(), 1);
+        handle_key_event(KeyEvent::from(KeyCode::Esc), &mut state, |_| true);
+        assert_eq!(state.target_filter, TargetFilter::All);
+        assert_eq!(state.filtered_indices.len(), 2);
+        state.filter_query = "missing".into();
+        state.apply_filter();
 
         for ch in ['c', 'd'] {
             let ev = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);

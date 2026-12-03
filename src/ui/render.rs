@@ -308,12 +308,23 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
             let time_str = super::terminal::format_duration_short(
                 std::time::Duration::from_millis(entry.duration_ms),
             );
+            let tags_html = if entry.tags.is_empty() {
+                String::new()
+            } else {
+                entry
+                    .tags
+                    .iter()
+                    .map(|t| format!(r#"<span class="badge">#{}</span>"#, escape_html_cow(t)))
+                    .collect::<Vec<_>>()
+                    .join("\n        ")
+            };
             let search_data = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 entry.title,
                 entry.author.as_deref().unwrap_or(""),
                 entry.model,
-                entry.target_type
+                entry.target_type,
+                entry.tags.join(" ")
             );
 
             let _ = write!(
@@ -331,6 +342,7 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
         <span class="badge">{words} words</span>
         <span class="badge">Speed: {speed_str}</span>
         <span class="badge">Time: {time_str}</span>
+        {tags_html}
       </div>
       <div class="actions">
         <a class="action-link" href="./{slug}.html">Open Reader View &rarr;</a>
@@ -577,6 +589,7 @@ mod tests {
             duration_ms: 6000,
             tokens_per_second: tps,
             created_at: "2026-10-28 10:00".into(),
+            tags: Vec::new(),
         };
         let stats = LibraryStats {
             total_summaries: 2,

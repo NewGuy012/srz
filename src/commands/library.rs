@@ -1,28 +1,62 @@
 use crate::cache::Cache;
 use crate::commands::print_json;
+use crate::config::Cli;
 use crate::db::Database;
 use crate::render;
 use crate::ui::{Ui, file_url, sanitize_path, sanitize_terminal_text, sanitize_title};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-pub(super) fn handle_history(db: &Database, limit: usize, as_json: bool) -> Result<()> {
-    let entries = db.get_history(limit)?;
+fn format_tag_badges(tags: &[String]) -> String {
+    if tags.is_empty() {
+        String::new()
+    } else {
+        tags.iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+pub(super) fn handle_history(
+    db: &Database,
+    limit: usize,
+    tags: &[String],
+    as_json: bool,
+) -> Result<()> {
+    let entries = db.get_history_filtered(limit, tags)?;
     if as_json {
         return print_json(&entries);
     }
     if entries.is_empty() {
-        Ui::info("No summarization history recorded yet. Summarize a book or webpage first!");
+        if tags.is_empty() {
+            Ui::info("No summarization history recorded yet. Summarize a book or webpage first!");
+        } else {
+            Ui::info(&format!(
+                "No summarization history found matching tags: {}",
+                format_tag_badges(tags)
+            ));
+        }
         return Ok(());
     }
 
+    let filter_note = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", format_tag_badges(tags))
+    };
     Ui::header(&format!(
-        "Summarization History (last {} entries)",
+        "Summarization History (last {} entries){filter_note}",
         entries.len()
     ));
     for entry in &entries {
         let icon = render::target_icon(&entry.target_type);
         let author_str = render::format_author_by(entry.author.as_deref());
+        let tag_str = if entry.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" | Tags: {}", format_tag_badges(&entry.tags))
+        };
         println!(
             "[#{}] {} \"{}\"{}",
             entry.id,
@@ -39,7 +73,7 @@ pub(super) fn handle_history(db: &Database, limit: usize, as_json: bool) -> Resu
             entry.duration_ms as f64 / 1000.0
         );
         println!(
-            "     Date: {} | Style: {} | Model: {}\n",
+            "     Date: {} | Style: {} | Model: {}{tag_str}\n",
             sanitize_title(&entry.created_at),
             sanitize_title(&entry.style),
             sanitize_terminal_text(&entry.model)
@@ -47,6 +81,31 @@ pub(super) fn handle_history(db: &Database, limit: usize, as_json: bool) -> Resu
     }
 
     Ok(())
+}
+
+pub(super) fn handle_show(db: &Database, id: i64, args: &Cli, cache: &Cache) -> Result<()> {
+    let item = db
+        .get_library_item_by_id(id)?
+        .with_context(|| format!("Library entry #{id} not found"))?;
+    let outcome = super::summarize::SummaryOutcome {
+        title: item.meta.title,
+        author: item.meta.author,
+        url: item.meta.url,
+        target_type: item.meta.target_type,
+        summary: item.summary,
+        reasoning: item.reasoning,
+        word_count: item.meta.word_count as usize,
+        streamed_to_stdout: false,
+        prompt_tokens: item.meta.prompt_tokens,
+        completion_tokens: item.meta.completion_tokens,
+        duration_ms: item.meta.duration_ms,
+        tokens_per_second: item.meta.tokens_per_second,
+        cached: true,
+        hint: None,
+        tags: item.meta.tags,
+        cache_key: None,
+    };
+    super::summarize::present_summary_outcome(outcome, args, cache)
 }
 
 pub(super) fn handle_stats(db: &Database, as_json: bool) -> Result<()> {
@@ -148,29 +207,47 @@ pub(super) fn handle_stats(db: &Database, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn handle_find(db: &Database, query: &str, cache: &Cache, as_json: bool) -> Result<()> {
-    let results = db.search(query)?;
+pub(super) fn handle_find(
+    db: &Database,
+    query: Option<&str>,
+    tags: &[String],
+    cache: &Cache,
+    as_json: bool,
+) -> Result<()> {
+    let results = db.search_filtered(query, tags)?;
     if as_json {
         return print_json(&results);
     }
-    let safe_query = sanitize_title(query);
+    let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
+    let tag_badges = format_tag_badges(tags);
+    let criteria = match (clean_query, tags.is_empty()) {
+        (Some(q), true) => format!("\"{}\"", sanitize_title(q)),
+        (None, false) => tag_badges.clone(),
+        (Some(q), false) => format!("\"{}\" [{tag_badges}]", sanitize_title(q)),
+        (None, true) => String::new(),
+    };
     if results.is_empty() {
         Ui::info(&format!(
-            "No summaries found in library matching '{safe_query}'."
+            "No summaries found in library matching {criteria}."
         ));
         return Ok(());
     }
 
     Ui::header(&format!(
-        "Search Results for \"{safe_query}\" ({} match(es))",
+        "Search Results for {criteria} ({} match(es))",
         results.len()
     ));
-    for (i, res) in results.iter().enumerate() {
+    for res in &results {
         let icon = render::target_icon(&res.target_type);
         let author_str = render::format_author_by(res.author.as_deref());
+        let res_tags = if res.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", format_tag_badges(&res.tags))
+        };
         println!(
-            "[#{}] {} \"{}\"{} ({})",
-            i + 1,
+            "[#{}] {} \"{}\"{} ({}){res_tags}",
+            res.id,
             icon,
             sanitize_title(&res.title),
             author_str,
@@ -238,4 +315,58 @@ pub(super) fn handle_export(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn test_show_find_and_history_with_tags() {
+        let tmp = crate::fs_util::tempdir().unwrap();
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+        let db = cache.open_database().unwrap();
+        let tags = vec!["rust".to_string(), "perf".to_string()];
+        let id = db
+            .record_summary_with_opts(
+                &crate::db::NewSummaryRecord {
+                    target_type: "web",
+                    title: "Zero-Cost Futures",
+                    author: None,
+                    url: Some("https://example.com/futures"),
+                    style: "concise",
+                    model: "gemma-4",
+                    word_count: 120,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    duration_ms: 42,
+                    tokens_per_second: None,
+                    summary: "Async Rust compiles state machines.",
+                    reasoning: None,
+                    tags: &tags,
+                },
+                Some("https://example.com/futures"),
+                None,
+            )
+            .unwrap();
+
+        let out_md = tmp.path().join("shown.md");
+        let args = Cli::parse_from([
+            "srz",
+            "show",
+            &id.to_string(),
+            "--output",
+            &out_md.display().to_string(),
+        ]);
+        handle_show(&db, id, &args, &cache).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out_md).unwrap(),
+            "Async Rust compiles state machines."
+        );
+        assert!(handle_show(&db, 9999, &args, &cache).is_err());
+
+        handle_find(&db, None, &["rust".into()], &cache, false).unwrap();
+        handle_history(&db, 5, &["perf".into()], false).unwrap();
+    }
 }

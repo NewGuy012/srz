@@ -896,6 +896,7 @@ mod tests {
                     tokens_per_second: None,
                     summary: "Rust 2024 news briefing summary.",
                     reasoning: None,
+                    tags: &[],
                 },
                 None,
             )

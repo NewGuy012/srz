@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use ask::{handle_ask, handle_ask_management};
 use diagnostics::{handle_doctor, handle_models, handle_recommend};
 use library::{
-    handle_export, handle_find, handle_history, handle_index, handle_stats, update_index_dashboard,
+    handle_export, handle_find, handle_history, handle_index, handle_show, handle_stats,
+    update_index_dashboard,
 };
 use summarize::{
     SummaryOutcome, fetch_url_content, file_info, handle_file, handle_news, handle_stdin,
@@ -284,43 +285,79 @@ fn try_cached_summary(action: &ResolvedAction<'_>, args: &Cli, cache: &Cache) ->
         return Ok(false);
     }
 
-    let cache_probe: Option<(&'static str, String, Option<String>, &str)> = match action {
-        ResolvedAction::Web { url } => Some((
-            target_type_for_url(url),
-            (*url).to_string(),
-            Some((*url).to_string()),
-            "summary",
-        )),
-        ResolvedAction::Book { title, author } => Some((
-            "book",
-            Cache::book_cache_title(title, *author),
-            None,
-            "book summary",
-        )),
-        ResolvedAction::Document { path } => {
+    struct CacheProbe<'a> {
+        target_type: &'static str,
+        id: String,
+        fallback_url: Option<String>,
+        label: &'a str,
+        tags: &'a [String],
+    }
+
+    let cache_probe: Option<CacheProbe<'_>> = match action {
+        ResolvedAction::Web { url, tags } => Some(CacheProbe {
+            target_type: target_type_for_url(url),
+            id: (*url).to_string(),
+            fallback_url: Some((*url).to_string()),
+            label: "summary",
+            tags: tags.as_slice(),
+        }),
+        ResolvedAction::Book {
+            title,
+            author,
+            tags,
+        } => Some(CacheProbe {
+            target_type: "book",
+            id: Cache::book_cache_title(title, *author),
+            fallback_url: None,
+            label: "book summary",
+            tags: tags.as_slice(),
+        }),
+        ResolvedAction::Document { path, tags } => {
             let (canon, key) = file_info(path);
-            key.map(|k| ("file", k, Some(canon), "summary"))
+            key.map(|k| CacheProbe {
+                target_type: "file",
+                id: k,
+                fallback_url: Some(canon),
+                label: "summary",
+                tags: tags.as_slice(),
+            })
         }
         ResolvedAction::News {
-            topic, timeframe, ..
-        } => Some((
-            "news",
-            Cache::news_cache_title(topic, *timeframe),
-            Some(crate::sources::news::GoogleNewsClient::search_url_for_topic(topic)),
-            "news briefing",
-        )),
+            topic,
+            timeframe,
+            tags,
+            ..
+        } => Some(CacheProbe {
+            target_type: "news",
+            id: Cache::news_cache_title(topic, *timeframe),
+            fallback_url: Some(crate::sources::news::GoogleNewsClient::search_url_for_topic(topic)),
+            label: "news briefing",
+            tags: tags.as_slice(),
+        }),
         _ => None,
     };
 
-    if let Some((target_type, id, fallback_url, label)) = cache_probe
-        && let Some(cached) =
-            cache.get_summary(target_type, &id, &args.prompt_options(), &args.model)
+    if let Some(probe) = cache_probe
+        && let Some(mut cached) = cache.get_summary(
+            probe.target_type,
+            &probe.id,
+            &args.prompt_options(),
+            &args.model,
+        )
     {
+        if !probe.tags.is_empty()
+            && let Some(db) = open_db_or_warn(cache)
+            && let Ok(merged) = db.add_tags_to_item(cached.id, probe.tags)
+            && !merged.is_empty()
+        {
+            cached.tags = merged;
+        }
         Ui::info(&format!(
-            "Loaded {label} from local cache (pass `--no-cache` to refresh)."
+            "Loaded {} from local cache (pass `--no-cache` to refresh).",
+            probe.label
         ));
         present_summary_outcome(
-            SummaryOutcome::from_cached(target_type, cached, fallback_url),
+            SummaryOutcome::from_cached(probe.target_type, cached, probe.fallback_url),
             args,
             cache,
         )?;
@@ -381,25 +418,33 @@ async fn execute_async_action(
         Ui::info("Cache bypassed (`--no-cache`). Forcing fresh fetch and generation.");
     }
 
-    let summary_result = match action {
-        ResolvedAction::Web { url } => {
+    let (summary_result, action_tags) = match action {
+        ResolvedAction::Web { url, tags } => {
             let (llm, page_res) = join2(
                 llm.init_with_capabilities(Some(cache)),
                 fetch_url_content(url, &scraper, cache, true),
             )
             .await;
-            match page_res {
+            let res = match page_res {
                 Ok(page) => summarize_fetched_web_page(url, page, &llm, args).await,
                 Err(err) => Err(err),
-            }
+            };
+            (res, tags.as_slice())
         }
-        ResolvedAction::Book { title, author } => {
+        ResolvedAction::Book {
+            title,
+            author,
+            tags,
+        } => {
             let (llm, prep) = join2(
                 llm.init_with_capabilities(Some(cache)),
                 prepare_book_query(title, *author, &scraper, cache),
             )
             .await;
-            summarize_prepared_book(prep, &llm, &scraper, cache, args).await
+            (
+                summarize_prepared_book(prep, &llm, &scraper, cache, args).await,
+                tags.as_slice(),
+            )
         }
         other => {
             let llm = llm.init_with_capabilities(Some(cache)).await;
@@ -422,15 +467,22 @@ async fn execute_async_action(
                     .await
                     .map_err(|e| e.context("Ask failed"));
                 }
-                ResolvedAction::Document { path } => {
-                    handle_file(path, &scraper, &llm, cache, args).await
+                ResolvedAction::Document { path, tags } => (
+                    handle_file(path, &scraper, &llm, cache, args).await,
+                    tags.as_slice(),
+                ),
+                ResolvedAction::Stdin { tags } => {
+                    (handle_stdin(&scraper, &llm, args).await, tags.as_slice())
                 }
-                ResolvedAction::Stdin => handle_stdin(&scraper, &llm, args).await,
                 ResolvedAction::News {
                     topic,
                     timeframe,
                     limit,
-                } => handle_news(topic, *timeframe, *limit, &scraper, &llm, cache, args).await,
+                    tags,
+                } => (
+                    handle_news(topic, *timeframe, *limit, &scraper, &llm, cache, args).await,
+                    tags.as_slice(),
+                ),
                 ResolvedAction::Web { .. }
                 | ResolvedAction::Book { .. }
                 | ResolvedAction::Subcommand(_) => unreachable!(),
@@ -438,7 +490,8 @@ async fn execute_async_action(
         }
     };
 
-    let outcome = summary_result.map_err(|e| e.context("Summarization failed"))?;
+    let mut outcome = summary_result.map_err(|e| e.context("Summarization failed"))?;
+    outcome.tags = action_tags.to_vec();
     present_summary_outcome(outcome, args, cache)
 }
 
@@ -460,12 +513,21 @@ pub fn execute(args: Cli, config: Config, config_path: Option<PathBuf>) -> Resul
             Commands::Config { action } => {
                 handle_config(*action, &config, config_path.as_deref(), &args)
             }
-            Commands::History { limit } => {
-                handle_history(&cache.open_database()?, *limit, args.json)
+            Commands::History { limit, tags } => {
+                let norm_tags = crate::db::normalize_tags(tags)?;
+                handle_history(&cache.open_database()?, *limit, &norm_tags, args.json)
             }
+            Commands::Show { id } => handle_show(&cache.open_database()?, *id, &args, &cache),
             Commands::Stats => handle_stats(&cache.open_database()?, args.json),
-            Commands::Find { query } => {
-                handle_find(&cache.open_database()?, query.trim(), &cache, args.json)
+            Commands::Find { query, tags } => {
+                let norm_tags = crate::db::normalize_tags(tags)?;
+                handle_find(
+                    &cache.open_database()?,
+                    query.as_deref().map(str::trim),
+                    &norm_tags,
+                    &cache,
+                    args.json,
+                )
             }
             Commands::Recommend => handle_recommend(args.json),
             Commands::Index => handle_index(&cache.open_database()?, &cache, args.open),
@@ -498,7 +560,7 @@ pub fn execute(args: Cli, config: Config, config_path: Option<PathBuf>) -> Resul
             Commands::Web { .. }
             | Commands::Document { .. }
             | Commands::Book { .. }
-            | Commands::Stdin
+            | Commands::Stdin { .. }
             | Commands::Ask { .. }
             | Commands::News { .. } => unreachable!("resolved to dedicated variants"),
         },
@@ -1052,6 +1114,7 @@ mod tests {
                 tokens_per_second: None,
                 summary: "Summary text",
                 reasoning: None,
+                tags: &[],
             },
             None,
         )
@@ -1060,6 +1123,54 @@ mod tests {
 
         handle_cache(&CacheCommand::Clean { reset_db: true }, &cache).unwrap();
         assert_eq!(db.get_stats().unwrap().total_summaries, 0);
+    }
+
+    #[test]
+    fn test_try_cached_summary_merges_tags() {
+        use clap::Parser;
+
+        let tmp = crate::fs_util::tempdir().unwrap();
+        let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
+        let db = cache.open_database().unwrap();
+        let url = "https://example.com/cached";
+        let id = db
+            .record_summary_with_opts(
+                &crate::db::NewSummaryRecord {
+                    target_type: "web",
+                    title: "Cached Page",
+                    author: None,
+                    url: Some(url),
+                    style: "concise",
+                    model: "gemma-4",
+                    word_count: 50,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    duration_ms: 10,
+                    tokens_per_second: None,
+                    summary: "Cached summary text.",
+                    reasoning: None,
+                    tags: &["initial".into()],
+                },
+                Some(url),
+                None,
+            )
+            .unwrap();
+
+        let out_file = tmp.path().join("out.md");
+        let mut args = Cli::parse_from([
+            "srz",
+            "web",
+            url,
+            "--tag",
+            "rust",
+            "--output",
+            &out_file.display().to_string(),
+        ]);
+        args.model = "gemma-4".into();
+        let action = args.resolve_action().unwrap();
+        assert!(try_cached_summary(&action, &args, &cache).unwrap());
+        let updated = db.get_library_item_by_id(id).unwrap().unwrap();
+        assert_eq!(updated.tags, vec!["initial", "rust"]);
     }
 
     #[test]

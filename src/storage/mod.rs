@@ -23,5 +23,6 @@ fn make_summary<'a>(
         tokens_per_second: None,
         summary,
         reasoning: None,
+        tags: &[],
     }
 }

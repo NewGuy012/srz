@@ -390,11 +390,19 @@ pub enum Commands {
     Web {
         /// HTTP(S) URL to summarize (webpage, YouTube video, or remote PDF)
         url: String,
+
+        /// Attach one or more tags to the saved summary (repeatable or comma-separated)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
     },
     /// Summarize a local document (PDF, EPUB, HTML, Markdown, JSON, or plain text)
     Document {
         /// Path to the local document file
         path: String,
+
+        /// Attach one or more tags to the saved summary (repeatable or comma-separated)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
     },
     /// Summarize a book using Open Library, Wikipedia, and web synopses
     Book {
@@ -404,9 +412,17 @@ pub enum Commands {
         /// Optional author name to disambiguate the book
         #[arg(short, long)]
         author: Option<String>,
+
+        /// Attach one or more tags to the saved summary (repeatable or comma-separated)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
     },
     /// Summarize text piped from standard input
-    Stdin,
+    Stdin {
+        /// Attach one or more tags to the saved summary (repeatable or comma-separated)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
+    },
     /// Manage the local disk cache (dir, size, clean, prune)
     Cache {
         #[command(subcommand)]
@@ -422,13 +438,26 @@ pub enum Commands {
         /// Maximum entries to display
         #[arg(short, long, default_value_t = 10)]
         limit: usize,
+
+        /// Filter history by tag (all specified tags must match)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
+    },
+    /// Display a saved summary from your library by entry ID
+    Show {
+        /// Library entry ID (shown as `[#ID]` in `history` and `find`)
+        id: i64,
     },
     /// Display aggregate library and LLM performance statistics
     Stats,
-    /// Search your offline summarized library for keywords or phrases
+    /// Search your offline summarized library by keyword or tag
     Find {
-        /// Keyword or query to search for across titles and summaries
-        query: String,
+        /// Keyword or query to search for across titles, tags, and summaries
+        query: Option<String>,
+
+        /// Filter search results by tag (all specified tags must match)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
     },
     /// List available models from the local LLM backend
     Models,
@@ -507,6 +536,9 @@ pub enum Commands {
         /// Maximum number of top articles to aggregate and summarize
         #[arg(short, long, default_value_t = DEFAULT_NEWS_LIMIT)]
         limit: usize,
+        /// Attach one or more tags to the saved summary (repeatable or comma-separated)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
     },
     /// Generate shell auto-completion script
     Completions {
@@ -584,19 +616,25 @@ pub enum AskSource {
 pub enum ResolvedAction<'a> {
     Web {
         url: &'a str,
+        tags: Vec<String>,
     },
     Document {
         path: PathBuf,
+        tags: Vec<String>,
     },
     Book {
         title: &'a str,
         author: Option<&'a str>,
+        tags: Vec<String>,
     },
-    Stdin,
+    Stdin {
+        tags: Vec<String>,
+    },
     News {
         topic: String,
         timeframe: NewsTimeframe,
         limit: usize,
+        tags: Vec<String>,
     },
     Ask {
         source: AskSource,
@@ -702,22 +740,46 @@ impl Cli {
             anyhow::bail!("--context-window must be greater than 0");
         }
         match &self.command {
-            Commands::Web { url } => Ok(ResolvedAction::Web {
+            Commands::Web { url, tags } => Ok(ResolvedAction::Web {
                 url: validate_http_url("`srz web`", url)?,
+                tags: crate::db::normalize_tags(tags)?,
             }),
-            Commands::Document { path } => Ok(ResolvedAction::Document {
+            Commands::Document { path, tags } => Ok(ResolvedAction::Document {
                 path: validate_doc_path("`srz document`", "`srz web`", path)?,
+                tags: crate::db::normalize_tags(tags)?,
             }),
-            Commands::Book { title, author } => Ok(ResolvedAction::Book {
+            Commands::Book {
+                title,
+                author,
+                tags,
+            } => Ok(ResolvedAction::Book {
                 title: validate_non_empty("Book title", title)?,
                 author: trim_non_empty(author.as_deref()),
+                tags: crate::db::normalize_tags(tags)?,
             }),
-            Commands::Stdin => Ok(ResolvedAction::Stdin),
-            Commands::History { limit } if *limit == 0 => {
-                anyhow::bail!("--limit must be greater than 0");
+            Commands::Stdin { tags } => Ok(ResolvedAction::Stdin {
+                tags: crate::db::normalize_tags(tags)?,
+            }),
+            Commands::History { limit, tags } => {
+                if *limit == 0 {
+                    anyhow::bail!("--limit must be greater than 0");
+                }
+                crate::db::normalize_tags(tags)?;
+                Ok(ResolvedAction::Subcommand(&self.command))
             }
-            Commands::Find { query } => {
-                validate_non_empty("Search query", query)?;
+            Commands::Show { id } => {
+                if *id <= 0 {
+                    anyhow::bail!("Summary ID must be greater than 0");
+                }
+                Ok(ResolvedAction::Subcommand(&self.command))
+            }
+            Commands::Find { query, tags } => {
+                let norm_tags = crate::db::normalize_tags(tags)?;
+                if let Some(q) = query.as_deref() {
+                    validate_non_empty("Search query", q)?;
+                } else if norm_tags.is_empty() {
+                    anyhow::bail!("Provide a search query or at least one `--tag`");
+                }
                 Ok(ResolvedAction::Subcommand(&self.command))
             }
             Commands::Ask {
@@ -788,6 +850,7 @@ impl Cli {
                 topic,
                 timeframe,
                 limit,
+                tags,
             } => {
                 let max_limit = crate::sources::news::MAX_NEWS_LIMIT;
                 if *limit == 0 || *limit > max_limit {
@@ -804,6 +867,7 @@ impl Cli {
                     topic: clean_topic,
                     timeframe: *timeframe,
                     limit: *limit,
+                    tags: crate::db::normalize_tags(tags)?,
                 })
             }
             cmd => Ok(ResolvedAction::Subcommand(cmd)),
