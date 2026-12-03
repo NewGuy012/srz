@@ -261,8 +261,20 @@ fn extract_domain(url: &str) -> Option<String> {
         .flatten()
 }
 
-fn summary_cache_key(target_type: &str, style: &str, model: &str, identifier: &str) -> String {
-    format!("{target_type}\0{style}\0{model}\0{}", identifier.trim())
+fn summary_cache_key(
+    target_type: &str,
+    style: &str,
+    model: &str,
+    identifier: &str,
+    opts_hash: Option<&str>,
+) -> String {
+    match opts_hash {
+        Some(h) if !h.is_empty() => format!(
+            "{target_type}\0{style}\0{model}\0{}\0opt:{h}",
+            identifier.trim()
+        ),
+        _ => format!("{target_type}\0{style}\0{model}\0{}", identifier.trim()),
+    }
 }
 
 fn escape_yaml_string(s: &str) -> String {
@@ -489,6 +501,16 @@ impl Database {
         record: &NewSummaryRecord<'_>,
         cache_key: Option<&str>,
     ) -> Result<()> {
+        self.record_summary_with_opts(record, cache_key, None)
+            .map(|_| ())
+    }
+
+    pub fn record_summary_with_opts(
+        &self,
+        record: &NewSummaryRecord<'_>,
+        cache_key: Option<&str>,
+        opts_hash: Option<&str>,
+    ) -> Result<i64> {
         self.write_txn(|write_txn| {
             let id = next_meta_id(write_txn, "next_history_id")?;
             let item = LibraryItem {
@@ -516,12 +538,17 @@ impl Database {
                 hist_table.insert(id, bytes.as_slice())?;
             }
             if let Some(ck) = cache_key {
-                let composite =
-                    summary_cache_key(record.target_type, record.style, record.model, ck);
+                let composite = summary_cache_key(
+                    record.target_type,
+                    record.style,
+                    record.model,
+                    ck,
+                    opts_hash,
+                );
                 let mut ck_table = write_txn.open_table(TABLE_CACHE_KEY_TO_ID)?;
                 ck_table.insert(composite.as_str(), id)?;
             }
-            Ok(())
+            Ok(id as i64)
         })
     }
 
@@ -1053,17 +1080,23 @@ impl Database {
         identifier: &str,
         style: &str,
         model: &str,
+        opts_hash: Option<&str>,
         ttl: Duration,
     ) -> Option<crate::storage::cache::CachedSummary> {
         let read_txn = self.db.begin_read().ok()?;
         let ck_table = read_txn.open_table(TABLE_CACHE_KEY_TO_ID).ok()?;
         let hist_table = read_txn.open_table(TABLE_HISTORY).ok()?;
-        let composite = summary_cache_key(target_type, style, model, identifier);
+        let composite = summary_cache_key(target_type, style, model, identifier, opts_hash);
         let id_val = ck_table
             .get(composite.as_str())
             .ok()
             .flatten()
-            .or_else(|| ck_table.get(identifier.trim()).ok().flatten())?;
+            .or_else(|| {
+                opts_hash
+                    .is_none()
+                    .then(|| ck_table.get(identifier.trim()).ok().flatten())
+                    .flatten()
+            })?;
         let val = hist_table.get(id_val.value()).ok()??;
         let item = serde_json::from_slice::<LibraryItem>(val.value()).ok()?;
         let created_secs = parse_iso_to_unix_secs(&item.created_at)?;
@@ -1461,16 +1494,42 @@ mod tests {
         }
         let ttl = Duration::from_secs(3600);
         assert_eq!(
-            db.get_cached_summary("web", url, "concise", "m1", ttl)
+            db.get_cached_summary("web", url, "concise", "m1", None, ttl)
                 .unwrap()
                 .summary,
             "Concise summary"
         );
         assert_eq!(
-            db.get_cached_summary("web", url, "detailed", "m1", ttl)
+            db.get_cached_summary("web", url, "detailed", "m1", None, ttl)
                 .unwrap()
                 .summary,
             "Detailed summary"
+        );
+        db.record_summary_with_opts(
+            &NewSummaryRecord {
+                style: "concise",
+                model: "m1",
+                ..make_summary("web", "Title", None, Some(url), "Spanish summary")
+            },
+            Some(url),
+            Some("deadbeef12345678"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_cached_summary("web", url, "concise", "m1", Some("deadbeef12345678"), ttl)
+                .unwrap()
+                .summary,
+            "Spanish summary"
+        );
+        assert!(
+            db.get_cached_summary("web", url, "concise", "m1", Some("otherhash00000000"), ttl)
+                .is_none()
+        );
+        assert_eq!(
+            db.get_cached_summary("web", url, "concise", "m1", None, ttl)
+                .unwrap()
+                .summary,
+            "Concise summary"
         );
     }
 

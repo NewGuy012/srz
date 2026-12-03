@@ -29,6 +29,19 @@ impl SummaryStyle {
         }
     }
 
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("concise") {
+            Some(Self::Concise)
+        } else if trimmed.eq_ignore_ascii_case("detailed") {
+            Some(Self::Detailed)
+        } else if trimmed.eq_ignore_ascii_case("bullets") {
+            Some(Self::Bullets)
+        } else {
+            None
+        }
+    }
+
     /// Default completion token limit suited for each style when not explicitly overridden.
     pub fn default_max_tokens(&self) -> u32 {
         match self {
@@ -50,6 +63,116 @@ impl SummaryStyle {
                 "Provide a structured summary formatted as clear, concise bullet points highlighting key insights."
             }
         }
+    }
+}
+
+const DEFAULT_CUSTOM_STYLE_MAX_TOKENS: u32 = 2048;
+const MAX_LANG_CHARS: usize = 64;
+const MAX_FOCUS_CHARS: usize = 512;
+
+#[derive(Clone, Default, Debug, Deserialize, PartialEq, Eq)]
+pub struct StyleConfig {
+    pub prompt: String,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedStyle {
+    pub name: String,
+    pub prompt: String,
+    pub default_max_tokens: u32,
+    pub is_builtin: bool,
+}
+
+impl ResolvedStyle {
+    pub fn from_builtin(style: SummaryStyle) -> Self {
+        Self {
+            name: style.as_str().to_string(),
+            prompt: style.prompt_guidance().to_string(),
+            default_max_tokens: style.default_max_tokens(),
+            is_builtin: true,
+        }
+    }
+
+    pub fn resolve(raw_name: &str, custom_styles: &HashMap<String, StyleConfig>) -> Result<Self> {
+        let name = validate_inline_option("--style", raw_name, 64)?;
+        let custom = custom_styles.get_key_value(name).or_else(|| {
+            custom_styles
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        });
+
+        if let Some((matched_name, cfg)) = custom {
+            let prompt = cfg.prompt.trim();
+            if prompt.is_empty() {
+                anyhow::bail!(
+                    "Custom style '{matched_name}' in config.toml must have a non-empty prompt"
+                );
+            }
+            if prompt
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                anyhow::bail!(
+                    "Custom style '{matched_name}' prompt contains unsupported control characters"
+                );
+            }
+            if cfg.max_tokens == Some(0) {
+                anyhow::bail!("Custom style '{matched_name}' max_tokens must be greater than 0");
+            }
+            return Ok(Self {
+                name: matched_name.clone(),
+                prompt: prompt.to_string(),
+                default_max_tokens: cfg.max_tokens.unwrap_or(DEFAULT_CUSTOM_STYLE_MAX_TOKENS),
+                is_builtin: false,
+            });
+        }
+
+        if let Some(builtin) = SummaryStyle::from_str_name(name) {
+            return Ok(Self::from_builtin(builtin));
+        }
+
+        let safe_name = crate::ui::sanitize_title(name);
+        if custom_styles.is_empty() {
+            anyhow::bail!(
+                "Unknown summary style '{safe_name}'. Built-in styles: concise, bullets, detailed"
+            );
+        }
+        let mut custom_names: Vec<&str> = custom_styles.keys().map(String::as_str).collect();
+        custom_names.sort_unstable();
+        anyhow::bail!(
+            "Unknown summary style '{safe_name}'. Built-in styles: concise, bullets, detailed (custom: {})",
+            custom_names.join(", ")
+        );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptOptions {
+    pub style: ResolvedStyle,
+    pub lang: Option<String>,
+    pub focus: Option<String>,
+}
+
+impl PromptOptions {
+    /// Returns a 16-hex-char cache-key fingerprint when custom style/lang/focus alters output.
+    /// Built-in styles with no `--lang` and no `--focus` return `None` for legacy key compatibility.
+    pub fn cache_fingerprint(&self) -> Option<String> {
+        if self.style.is_builtin && self.lang.is_none() && self.focus.is_none() {
+            return None;
+        }
+        let mut raw = String::new();
+        raw.push_str(&self.style.prompt);
+        raw.push('\0');
+        if let Some(lang) = &self.lang {
+            raw.push_str(&lang.to_lowercase());
+        }
+        raw.push('\0');
+        if let Some(focus) = &self.focus {
+            raw.push_str(focus);
+        }
+        let hex = crate::system::sha256::sha256_hex(raw.as_bytes());
+        Some(hex[..16].to_string())
     }
 }
 
@@ -161,9 +284,20 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "")]
     pub api_key: String,
 
-    /// Output summary style
-    #[arg(long, global = true, value_enum, default_value = "concise")]
-    pub style: SummaryStyle,
+    /// Output summary style (built-in: concise, bullets, detailed, or custom `[styles.<name>]`)
+    #[arg(long, global = true, default_value = "concise")]
+    pub style: String,
+
+    /// Output language for summaries and answers (e.g. "English", "Japanese", "Spanish")
+    #[arg(long, global = true)]
+    pub lang: Option<String>,
+
+    /// Optional focus or custom instruction for the summary
+    #[arg(long, global = true)]
+    pub focus: Option<String>,
+
+    #[arg(skip)]
+    resolved_style: Option<ResolvedStyle>,
 
     /// Maximum tokens to generate (defaults to the active `--style` preset)
     #[arg(long, global = true)]
@@ -230,6 +364,8 @@ impl fmt::Debug for Cli {
             .field("model", &self.model)
             .field("api_key", &redact_secret(&self.api_key))
             .field("style", &self.style)
+            .field("lang", &self.lang)
+            .field("focus", &self.focus)
             .field("max_tokens", &self.max_tokens)
             .field("context_window", &self.context_window)
             .field("no_cache", &self.no_cache)
@@ -500,15 +636,43 @@ fn validate_non_empty<'a>(label: &str, value: &'a str) -> Result<&'a str> {
     Ok(trimmed)
 }
 
+fn validate_inline_option<'a>(label: &str, value: &'a str, max_chars: usize) -> Result<&'a str> {
+    let trimmed = validate_non_empty(label, value)?;
+    if trimmed.chars().any(char::is_control) {
+        anyhow::bail!("{label} must not contain control characters");
+    }
+    if trimmed.chars().count() > max_chars {
+        anyhow::bail!("{label} exceeds maximum length of {max_chars} characters");
+    }
+    Ok(trimmed)
+}
+
 fn trim_non_empty(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl Cli {
+    /// Returns the resolved style (`config.styles` or built-in preset).
+    pub fn resolved_style(&self) -> ResolvedStyle {
+        self.resolved_style.clone().unwrap_or_else(|| {
+            ResolvedStyle::resolve(&self.style, &HashMap::new())
+                .unwrap_or_else(|_| ResolvedStyle::from_builtin(SummaryStyle::Concise))
+        })
+    }
+
+    /// Returns the resolved prompt options (`style`, `lang`, `focus`).
+    pub fn prompt_options(&self) -> PromptOptions {
+        PromptOptions {
+            style: self.resolved_style(),
+            lang: trim_non_empty(self.lang.as_deref()).map(str::to_string),
+            focus: trim_non_empty(self.focus.as_deref()).map(str::to_string),
+        }
+    }
+
     /// Returns the explicit `--max-tokens` / config value or the active `--style` default.
     pub fn effective_max_tokens(&self) -> u32 {
         self.max_tokens
-            .unwrap_or_else(|| self.style.default_max_tokens())
+            .unwrap_or_else(|| self.resolved_style().default_max_tokens)
     }
 
     pub fn stream_mode<'a>(&self, header_title: &'a str) -> crate::llm::StreamMode<'a> {
@@ -522,6 +686,15 @@ impl Cli {
     pub fn resolve_action(&self) -> Result<ResolvedAction<'_>> {
         validate_non_empty("--base-url", &self.base_url)?;
         validate_non_empty("--model", &self.model)?;
+        if self.resolved_style.is_none() {
+            ResolvedStyle::resolve(&self.style, &HashMap::new())?;
+        }
+        if let Some(lang) = self.lang.as_deref() {
+            validate_inline_option("--lang", lang, MAX_LANG_CHARS)?;
+        }
+        if let Some(focus) = self.focus.as_deref() {
+            validate_inline_option("--focus", focus, MAX_FOCUS_CHARS)?;
+        }
         if self.max_tokens == Some(0) {
             anyhow::bail!("--max-tokens must be greater than 0");
         }
@@ -700,8 +873,8 @@ impl Cli {
             (opt $field:ident) => {
                 if !was_provided(stringify!($field))
                     && let Some(val) = profile
-                        .and_then(|p| p.$field)
-                        .or_else(|| config.settings.$field)
+                        .and_then(|p| p.$field.clone())
+                        .or_else(|| config.settings.$field.clone())
                 {
                     self.$field = Some(val);
                 }
@@ -712,6 +885,7 @@ impl Cli {
         apply_cfg!(model, env: "OPENAI_MODEL");
         apply_cfg!(api_key, env: "OPENAI_API_KEY");
         apply_cfg!(style);
+        apply_cfg!(opt lang);
         apply_cfg!(opt max_tokens);
         apply_cfg!(no_cache);
         apply_cfg!(quiet);
@@ -723,6 +897,16 @@ impl Cli {
 
         self.base_url = validate_non_empty("base_url", &self.base_url)?.to_string();
         self.model = validate_non_empty("model", &self.model)?.to_string();
+        if let Some(lang) = self.lang.as_deref() {
+            self.lang = Some(validate_inline_option("--lang", lang, MAX_LANG_CHARS)?.to_string());
+        }
+        if let Some(focus) = self.focus.as_deref() {
+            self.focus =
+                Some(validate_inline_option("--focus", focus, MAX_FOCUS_CHARS)?.to_string());
+        }
+        let resolved = ResolvedStyle::resolve(&self.style, &config.styles)?;
+        self.style = resolved.name.clone();
+        self.resolved_style = Some(resolved);
         Ok(())
     }
 }
@@ -775,7 +959,8 @@ pub struct ProfileConfig {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
-    pub style: Option<SummaryStyle>,
+    pub style: Option<String>,
+    pub lang: Option<String>,
     pub max_tokens: Option<u32>,
     pub no_cache: Option<bool>,
     pub quiet: Option<bool>,
@@ -793,6 +978,7 @@ impl fmt::Debug for ProfileConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_deref().map(redact_secret))
             .field("style", &self.style)
+            .field("lang", &self.lang)
             .field("max_tokens", &self.max_tokens)
             .field("no_cache", &self.no_cache)
             .field("quiet", &self.quiet)
@@ -848,6 +1034,8 @@ pub struct Config {
     pub settings: ProfileConfig,
     #[serde(default)]
     pub profiles: HashMap<String, ProfileConfig>,
+    #[serde(default)]
+    pub styles: HashMap<String, StyleConfig>,
     #[serde(default)]
     pub cache: Option<CacheConfig>,
 }
@@ -925,8 +1113,11 @@ model = "{model}"
 context_window = {}
 api_key = ""
 
-# Default summary style: concise (default), detailed, bullets
+# Default summary style: concise (default), detailed, bullets, or custom [styles.<name>]
 style = "concise"
+
+# Optional default output language (e.g. "English", "Japanese", "Spanish")
+# lang = "English"
 
 # Maximum completion tokens (defaults to active style preset if unset)
 # max_tokens = 8192
@@ -971,6 +1162,11 @@ api_key = ""
 style = "detailed"
 context_window = {}
 max_tokens = 8192
+
+# Optional custom prompt styles (invoke with `--style <name>`)
+# [styles.pr-review]
+# prompt = "Review this diff for correctness bugs, edge cases, and security risks."
+# max_tokens = 2048
 "#,
             hw.total_memory_gb,
             hw.tier.display_name(),
@@ -995,7 +1191,7 @@ mod tests {
             Some("http://localhost:9931/v1")
         );
         assert!(cfg.settings.model.is_some());
-        assert_eq!(cfg.settings.style, Some(SummaryStyle::Concise));
+        assert_eq!(cfg.settings.style.as_deref(), Some("concise"));
         assert_eq!(cfg.settings.max_tokens, None);
         assert!(
             cfg.profiles
@@ -1127,11 +1323,81 @@ mod tests {
             &["srz", "ask", "--web", "https://a.com", "--resume", "1"][..],
             &["srz", "ask", "--chats", "What happened?"][..],
             &["srz", "find", "   "][..],
+            &["srz", "book", "Dune", "--lang", "   "][..],
+            &["srz", "book", "Dune", "--lang", "en\x1b[31m"][..],
+            &["srz", "book", "Dune", "--focus", "   "][..],
+            &["srz", "book", "Dune", "--focus", "line1\nline2"][..],
+            &["srz", "book", "Dune", "--style", "nonexistent"][..],
         ] {
             assert!(
                 Cli::parse_from(invalid).resolve_action().is_err(),
                 "{invalid:?}"
             );
         }
+
+        let style_cfg: Config = toml::from_str(
+            "[styles.eli5]\nprompt = \"Explain simply.\"\nmax_tokens = 777\n\
+             [styles.empty]\nprompt = \"   \"\n",
+        )
+        .unwrap();
+        let eli5 = apply(
+            &["srz", "book", "Dune", "--style", "ELI5"],
+            &style_cfg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(eli5.style, "eli5");
+        assert_eq!(eli5.effective_max_tokens(), 777);
+        assert_eq!(
+            apply(
+                &[
+                    "srz",
+                    "book",
+                    "Dune",
+                    "--style",
+                    "eli5",
+                    "--max-tokens",
+                    "900"
+                ],
+                &style_cfg,
+                false
+            )
+            .unwrap()
+            .effective_max_tokens(),
+            900
+        );
+        assert!(
+            apply(
+                &["srz", "book", "Dune", "--style", "empty"],
+                &style_cfg,
+                false
+            )
+            .is_err()
+        );
+
+        let base_opts = PromptOptions {
+            style: ResolvedStyle::from_builtin(SummaryStyle::Concise),
+            lang: None,
+            focus: None,
+        };
+        assert_eq!(base_opts.cache_fingerprint(), None);
+        let lang_opts = PromptOptions {
+            lang: Some("Japanese".into()),
+            ..base_opts.clone()
+        };
+        let lang_ci = PromptOptions {
+            lang: Some("japanese".into()),
+            ..base_opts.clone()
+        };
+        assert!(lang_opts.cache_fingerprint().is_some());
+        assert_eq!(lang_opts.cache_fingerprint(), lang_ci.cache_fingerprint());
+        let focus_opts = PromptOptions {
+            focus: Some("bugs".into()),
+            ..base_opts
+        };
+        assert_ne!(
+            lang_opts.cache_fingerprint(),
+            focus_opts.cache_fingerprint()
+        );
     }
 }

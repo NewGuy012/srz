@@ -101,7 +101,6 @@ fn test_cli_action_resolution_and_validation() {
         "srz",
         "srz Dune",
         "srz --unknown-flag-xyz",
-        "srz book Dune --style super-long",
         "srz ask --web https://a.com --document a.txt",
         "srz ask target question",
     ] {
@@ -110,12 +109,17 @@ fn test_cli_action_resolution_and_validation() {
             "{bad}"
         );
     }
+    assert!(
+        Cli::parse_from(["srz", "book", "Dune", "--style", "super-long"])
+            .resolve_action()
+            .is_err()
+    );
 }
 
 #[test]
 fn test_cli_global_flags_and_stream_mode() {
     let cli = Cli::parse_from(["srz", "book", "Dune"]);
-    assert_eq!(cli.style, SummaryStyle::Concise);
+    assert_eq!(cli.style, "concise");
     assert_eq!(cli.paging, PagingMode::Auto);
     assert_eq!(
         Cli::parse_from(["srz", "book", "Dune", "--style", "detailed"]).effective_max_tokens(),
@@ -137,9 +141,10 @@ fn test_cli_global_flags_and_stream_mode() {
 #[test]
 fn test_config_toml_deserialization_and_cli_merge() {
     let config: Config = toml::from_str(
-        "base_url = \"http://localhost:11434/v1\"\nmodel = \"llama3:8b\"\nstyle = \"bullets\"\n\
+        "base_url = \"http://localhost:11434/v1\"\nmodel = \"llama3:8b\"\nstyle = \"bullets\"\nlang = \"English\"\n\
          [cache]\nmax_size_mb = 750\npages_ttl_days = 3\nnews_ttl_hours = 4\nauto_prune = false\n\
-         [profiles.deep]\nmodel = \"deepseek-r1:14b\"\nstyle = \"detailed\"\ncontext_window = 65536\n",
+         [profiles.deep]\nmodel = \"deepseek-r1:14b\"\nstyle = \"detailed\"\ncontext_window = 65536\n\
+         [styles.pr-review]\nprompt = \"Review diff for bugs and regressions.\"\nmax_tokens = 1234\n",
     )
     .unwrap();
     let policy = config.cache.as_ref().unwrap().to_policy();
@@ -148,16 +153,45 @@ fn test_config_toml_deserialization_and_cli_merge() {
     assert_eq!(policy.news_ttl, Duration::from_secs(4 * 3600));
     assert_eq!(policy.auto_prune_interval, Duration::MAX);
 
-    let apply = |cmd: &str| {
-        let v: Vec<_> = cmd.split_whitespace().collect();
-        let m = Cli::command().get_matches_from(v);
+    let apply = |argv: &[&str]| {
+        let m = Cli::command().get_matches_from(argv);
         let mut args = Cli::from_arg_matches(&m).unwrap();
         args.apply_config(&config, Some(&m)).map(|()| args)
     };
-    let args = apply("srz book Dune --base-url http://cli/v1 --profile deep").unwrap();
+    let args = apply(&[
+        "srz",
+        "book",
+        "Dune",
+        "--base-url",
+        "http://cli/v1",
+        "--profile",
+        "deep",
+    ])
+    .unwrap();
     assert_eq!(args.base_url, "http://cli/v1");
     assert_eq!(args.model, "deepseek-r1:14b");
-    assert_eq!(args.style, SummaryStyle::Detailed);
+    assert_eq!(args.style, "detailed");
+    assert_eq!(args.lang.as_deref(), Some("English"));
     assert_eq!(args.context_window, Some(65536));
-    assert!(apply("srz book Dune --profile nope").is_err());
+
+    let custom = apply(&[
+        "srz",
+        "stdin",
+        "--style",
+        "pr-review",
+        "--lang",
+        "Japanese",
+        "--focus",
+        "security regressions",
+    ])
+    .unwrap();
+    assert_eq!(custom.style, "pr-review");
+    assert_eq!(custom.effective_max_tokens(), 1234);
+    let opts = custom.prompt_options();
+    assert!(!opts.style.is_builtin);
+    assert_eq!(opts.lang.as_deref(), Some("Japanese"));
+    assert_eq!(opts.focus.as_deref(), Some("security regressions"));
+    assert!(opts.cache_fingerprint().is_some());
+    assert!(apply(&["srz", "book", "Dune", "--profile", "nope"]).is_err());
+    assert!(apply(&["srz", "book", "Dune", "--style", "missing-style"]).is_err());
 }

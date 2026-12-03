@@ -1,4 +1,4 @@
-use crate::config::{NewsTimeframe, SECS_PER_DAY, SummaryStyle};
+use crate::config::{NewsTimeframe, PromptOptions, SECS_PER_DAY};
 use crate::engine::ServerCapabilities;
 use crate::fs_util;
 use crate::scraper::ScrapedPage;
@@ -560,7 +560,7 @@ impl Cache {
         &self,
         target_type: &str,
         identifier: &str,
-        style: SummaryStyle,
+        opts: &PromptOptions,
         model: &str,
     ) -> Option<CachedSummary> {
         let ttl = if target_type == "news" {
@@ -568,8 +568,15 @@ impl Cache {
         } else {
             self.policy.summaries_ttl
         };
-        self.cached_db()?
-            .get_cached_summary(target_type, identifier, style.as_str(), model, ttl)
+        let fp = opts.cache_fingerprint();
+        self.cached_db()?.get_cached_summary(
+            target_type,
+            identifier,
+            &opts.style.name,
+            model,
+            fp.as_deref(),
+            ttl,
+        )
     }
 
     pub fn get_server_capabilities(
@@ -597,7 +604,16 @@ impl Cache {
 mod tests {
     use super::super::make_summary;
     use super::*;
+    use crate::config::{ResolvedStyle, SummaryStyle};
     use crate::storage::db::NewSummaryRecord;
+
+    fn prompt_opts(style: SummaryStyle) -> PromptOptions {
+        PromptOptions {
+            style: ResolvedStyle::from_builtin(style),
+            lang: None,
+            focus: None,
+        }
+    }
 
     fn test_cache() -> (crate::fs_util::TempDir, Cache) {
         let tmp = crate::fs_util::tempdir().expect("Failed to create temporary directory");
@@ -687,7 +703,12 @@ mod tests {
         .unwrap();
         assert!(
             disabled
-                .get_summary("book", &key, SummaryStyle::Detailed, "gemma-4")
+                .get_summary(
+                    "book",
+                    &key,
+                    &prompt_opts(SummaryStyle::Detailed),
+                    "gemma-4"
+                )
                 .is_none()
         );
         assert_eq!(disabled.stats().pages, 1);
@@ -697,7 +718,12 @@ mod tests {
         let reopened = Cache::with_dir(tmp.path().to_path_buf(), true);
         assert!(
             reopened
-                .get_summary("book", &key, SummaryStyle::Detailed, "gemma-4")
+                .get_summary(
+                    "book",
+                    &key,
+                    &prompt_opts(SummaryStyle::Detailed),
+                    "gemma-4"
+                )
                 .is_some()
         );
         assert!(reopened.clean().unwrap().total_files >= 2);
@@ -769,7 +795,12 @@ mod tests {
         .unwrap();
         assert!(
             cache
-                .get_summary("news", &news_key, SummaryStyle::Concise, "default")
+                .get_summary(
+                    "news",
+                    &news_key,
+                    &prompt_opts(SummaryStyle::Concise),
+                    "default"
+                )
                 .is_some()
         );
         assert!(
@@ -777,7 +808,7 @@ mod tests {
                 .get_summary(
                     "news",
                     &Cache::news_cache_title("python language news", NewsTimeframe::Day),
-                    SummaryStyle::Concise,
+                    &prompt_opts(SummaryStyle::Concise),
                     "default"
                 )
                 .is_none()
@@ -785,7 +816,12 @@ mod tests {
         db.backdate_for_test("News: python language news", 10800);
         assert!(
             cache
-                .get_summary("news", &news_key, SummaryStyle::Concise, "default")
+                .get_summary(
+                    "news",
+                    &news_key,
+                    &prompt_opts(SummaryStyle::Concise),
+                    "default"
+                )
                 .is_none()
         );
     }

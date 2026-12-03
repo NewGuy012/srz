@@ -265,8 +265,15 @@ pub(super) async fn handle_file(
     ));
 
     let mode = args.stream_mode(&title);
+    let prompt_opts = args.prompt_options();
     let output = llm
-        .summarize_document_counted(&title, Some(&canonical_str), &doc.content, args.style, mode)
+        .summarize_document_counted(
+            &title,
+            Some(&canonical_str),
+            &doc.content,
+            &prompt_opts,
+            mode,
+        )
         .await?;
 
     Ok(SummaryOutcome::from_llm(
@@ -323,8 +330,9 @@ pub(super) async fn handle_stdin(
     Ui::info(&format!("Read {word_count} words from standard input"));
 
     let mode = args.stream_mode(&title);
+    let prompt_opts = args.prompt_options();
     let output = llm
-        .summarize_document_counted(&title, Some("stdin"), &content, args.style, mode)
+        .summarize_document_counted(&title, Some("stdin"), &content, &prompt_opts, mode)
         .await?;
 
     Ok(SummaryOutcome::from_llm(
@@ -347,12 +355,13 @@ pub(super) async fn summarize_fetched_web_page(
     ));
 
     let mode = args.stream_mode(&title_display);
+    let prompt_opts = args.prompt_options();
     let output = llm
         .summarize_document_counted(
             page.title.as_deref().unwrap_or("Untitled Webpage"),
             Some(url),
             &page.content,
-            args.style,
+            &prompt_opts,
             mode,
         )
         .await?;
@@ -430,8 +439,15 @@ pub(super) async fn handle_news(
 
     let mode = args.stream_mode(&title_display);
     let author_str = format!("{} news sources", sources.len());
+    let prompt_opts = args.prompt_options();
     let output = llm
-        .summarize_news_digest(topic, timeframe.display_label(), &digest, args.style, mode)
+        .summarize_news_digest(
+            topic,
+            timeframe.display_label(),
+            &digest,
+            &prompt_opts,
+            mode,
+        )
         .await?;
 
     Ok(SummaryOutcome::from_llm(
@@ -731,12 +747,13 @@ pub(super) async fn summarize_prepared_book(
         Some((url, _, content, wc)) => (Some(url), wc, Some(content)),
         None => (None, 0, None),
     };
+    let prompt_opts = args.prompt_options();
     let output = llm
         .summarize_book(
             &prep.resolved_title,
             author.as_deref(),
             source_url.as_deref().zip(grounded.as_deref()),
-            args.style,
+            &prompt_opts,
             mode,
         )
         .await?;
@@ -850,12 +867,14 @@ pub(super) fn present_summary_outcome(
     if !outcome.cached
         && let Some(db) = open_db_or_warn(cache)
     {
+        let prompt_opts = args.prompt_options();
+        let opts_fp = prompt_opts.cache_fingerprint();
         let record = NewSummaryRecord {
             target_type: outcome.target_type,
             title: &outcome.title,
             author: outcome.author.as_deref(),
             url: outcome.url.as_deref(),
-            style: args.style.as_str(),
+            style: &prompt_opts.style.name,
             model: &args.model,
             word_count: outcome.word_count,
             prompt_tokens: outcome.prompt_tokens,
@@ -865,7 +884,9 @@ pub(super) fn present_summary_outcome(
             summary: &outcome.summary,
             reasoning: outcome.reasoning.as_deref(),
         };
-        if let Err(err) = db.record_summary(&record, outcome.cache_key.as_deref()) {
+        if let Err(err) =
+            db.record_summary_with_opts(&record, outcome.cache_key.as_deref(), opts_fp.as_deref())
+        {
             Ui::warn(&format!("Failed to save summary to database: {err:#}"));
         }
         if args.open
@@ -927,7 +948,12 @@ mod tests {
         present_summary_outcome(outcome, &args, &cache).unwrap();
 
         let cached = cache
-            .get_summary("web", "https://example.com", args.style, "gemma-4")
+            .get_summary(
+                "web",
+                "https://example.com",
+                &args.prompt_options(),
+                "gemma-4",
+            )
             .unwrap();
         assert_eq!(cached.title, "Example JSON Summary");
         assert_eq!(cached.summary, "Concise JSON test summary.");

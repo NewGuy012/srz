@@ -216,14 +216,30 @@ fn handle_config(
             println!("# Active srz Configuration");
             println!("base_url = {:?}", args.base_url);
             println!("model = {:?}", args.model);
-            println!("style = {:?}", args.style.as_str());
+            println!("style = {:?}", args.style);
+            if let Some(lang) = args.prompt_options().lang {
+                println!("lang = {:?}", lang);
+            }
+            if let Some(focus) = args.prompt_options().focus {
+                println!("focus = {:?}", focus);
+            }
             println!("max_tokens = {}", args.effective_max_tokens());
             if let Some(profile_name) = &args.profile {
                 println!("active_profile = {:?}", profile_name);
             }
             if !config.profiles.is_empty() {
                 println!("\n# Configured profiles in config.toml:");
-                for name in config.profiles.keys() {
+                let mut names: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
+                names.sort_unstable();
+                for name in names {
+                    println!("- {}", crate::ui::sanitize_title(name));
+                }
+            }
+            if !config.styles.is_empty() {
+                println!("\n# Configured custom styles in config.toml:");
+                let mut names: Vec<&str> = config.styles.keys().map(String::as_str).collect();
+                names.sort_unstable();
+                for name in names {
                     println!("- {}", crate::ui::sanitize_title(name));
                 }
             }
@@ -297,7 +313,8 @@ fn try_cached_summary(action: &ResolvedAction<'_>, args: &Cli, cache: &Cache) ->
     };
 
     if let Some((target_type, id, fallback_url, label)) = cache_probe
-        && let Some(cached) = cache.get_summary(target_type, &id, args.style, &args.model)
+        && let Some(cached) =
+            cache.get_summary(target_type, &id, &args.prompt_options(), &args.model)
     {
         Ui::info(&format!(
             "Loaded {label} from local cache (pass `--no-cache` to refresh)."
@@ -593,6 +610,9 @@ fn ps_array(words: &str) -> String {
 }
 
 fn possible_vals(arg: &clap::Arg) -> String {
+    if arg.get_id().as_str() == "style" {
+        return "concise bullets detailed".to_string();
+    }
     arg.get_possible_values()
         .into_iter()
         .filter(|pv| !pv.is_hide_set())

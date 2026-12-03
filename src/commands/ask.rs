@@ -524,6 +524,7 @@ pub(super) async fn handle_ask(
 }
 
 fn build_chat_messages<'a>(
+    system_prompt: &'a str,
     initial_context: &'a str,
     turn_context: &'a str,
     history_slice: &'a [(String, String)],
@@ -534,7 +535,7 @@ fn build_chat_messages<'a>(
     let mut messages = Vec::with_capacity(history_slice.len() * 2 + 2);
     messages.push(RequestMessage {
         role: "system",
-        content: ASK_SYSTEM_PROMPT,
+        content: system_prompt,
     });
 
     if let Some((first_q, first_ans)) = history_slice.first() {
@@ -604,9 +605,16 @@ async fn ask_turn(
     }
     let history_slice = &history[start_idx..];
 
+    let system_prompt: Cow<'static, str> = match ctx.args.prompt_options().lang {
+        Some(lang) => Cow::Owned(format!(
+            "{ASK_SYSTEM_PROMPT}\nOutput language: Write the entire response in {lang}."
+        )),
+        None => Cow::Borrowed(ASK_SYSTEM_PROMPT),
+    };
     let mut first_buf = String::new();
     let mut last_buf = String::new();
     let messages = build_chat_messages(
+        system_prompt.as_ref(),
         initial_context,
         turn_context,
         history_slice,
@@ -746,7 +754,15 @@ mod tests {
     #[test]
     fn test_build_chat_messages_preserves_kv_prefix_and_turn_context() {
         let (mut first, mut last) = (String::new(), String::new());
-        let single = build_chat_messages("Ctx1", "Ctx1", &[], "Q1", &mut first, &mut last);
+        let single = build_chat_messages(
+            ASK_SYSTEM_PROMPT,
+            "Ctx1",
+            "Ctx1",
+            &[],
+            "Q1",
+            &mut first,
+            &mut last,
+        );
         assert_eq!(
             single.iter().map(|m| m.role).collect::<Vec<_>>(),
             ["system", "user"]
@@ -756,10 +772,27 @@ mod tests {
         // Stable KV prefix: Turn 1 keeps Ctx1; Turn 2 adds Ctx2 only when truncated differently.
         let history = vec![("Q1".into(), "A1".into())];
         assert_eq!(
-            build_chat_messages("Ctx1", "Ctx1", &history, "Q2", &mut first, &mut last)[3].content,
+            build_chat_messages(
+                ASK_SYSTEM_PROMPT,
+                "Ctx1",
+                "Ctx1",
+                &history,
+                "Q2",
+                &mut first,
+                &mut last
+            )[3]
+            .content,
             "Q2"
         );
-        let diff_ctx = build_chat_messages("Ctx1", "Ctx2", &history, "Q2", &mut first, &mut last);
+        let diff_ctx = build_chat_messages(
+            ASK_SYSTEM_PROMPT,
+            "Ctx1",
+            "Ctx2",
+            &history,
+            "Q2",
+            &mut first,
+            &mut last,
+        );
         assert!(diff_ctx[1].content.starts_with("Ctx1"));
         assert!(
             diff_ctx[3].content.starts_with("Ctx2")
@@ -782,6 +815,7 @@ mod tests {
         assert_eq!(ctx.initial_context("Turn1Ctx"), "Turn1Ctx");
         ctx.first_turn_context = Some("Turn1Ctx".into());
         let turn2 = build_chat_messages(
+            ASK_SYSTEM_PROMPT,
             ctx.initial_context("Turn2Ctx"),
             "Turn2Ctx",
             &history,
