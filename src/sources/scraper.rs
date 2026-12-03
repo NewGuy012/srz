@@ -190,10 +190,38 @@ pub(super) async fn send_checked(
 }
 
 /// Reads response body bytes up to `max_bytes`, failing if content length or streamed bytes exceed `max_bytes`.
+fn maybe_gunzip(bytes: Vec<u8>, is_gzip: bool, max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    if !is_gzip {
+        return Ok(bytes);
+    }
+    let decoder = flate2::read::GzDecoder::new(bytes.as_slice());
+    let mut out = Vec::new();
+    decoder
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .context("Failed to decompress gzip response body")?;
+    if out.len() > max_bytes {
+        anyhow::bail!("Decompressed response body exceeded limit of {max_bytes} bytes");
+    }
+    Ok(out)
+}
+
 pub async fn read_response_bytes_limited(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let is_gzip = response
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| {
+            let tok = tok.trim();
+            tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip")
+        });
+
     let initial_cap = if let Some(content_len) = response.content_length() {
         if content_len > max_bytes as u64 {
             anyhow::bail!(
@@ -220,7 +248,7 @@ pub async fn read_response_bytes_limited(
         bytes.extend_from_slice(&chunk);
     }
 
-    Ok(bytes)
+    maybe_gunzip(bytes, is_gzip, max_bytes)
 }
 
 /// Reads response body text up to `max_bytes`, decoding with lossy UTF-8 fallback.
@@ -309,19 +337,16 @@ fn is_private_or_local_host(host: &str) -> bool {
     if unbracketed.contains('%') {
         return true;
     }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return is_private_ip(ip);
+    }
     let lower = unbracketed.to_ascii_lowercase();
     let lower_trim = lower.trim_end_matches('.');
-    if lower_trim == "localhost"
+    !lower_trim.contains('.')
         || lower_trim.ends_with(".localhost")
         || lower_trim.ends_with(".local")
         || lower_trim.ends_with(".internal")
         || lower_trim.ends_with(".lan")
-    {
-        return true;
-    }
-    unbracketed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(is_private_ip)
 }
 
 fn filter_public_addrs(
@@ -421,6 +446,10 @@ pub(super) fn build_http_client(redirect: reqwest::redirect::Policy) -> Result<r
     headers.insert(
         reqwest::header::ACCEPT_LANGUAGE,
         HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("gzip"),
     );
 
     reqwest::Client::builder()
@@ -1014,6 +1043,9 @@ mod tests {
     fn test_ssrf_and_content_type_validation() {
         for blocked in [
             "http://localhost/",
+            "http://localhost./",
+            "http://metadata/computeMetadata/v1/",
+            "http://intranet/",
             "http://server.local/",
             "http://service.internal/",
             "http://127.0.0.1/",
@@ -1070,5 +1102,12 @@ mod tests {
         );
         assert!(validate_scrapable_content_type(&pdf_hdr).is_err());
         assert!(validate_scrapable_content_type(&HeaderMap::new()).is_ok());
+
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&vec![b'a'; 1024]).unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(maybe_gunzip(gz.clone(), true, 1024).unwrap().len(), 1024);
+        assert!(maybe_gunzip(gz, true, 512).is_err());
     }
 }

@@ -221,7 +221,8 @@ impl GoogleNewsClient {
         }
         let target_limit = limit.clamp(1, MAX_NEWS_LIMIT);
         let fetch_limit = target_limit.saturating_mul(5).clamp(15, MAX_NEWS_LIMIT);
-        let per_feed_limit = (fetch_limit / sources.len()).clamp(4, MAX_NEWS_LIMIT);
+        let per_feed_limit =
+            (fetch_limit / sources.len().clamp(1, MAX_BUNDLE_SOURCES)).clamp(4, MAX_NEWS_LIMIT);
 
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         let mut join_set = tokio::task::JoinSet::new();
