@@ -186,6 +186,11 @@ impl<'a> ZipReader<'a> {
         self.entries.iter().map(|e| e.name)
     }
 
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.max_total_bytes
+            .saturating_sub(self.total_decompressed.get())
+    }
+
     pub(crate) fn read_file(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let entry = self
             .entries

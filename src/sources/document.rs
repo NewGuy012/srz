@@ -17,10 +17,9 @@ pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_PDF_TEXT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_EPUB_XML_BYTES: usize = 5 * 1024 * 1024;
 const MAX_EPUB_CHAPTER_BYTES: usize = 15 * 1024 * 1024;
-const MAX_EPUB_TOTAL_BYTES: usize = 50 * 1024 * 1024;
 const MAX_EPUB_CHAPTER_COUNT: usize = 2000;
 const MAX_OFFICE_XML_BYTES: usize = 25 * 1024 * 1024;
-const MAX_OFFICE_TOTAL_BYTES: usize = 50 * 1024 * 1024;
+const MAX_ARCHIVE_TOTAL_BYTES: usize = 50 * 1024 * 1024;
 const MAX_PPTX_SLIDES: usize = 1000;
 
 struct LimitedSink {
@@ -277,9 +276,10 @@ fn is_docx_archive(archive: &ZipReader<'_>) -> bool {
 
 fn parse_pptx_slide_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("ppt/slides/slide")?;
-    let num_str = rest
-        .strip_suffix(".xml")
-        .or_else(|| rest.strip_suffix(".XML"))?;
+    if !ends_with_ascii_case_insensitive(rest, ".xml") {
+        return None;
+    }
+    let num_str = &rest[..rest.len() - 4];
     if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -290,6 +290,43 @@ fn is_pptx_archive(archive: &ZipReader<'_>) -> bool {
     archive
         .file_names()
         .any(|n| parse_pptx_slide_number(n).is_some())
+}
+
+#[derive(Copy, Clone)]
+enum ZipDocKind {
+    Docx,
+    Pptx,
+    Epub,
+}
+
+impl ZipDocKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Docx => "DOCX",
+            Self::Pptx => "PPTX",
+            Self::Epub => "EPUB",
+        }
+    }
+
+    fn detect(archive: &ZipReader<'_>) -> Option<Self> {
+        if is_docx_archive(archive) {
+            Some(Self::Docx)
+        } else if is_pptx_archive(archive) {
+            Some(Self::Pptx)
+        } else if is_epub_archive(archive) {
+            Some(Self::Epub)
+        } else {
+            None
+        }
+    }
+
+    fn extract(self, archive: &ZipReader<'_>, path: Option<&Path>) -> Result<ScrapedPage> {
+        match self {
+            Self::Docx => DocxExtractor::extract_from_archive(archive, path),
+            Self::Pptx => PptxExtractor::extract_from_archive(archive, path),
+            Self::Epub => EpubExtractor::extract_from_archive(archive, path),
+        }
+    }
 }
 
 pub struct DocumentLoader;
@@ -307,9 +344,17 @@ impl DocumentLoader {
             path.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext))
         };
-        let is_zip_ext = is_ext("epub") || is_ext("docx") || is_ext("pptx");
+        let ext_kind = if is_ext("docx") {
+            Some(ZipDocKind::Docx)
+        } else if is_ext("pptx") {
+            Some(ZipDocKind::Pptx)
+        } else if is_ext("epub") {
+            Some(ZipDocKind::Epub)
+        } else {
+            None
+        };
         let is_pdf = is_ext("pdf")
-            || (!is_zip_ext
+            || (ext_kind.is_none()
                 && bytes[..bytes.len().min(1024)]
                     .windows(5)
                     .any(|w| w == b"%PDF-"));
@@ -317,37 +362,17 @@ impl DocumentLoader {
             return PdfExtractor::extract_from_bytes(&bytes, Some(path));
         }
 
-        if is_zip_ext {
-            let label = if is_ext("docx") {
-                "DOCX"
-            } else if is_ext("pptx") {
-                "PPTX"
-            } else {
-                "EPUB"
-            };
-            let archive = ZipReader::new(&bytes)
-                .with_context(|| format!("Failed to open {label} as zip archive"))?;
-            return if is_ext("docx") {
-                DocxExtractor::extract_from_archive(&archive, Some(path))
-            } else if is_ext("pptx") {
-                PptxExtractor::extract_from_archive(&archive, Some(path))
-            } else {
-                EpubExtractor::extract_from_archive(&archive, Some(path))
-            };
+        if let Some(kind) = ext_kind {
+            let archive = ZipReader::with_max_total_bytes(&bytes, MAX_ARCHIVE_TOTAL_BYTES)
+                .with_context(|| format!("Failed to open {} as zip archive", kind.label()))?;
+            return kind.extract(&archive, Some(path));
         }
 
         if bytes.starts_with(b"PK\x03\x04")
-            && let Ok(archive) = ZipReader::new(&bytes)
+            && let Ok(archive) = ZipReader::with_max_total_bytes(&bytes, MAX_ARCHIVE_TOTAL_BYTES)
+            && let Some(kind) = ZipDocKind::detect(&archive)
         {
-            if is_docx_archive(&archive) {
-                return DocxExtractor::extract_from_archive(&archive, Some(path));
-            }
-            if is_pptx_archive(&archive) {
-                return PptxExtractor::extract_from_archive(&archive, Some(path));
-            }
-            if is_epub_archive(&archive) {
-                return EpubExtractor::extract_from_archive(&archive, Some(path));
-            }
+            return kind.extract(&archive, Some(path));
         }
 
         let raw = bytes_to_lossy_utf8(bytes);
@@ -872,16 +897,14 @@ impl EpubExtractor {
     fn extract_from_archive(archive: &ZipReader<'_>, path: Option<&Path>) -> Result<ScrapedPage> {
         let opf_path = find_opf_path(archive)?;
         let (title, chapters) = parse_opf(archive, &opf_path)?;
-        let (mut md, mut total_dec, mut seen) = (String::new(), 0usize, HashSet::new());
+        let (mut md, mut seen) = (String::new(), HashSet::new());
 
         for chapter_path in chapters {
             if !seen.insert(chapter_path.clone()) {
                 continue;
             }
-            let cap = MAX_EPUB_TOTAL_BYTES
-                .saturating_sub(total_dec)
-                .min(MAX_EPUB_CHAPTER_BYTES);
-            if cap == 0 || md.len() >= MAX_EPUB_TOTAL_BYTES {
+            let cap = archive.remaining_bytes().min(MAX_EPUB_CHAPTER_BYTES);
+            if cap == 0 || md.len() >= MAX_ARCHIVE_TOTAL_BYTES {
                 break;
             }
             let bytes = match archive.read_file(&chapter_path, cap) {
@@ -893,11 +916,10 @@ impl EpubExtractor {
                 }
                 Err(_) => continue,
             };
-            total_dec = total_dec.saturating_add(bytes.len());
             let html = String::from_utf8_lossy(&bytes);
             let page_md = html_to_markdown(&html);
             let trimmed = page_md.trim();
-            let rem = MAX_EPUB_TOTAL_BYTES.saturating_sub(md.len());
+            let rem = MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(md.len());
             let slice = &trimmed[..trimmed.floor_char_boundary(rem.min(trimmed.len()))];
             if !slice.is_empty() {
                 if !md.is_empty() {
@@ -1013,7 +1035,7 @@ fn parse_opf(archive: &ZipReader, opf_path: &str) -> Result<(Option<String>, Vec
 fn resolve_epub_path(base_dir: &str, href: &str) -> String {
     let clean = href.split(['?', '#']).next().unwrap_or(href);
     let dec = url_decode(clean).unwrap_or(Cow::Borrowed(clean));
-    let full = if base_dir.is_empty() {
+    let full = if base_dir.is_empty() || dec.starts_with(['/', '\\']) {
         dec.into_owned()
     } else {
         format!("{}/{}", base_dir.trim_end_matches(['/', '\\']), dec)
@@ -1031,12 +1053,12 @@ fn resolve_epub_path(base_dir: &str, href: &str) -> String {
     parts.join("/")
 }
 
-fn parse_ooxml_core_title(archive: &ZipReader<'_>, total_dec: &mut usize) -> Option<String> {
-    let cap = MAX_OFFICE_TOTAL_BYTES
-        .saturating_sub(*total_dec)
-        .min(1024 * 1024);
+fn parse_ooxml_core_title(archive: &ZipReader<'_>) -> Option<String> {
+    let cap = archive.remaining_bytes().min(1024 * 1024);
+    if cap == 0 {
+        return None;
+    }
     let bytes = archive.read_file("docProps/core.xml", cap).ok()?;
-    *total_dec = total_dec.saturating_add(bytes.len());
     let xml = std::str::from_utf8(&bytes).ok()?;
     let mut scanner = XmlScanner::new(xml);
     while let Some(ev) = scanner.next_event() {
@@ -1065,14 +1087,16 @@ fn ooxml_heading_level(style_val: &str) -> Option<u8> {
     if trimmed.eq_ignore_ascii_case("Subtitle") {
         return Some(2);
     }
-    let suffix = trimmed
-        .strip_prefix("Heading")
-        .or_else(|| trimmed.strip_prefix("heading"))
-        .map(str::trim)?;
-    suffix
-        .parse::<u8>()
-        .ok()
-        .filter(|lvl| (1..=6).contains(lvl))
+    if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("heading")
+    {
+        return trimmed[7..]
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|lvl| (1..=6).contains(lvl));
+    }
+    None
 }
 
 fn append_bounded_block(dst: &mut String, block: &str, max_bytes: usize) {
@@ -1092,9 +1116,26 @@ fn append_bounded_block(dst: &mut String, block: &str, max_bytes: usize) {
     }
 }
 
+fn push_ooxml_para(out: &mut String, heading: Option<u8>, raw_text: &str, max_bytes: usize) {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let block = match heading {
+        Some(lvl) => {
+            let hashes = "#".repeat(lvl as usize);
+            let single_line = trimmed.replace(['\r', '\n'], " ");
+            format!("{hashes} {single_line}")
+        }
+        None => trimmed.to_string(),
+    };
+    append_bounded_block(out, &block, max_bytes);
+}
+
 fn extract_ooxml_paragraphs(xml: &str, detect_heading: bool, max_bytes: usize) -> String {
     let mut out = String::new();
     let mut para_stack: Vec<(Option<u8>, String)> = Vec::new();
+    let mut skipped_depth = 0usize;
     let mut scanner = XmlScanner::new(xml);
 
     while let Some(ev) = scanner.next_event() {
@@ -1106,10 +1147,13 @@ fn extract_ooxml_paragraphs(xml: &str, detect_heading: bool, max_bytes: usize) -
             } => {
                 let local = xml_local_name(name);
                 if local.eq_ignore_ascii_case("p") && !is_empty {
-                    if para_stack.len() < 16 {
+                    if para_stack.len() < 16 && skipped_depth == 0 {
                         para_stack.push((None, String::new()));
+                    } else {
+                        skipped_depth += 1;
                     }
                 } else if detect_heading
+                    && skipped_depth == 0
                     && local.eq_ignore_ascii_case("pStyle")
                     && let Some((lvl, _)) = para_stack.last_mut()
                     && let Some(val) = xml_attr(attrs, "val")
@@ -1119,36 +1163,31 @@ fn extract_ooxml_paragraphs(xml: &str, detect_heading: bool, max_bytes: usize) -
                 } else if local.eq_ignore_ascii_case("t") && !is_empty {
                     let text = scanner.read_text(name);
                     if let Some((_, buf)) = para_stack.last_mut() {
-                        if buf.len() < max_bytes {
+                        let rem = max_bytes.saturating_sub(out.len());
+                        if buf.len() < rem {
                             buf.push_str(&text);
                         }
                     } else {
                         append_bounded_block(&mut out, &text, max_bytes);
                     }
                 } else if local.eq_ignore_ascii_case("tab") {
-                    if let Some((_, buf)) = para_stack.last_mut() {
+                    if let Some((_, buf)) = para_stack.last_mut()
+                        && buf.len() < max_bytes.saturating_sub(out.len())
+                    {
                         buf.push(' ');
                     }
                 } else if (local.eq_ignore_ascii_case("br") || local.eq_ignore_ascii_case("cr"))
                     && let Some((_, buf)) = para_stack.last_mut()
+                    && buf.len() < max_bytes.saturating_sub(out.len())
                 {
                     buf.push('\n');
                 }
             }
             XmlEvent::End { name } if xml_local_name(name).eq_ignore_ascii_case("p") => {
-                if let Some((heading, raw_text)) = para_stack.pop() {
-                    let trimmed = raw_text.trim();
-                    if !trimmed.is_empty() {
-                        let block = match heading {
-                            Some(lvl) => {
-                                let hashes = "#".repeat(lvl as usize);
-                                let single_line = trimmed.replace(['\r', '\n'], " ");
-                                format!("{hashes} {single_line}")
-                            }
-                            None => trimmed.to_string(),
-                        };
-                        append_bounded_block(&mut out, &block, max_bytes);
-                    }
+                if skipped_depth > 0 {
+                    skipped_depth -= 1;
+                } else if let Some((heading, raw_text)) = para_stack.pop() {
+                    push_ooxml_para(&mut out, heading, &raw_text, max_bytes);
                 }
             }
             _ => {}
@@ -1158,8 +1197,8 @@ fn extract_ooxml_paragraphs(xml: &str, detect_heading: bool, max_bytes: usize) -
         }
     }
 
-    while let Some((_, raw_text)) = para_stack.pop() {
-        append_bounded_block(&mut out, &raw_text, max_bytes);
+    for (heading, raw_text) in para_stack {
+        push_ooxml_para(&mut out, heading, &raw_text, max_bytes);
     }
     out
 }
@@ -1168,16 +1207,13 @@ struct DocxExtractor;
 
 impl DocxExtractor {
     fn extract_from_archive(archive: &ZipReader<'_>, path: Option<&Path>) -> Result<ScrapedPage> {
-        let mut total_dec = 0usize;
-        let title = parse_ooxml_core_title(archive, &mut total_dec);
-        let cap = MAX_OFFICE_TOTAL_BYTES
-            .saturating_sub(total_dec)
-            .min(MAX_OFFICE_XML_BYTES);
+        let title = parse_ooxml_core_title(archive);
+        let cap = archive.remaining_bytes().min(MAX_OFFICE_XML_BYTES);
         let bytes = archive
             .read_file("word/document.xml", cap)
             .context("Invalid DOCX: missing or oversized word/document.xml")?;
         let xml = String::from_utf8_lossy(&bytes);
-        let md = extract_ooxml_paragraphs(&xml, true, MAX_OFFICE_TOTAL_BYTES);
+        let md = extract_ooxml_paragraphs(&xml, true, MAX_ARCHIVE_TOTAL_BYTES);
         finalize_document_page(
             path,
             "document.docx",
@@ -1189,20 +1225,13 @@ impl DocxExtractor {
     }
 }
 
-fn resolve_pptx_notes_path(
-    archive: &ZipReader<'_>,
-    slide_num: u32,
-    total_dec: &mut usize,
-) -> Option<String> {
+fn resolve_pptx_notes_path(archive: &ZipReader<'_>, slide_num: u32) -> Option<String> {
     let rels_path = format!("ppt/slides/_rels/slide{slide_num}.xml.rels");
-    let cap = MAX_OFFICE_TOTAL_BYTES
-        .saturating_sub(*total_dec)
-        .min(512 * 1024);
+    let cap = archive.remaining_bytes().min(512 * 1024);
     if cap > 0
         && let Ok(bytes) = archive.read_file(&rels_path, cap)
         && let Ok(xml) = std::str::from_utf8(&bytes)
     {
-        *total_dec = total_dec.saturating_add(bytes.len());
         let mut scanner = XmlScanner::new(xml);
         while let Some(ev) = scanner.next_event() {
             if let XmlEvent::Start { name, attrs, .. } = ev
@@ -1230,8 +1259,7 @@ struct PptxExtractor;
 
 impl PptxExtractor {
     fn extract_from_archive(archive: &ZipReader<'_>, path: Option<&Path>) -> Result<ScrapedPage> {
-        let mut total_dec = 0usize;
-        let title = parse_ooxml_core_title(archive, &mut total_dec);
+        let title = parse_ooxml_core_title(archive);
 
         let mut slides: Vec<(u32, String)> = archive
             .file_names()
@@ -1246,45 +1274,36 @@ impl PptxExtractor {
 
         let mut md = String::new();
         for (slide_num, slide_path) in slides {
-            let cap = MAX_OFFICE_TOTAL_BYTES
-                .saturating_sub(total_dec)
-                .min(MAX_OFFICE_XML_BYTES);
-            if cap == 0 || md.len() >= MAX_OFFICE_TOTAL_BYTES {
+            let cap = archive.remaining_bytes().min(MAX_OFFICE_XML_BYTES);
+            if cap == 0 || md.len() >= MAX_ARCHIVE_TOTAL_BYTES {
                 break;
             }
             let bytes = archive
                 .read_file(&slide_path, cap)
                 .with_context(|| format!("Failed to decompress PPTX slide '{slide_path}'"))?;
-            total_dec = total_dec.saturating_add(bytes.len());
             let xml = String::from_utf8_lossy(&bytes);
             let slide_text = extract_ooxml_paragraphs(
                 &xml,
                 false,
-                MAX_OFFICE_TOTAL_BYTES.saturating_sub(md.len()),
+                MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(md.len()),
             );
 
-            let notes_text = if let Some(notes_path) =
-                resolve_pptx_notes_path(archive, slide_num, &mut total_dec)
-            {
-                let ncap = MAX_OFFICE_TOTAL_BYTES
-                    .saturating_sub(total_dec)
-                    .min(MAX_OFFICE_XML_BYTES);
-                if ncap > 0
-                    && let Ok(nb) = archive.read_file(&notes_path, ncap)
-                {
-                    total_dec = total_dec.saturating_add(nb.len());
+            let notes_text = resolve_pptx_notes_path(archive, slide_num)
+                .and_then(|notes_path| {
+                    let ncap = archive.remaining_bytes().min(MAX_OFFICE_XML_BYTES);
+                    (ncap > 0)
+                        .then(|| archive.read_file(&notes_path, ncap).ok())
+                        .flatten()
+                })
+                .map(|nb| {
                     let nxml = String::from_utf8_lossy(&nb);
                     extract_ooxml_paragraphs(
                         &nxml,
                         false,
-                        MAX_OFFICE_TOTAL_BYTES.saturating_sub(md.len()),
+                        MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(md.len()),
                     )
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
+                })
+                .unwrap_or_default();
 
             if slide_text.trim().is_empty() && notes_text.trim().is_empty() {
                 continue;
@@ -1298,7 +1317,7 @@ impl PptxExtractor {
                 section.push_str("\n\nNotes:\n");
                 section.push_str(notes_text.trim());
             }
-            append_bounded_block(&mut md, &section, MAX_OFFICE_TOTAL_BYTES);
+            append_bounded_block(&mut md, &section, MAX_ARCHIVE_TOTAL_BYTES);
         }
 
         finalize_document_page(
@@ -1529,6 +1548,10 @@ mod tests {
             resolve_epub_path("OEBPS/text/", "..\\..\\secret%2ffile.xhtml?v=1#top"),
             "secret/file.xhtml"
         );
+        assert_eq!(
+            resolve_epub_path("ppt/slides/", "/ppt/notesSlides/notesSlide9.xml"),
+            "ppt/notesSlides/notesSlide9.xml"
+        );
 
         let no_ext = tmp.path().join("book_without_ext");
         std::fs::write(&no_ext, &epub).unwrap();
@@ -1655,5 +1678,14 @@ mod tests {
         let bad_docx = tmp.path().join("corrupt.docx");
         std::fs::write(&bad_docx, b"not a zip").unwrap();
         assert!(DocumentLoader::load_file(&bad_docx, &scraper).is_err());
+
+        let deep_xml = format!(
+            r#"<w:document><w:body><w:p><w:pPr><w:pStyle w:val="HEADING1"/></w:pPr>{}{}<w:t>KeepHeading</w:t></w:p><w:p><w:pPr><w:pStyle w:val="heading 2"/></w:pPr><w:r><w:t>EOF"#,
+            "<w:p>".repeat(18),
+            "</w:p>".repeat(18),
+        );
+        let parsed_deep = extract_ooxml_paragraphs(&deep_xml, true, 4096);
+        assert!(parsed_deep.contains("# KeepHeading"));
+        assert!(parsed_deep.contains("## EOF"));
     }
 }
