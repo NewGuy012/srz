@@ -395,7 +395,7 @@ pub enum Commands {
         #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
         tags: Vec<String>,
     },
-    /// Summarize a local document (PDF, EPUB, HTML, Markdown, JSON, or plain text)
+    /// Summarize a local document (PDF, EPUB, DOCX, PPTX, HTML, Markdown, JSON, or plain text)
     Document {
         /// Path to the local document file
         path: String,

@@ -19,6 +19,9 @@ const MAX_EPUB_XML_BYTES: usize = 5 * 1024 * 1024;
 const MAX_EPUB_CHAPTER_BYTES: usize = 15 * 1024 * 1024;
 const MAX_EPUB_TOTAL_BYTES: usize = 50 * 1024 * 1024;
 const MAX_EPUB_CHAPTER_COUNT: usize = 2000;
+const MAX_OFFICE_XML_BYTES: usize = 25 * 1024 * 1024;
+const MAX_OFFICE_TOTAL_BYTES: usize = 50 * 1024 * 1024;
+const MAX_PPTX_SLIDES: usize = 1000;
 
 struct LimitedSink {
     bytes: u64,
@@ -261,19 +264,38 @@ fn finalize_document_page(
     })
 }
 
-fn looks_like_epub(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"PK\x03\x04")
-        && ZipReader::new(bytes).is_ok_and(|a| {
-            a.read_file("mimetype", 128)
-                .is_ok_and(|mt| mt.trim_ascii() == b"application/epub+zip")
-                || a.file_names().any(|n| n == "META-INF/container.xml")
-        })
+fn is_epub_archive(archive: &ZipReader<'_>) -> bool {
+    archive
+        .read_file("mimetype", 128)
+        .is_ok_and(|mt| mt.trim_ascii() == b"application/epub+zip")
+        || archive.file_names().any(|n| n == "META-INF/container.xml")
+}
+
+fn is_docx_archive(archive: &ZipReader<'_>) -> bool {
+    archive.file_names().any(|n| n == "word/document.xml")
+}
+
+fn parse_pptx_slide_number(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("ppt/slides/slide")?;
+    let num_str = rest
+        .strip_suffix(".xml")
+        .or_else(|| rest.strip_suffix(".XML"))?;
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num_str.parse::<u32>().ok()
+}
+
+fn is_pptx_archive(archive: &ZipReader<'_>) -> bool {
+    archive
+        .file_names()
+        .any(|n| parse_pptx_slide_number(n).is_some())
 }
 
 pub struct DocumentLoader;
 
 impl DocumentLoader {
-    /// Validates and loads a local document (PDF, EPUB, HTML, Markdown, or plain text).
+    /// Validates and loads a local document (PDF, EPUB, DOCX, PPTX, HTML, Markdown, or plain text).
     pub fn load_file(path: &Path, scraper: &WebScraper) -> Result<ScrapedPage> {
         let fallback = || {
             path.file_name()
@@ -285,17 +307,49 @@ impl DocumentLoader {
             path.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext))
         };
+        let is_zip_ext = is_ext("epub") || is_ext("docx") || is_ext("pptx");
         let is_pdf = is_ext("pdf")
-            || (!is_ext("epub")
+            || (!is_zip_ext
                 && bytes[..bytes.len().min(1024)]
                     .windows(5)
                     .any(|w| w == b"%PDF-"));
         if is_pdf {
             return PdfExtractor::extract_from_bytes(&bytes, Some(path));
         }
-        if is_ext("epub") || looks_like_epub(&bytes) {
-            return EpubExtractor::extract_from_bytes(&bytes, Some(path));
+
+        if is_zip_ext {
+            let label = if is_ext("docx") {
+                "DOCX"
+            } else if is_ext("pptx") {
+                "PPTX"
+            } else {
+                "EPUB"
+            };
+            let archive = ZipReader::new(&bytes)
+                .with_context(|| format!("Failed to open {label} as zip archive"))?;
+            return if is_ext("docx") {
+                DocxExtractor::extract_from_archive(&archive, Some(path))
+            } else if is_ext("pptx") {
+                PptxExtractor::extract_from_archive(&archive, Some(path))
+            } else {
+                EpubExtractor::extract_from_archive(&archive, Some(path))
+            };
         }
+
+        if bytes.starts_with(b"PK\x03\x04")
+            && let Ok(archive) = ZipReader::new(&bytes)
+        {
+            if is_docx_archive(&archive) {
+                return DocxExtractor::extract_from_archive(&archive, Some(path));
+            }
+            if is_pptx_archive(&archive) {
+                return PptxExtractor::extract_from_archive(&archive, Some(path));
+            }
+            if is_epub_archive(&archive) {
+                return EpubExtractor::extract_from_archive(&archive, Some(path));
+            }
+        }
+
         let raw = bytes_to_lossy_utf8(bytes);
         let (content, word_count, title) =
             Self::normalize_or_plain_text(scraper, &path.display().to_string(), raw, fallback);
@@ -815,10 +869,9 @@ impl PdfExtractor {
 struct EpubExtractor;
 
 impl EpubExtractor {
-    fn extract_from_bytes(bytes: &[u8], path: Option<&Path>) -> Result<ScrapedPage> {
-        let archive = ZipReader::new(bytes).context("Failed to open EPUB as zip archive")?;
-        let opf_path = find_opf_path(&archive)?;
-        let (title, chapters) = parse_opf(&archive, &opf_path)?;
+    fn extract_from_archive(archive: &ZipReader<'_>, path: Option<&Path>) -> Result<ScrapedPage> {
+        let opf_path = find_opf_path(archive)?;
+        let (title, chapters) = parse_opf(archive, &opf_path)?;
         let (mut md, mut total_dec, mut seen) = (String::new(), 0usize, HashSet::new());
 
         for chapter_path in chapters {
@@ -976,6 +1029,287 @@ fn resolve_epub_path(base_dir: &str, href: &str) -> String {
         }
     }
     parts.join("/")
+}
+
+fn parse_ooxml_core_title(archive: &ZipReader<'_>, total_dec: &mut usize) -> Option<String> {
+    let cap = MAX_OFFICE_TOTAL_BYTES
+        .saturating_sub(*total_dec)
+        .min(1024 * 1024);
+    let bytes = archive.read_file("docProps/core.xml", cap).ok()?;
+    *total_dec = total_dec.saturating_add(bytes.len());
+    let xml = std::str::from_utf8(&bytes).ok()?;
+    let mut scanner = XmlScanner::new(xml);
+    while let Some(ev) = scanner.next_event() {
+        if let XmlEvent::Start {
+            name,
+            is_empty: false,
+            ..
+        } = ev
+            && xml_local_name(name).eq_ignore_ascii_case("title")
+        {
+            let title = scanner.read_text(name);
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn ooxml_heading_level(style_val: &str) -> Option<u8> {
+    let trimmed = style_val.trim();
+    if trimmed.eq_ignore_ascii_case("Title") {
+        return Some(1);
+    }
+    if trimmed.eq_ignore_ascii_case("Subtitle") {
+        return Some(2);
+    }
+    let suffix = trimmed
+        .strip_prefix("Heading")
+        .or_else(|| trimmed.strip_prefix("heading"))
+        .map(str::trim)?;
+    suffix
+        .parse::<u8>()
+        .ok()
+        .filter(|lvl| (1..=6).contains(lvl))
+}
+
+fn append_bounded_block(dst: &mut String, block: &str, max_bytes: usize) {
+    let trimmed = block.trim();
+    if trimmed.is_empty() || dst.len() >= max_bytes {
+        return;
+    }
+    let sep = if dst.is_empty() { "" } else { "\n\n" };
+    let rem = max_bytes.saturating_sub(dst.len() + sep.len());
+    if rem == 0 {
+        return;
+    }
+    let slice = &trimmed[..trimmed.floor_char_boundary(rem.min(trimmed.len()))];
+    if !slice.is_empty() {
+        dst.push_str(sep);
+        dst.push_str(slice);
+    }
+}
+
+fn extract_ooxml_paragraphs(xml: &str, detect_heading: bool, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut para_stack: Vec<(Option<u8>, String)> = Vec::new();
+    let mut scanner = XmlScanner::new(xml);
+
+    while let Some(ev) = scanner.next_event() {
+        match ev {
+            XmlEvent::Start {
+                name,
+                attrs,
+                is_empty,
+            } => {
+                let local = xml_local_name(name);
+                if local.eq_ignore_ascii_case("p") && !is_empty {
+                    if para_stack.len() < 16 {
+                        para_stack.push((None, String::new()));
+                    }
+                } else if detect_heading
+                    && local.eq_ignore_ascii_case("pStyle")
+                    && let Some((lvl, _)) = para_stack.last_mut()
+                    && let Some(val) = xml_attr(attrs, "val")
+                    && let Some(parsed) = ooxml_heading_level(&val)
+                {
+                    *lvl = Some(parsed);
+                } else if local.eq_ignore_ascii_case("t") && !is_empty {
+                    let text = scanner.read_text(name);
+                    if let Some((_, buf)) = para_stack.last_mut() {
+                        if buf.len() < max_bytes {
+                            buf.push_str(&text);
+                        }
+                    } else {
+                        append_bounded_block(&mut out, &text, max_bytes);
+                    }
+                } else if local.eq_ignore_ascii_case("tab") {
+                    if let Some((_, buf)) = para_stack.last_mut() {
+                        buf.push(' ');
+                    }
+                } else if (local.eq_ignore_ascii_case("br") || local.eq_ignore_ascii_case("cr"))
+                    && let Some((_, buf)) = para_stack.last_mut()
+                {
+                    buf.push('\n');
+                }
+            }
+            XmlEvent::End { name } if xml_local_name(name).eq_ignore_ascii_case("p") => {
+                if let Some((heading, raw_text)) = para_stack.pop() {
+                    let trimmed = raw_text.trim();
+                    if !trimmed.is_empty() {
+                        let block = match heading {
+                            Some(lvl) => {
+                                let hashes = "#".repeat(lvl as usize);
+                                let single_line = trimmed.replace(['\r', '\n'], " ");
+                                format!("{hashes} {single_line}")
+                            }
+                            None => trimmed.to_string(),
+                        };
+                        append_bounded_block(&mut out, &block, max_bytes);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+
+    while let Some((_, raw_text)) = para_stack.pop() {
+        append_bounded_block(&mut out, &raw_text, max_bytes);
+    }
+    out
+}
+
+struct DocxExtractor;
+
+impl DocxExtractor {
+    fn extract_from_archive(archive: &ZipReader<'_>, path: Option<&Path>) -> Result<ScrapedPage> {
+        let mut total_dec = 0usize;
+        let title = parse_ooxml_core_title(archive, &mut total_dec);
+        let cap = MAX_OFFICE_TOTAL_BYTES
+            .saturating_sub(total_dec)
+            .min(MAX_OFFICE_XML_BYTES);
+        let bytes = archive
+            .read_file("word/document.xml", cap)
+            .context("Invalid DOCX: missing or oversized word/document.xml")?;
+        let xml = String::from_utf8_lossy(&bytes);
+        let md = extract_ooxml_paragraphs(&xml, true, MAX_OFFICE_TOTAL_BYTES);
+        finalize_document_page(
+            path,
+            "document.docx",
+            "Word Document",
+            title,
+            &md,
+            "No readable text found in DOCX document.",
+        )
+    }
+}
+
+fn resolve_pptx_notes_path(
+    archive: &ZipReader<'_>,
+    slide_num: u32,
+    total_dec: &mut usize,
+) -> Option<String> {
+    let rels_path = format!("ppt/slides/_rels/slide{slide_num}.xml.rels");
+    let cap = MAX_OFFICE_TOTAL_BYTES
+        .saturating_sub(*total_dec)
+        .min(512 * 1024);
+    if cap > 0
+        && let Ok(bytes) = archive.read_file(&rels_path, cap)
+        && let Ok(xml) = std::str::from_utf8(&bytes)
+    {
+        *total_dec = total_dec.saturating_add(bytes.len());
+        let mut scanner = XmlScanner::new(xml);
+        while let Some(ev) = scanner.next_event() {
+            if let XmlEvent::Start { name, attrs, .. } = ev
+                && xml_local_name(name).eq_ignore_ascii_case("Relationship")
+                && let Some(rel_type) = xml_attr(attrs, "Type")
+                && rel_type.ends_with("/notesSlide")
+                && let Some(target) = xml_attr(attrs, "Target")
+            {
+                let resolved = resolve_epub_path("ppt/slides/", &target);
+                if archive.file_names().any(|n| n == resolved) {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+
+    let fallback = format!("ppt/notesSlides/notesSlide{slide_num}.xml");
+    archive
+        .file_names()
+        .any(|n| n == fallback)
+        .then_some(fallback)
+}
+
+struct PptxExtractor;
+
+impl PptxExtractor {
+    fn extract_from_archive(archive: &ZipReader<'_>, path: Option<&Path>) -> Result<ScrapedPage> {
+        let mut total_dec = 0usize;
+        let title = parse_ooxml_core_title(archive, &mut total_dec);
+
+        let mut slides: Vec<(u32, String)> = archive
+            .file_names()
+            .filter_map(|name| parse_pptx_slide_number(name).map(|n| (n, name.to_string())))
+            .collect();
+        anyhow::ensure!(
+            !slides.is_empty(),
+            "Invalid PPTX: no slides found in archive"
+        );
+        slides.sort_by_key(|(n, _)| *n);
+        slides.truncate(MAX_PPTX_SLIDES);
+
+        let mut md = String::new();
+        for (slide_num, slide_path) in slides {
+            let cap = MAX_OFFICE_TOTAL_BYTES
+                .saturating_sub(total_dec)
+                .min(MAX_OFFICE_XML_BYTES);
+            if cap == 0 || md.len() >= MAX_OFFICE_TOTAL_BYTES {
+                break;
+            }
+            let bytes = archive
+                .read_file(&slide_path, cap)
+                .with_context(|| format!("Failed to decompress PPTX slide '{slide_path}'"))?;
+            total_dec = total_dec.saturating_add(bytes.len());
+            let xml = String::from_utf8_lossy(&bytes);
+            let slide_text = extract_ooxml_paragraphs(
+                &xml,
+                false,
+                MAX_OFFICE_TOTAL_BYTES.saturating_sub(md.len()),
+            );
+
+            let notes_text = if let Some(notes_path) =
+                resolve_pptx_notes_path(archive, slide_num, &mut total_dec)
+            {
+                let ncap = MAX_OFFICE_TOTAL_BYTES
+                    .saturating_sub(total_dec)
+                    .min(MAX_OFFICE_XML_BYTES);
+                if ncap > 0
+                    && let Ok(nb) = archive.read_file(&notes_path, ncap)
+                {
+                    total_dec = total_dec.saturating_add(nb.len());
+                    let nxml = String::from_utf8_lossy(&nb);
+                    extract_ooxml_paragraphs(
+                        &nxml,
+                        false,
+                        MAX_OFFICE_TOTAL_BYTES.saturating_sub(md.len()),
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+
+            if slide_text.trim().is_empty() && notes_text.trim().is_empty() {
+                continue;
+            }
+            let mut section = format!("## Slide {slide_num}");
+            if !slide_text.trim().is_empty() {
+                section.push_str("\n\n");
+                section.push_str(slide_text.trim());
+            }
+            if !notes_text.trim().is_empty() {
+                section.push_str("\n\nNotes:\n");
+                section.push_str(notes_text.trim());
+            }
+            append_bounded_block(&mut md, &section, MAX_OFFICE_TOTAL_BYTES);
+        }
+
+        finalize_document_page(
+            path,
+            "document.pptx",
+            "PowerPoint Presentation",
+            title,
+            &md,
+            "No readable text found in PPTX presentation.",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1234,5 +1568,92 @@ mod tests {
                 .content
                 .contains("Hello synthetic PDF")
         );
+    }
+
+    #[test]
+    fn test_docx_and_pptx_extraction_and_magic_bytes() {
+        let (scraper, tmp) = (
+            WebScraper::new().unwrap(),
+            crate::fs_util::tempdir().unwrap(),
+        );
+
+        let docx = crate::system::zip::create_test_zip(&[
+            (
+                "docProps/core.xml",
+                br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Q4 Architecture Spec</dc:title></cp:coreProperties>"#,
+            ),
+            (
+                "word/document.xml",
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Overview &amp; Goals</w:t></w:r></w:p><w:p><w:r><w:t>Zero-dependency Word parsing works cleanly.</w:t></w:r><w:r><w:br/><w:t>Second line in paragraph.</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Details</w:t></w:r></w:p><w:p><w:r><w:t>Additional details here.</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+        ]);
+        let docx_path = tmp.path().join("spec.docx");
+        std::fs::write(&docx_path, &docx).unwrap();
+        let loaded_docx = DocumentLoader::load_file(&docx_path, &scraper).unwrap();
+        assert_eq!(loaded_docx.title.as_deref(), Some("Q4 Architecture Spec"));
+        assert!(loaded_docx.content.contains("# Overview & Goals"));
+        assert!(loaded_docx.content.contains("Zero-dependency Word parsing"));
+        assert!(loaded_docx.content.contains("## Details"));
+
+        let docx_no_ext = tmp.path().join("spec_without_ext");
+        std::fs::write(&docx_no_ext, &docx).unwrap();
+        assert_eq!(
+            DocumentLoader::load_file(&docx_no_ext, &scraper)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Q4 Architecture Spec")
+        );
+
+        let pptx = crate::system::zip::create_test_zip(&[
+            (
+                "docProps/core.xml",
+                br#"<cp:coreProperties xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Quarterly Deck</dc:title></cp:coreProperties>"#,
+            ),
+            (
+                "ppt/slides/slide10.xml",
+                br#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Final roadmap milestones</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/slide2.xml",
+                br#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Early latency metrics</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide2.xml.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide9.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/notesSlides/notesSlide9.xml",
+                br#"<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>Mention p99 benchmark numbers.</a:t></a:r></a:p></p:notes>"#,
+            ),
+        ]);
+        let pptx_path = tmp.path().join("deck.pptx");
+        std::fs::write(&pptx_path, &pptx).unwrap();
+        let loaded_pptx = DocumentLoader::load_file(&pptx_path, &scraper).unwrap();
+        assert_eq!(loaded_pptx.title.as_deref(), Some("Quarterly Deck"));
+        let pos_2 = loaded_pptx.content.find("## Slide 2").unwrap();
+        let pos_10 = loaded_pptx.content.find("## Slide 10").unwrap();
+        assert!(pos_2 < pos_10);
+        assert!(loaded_pptx.content.contains("Early latency metrics"));
+        assert!(
+            loaded_pptx
+                .content
+                .contains("Notes:\nMention p99 benchmark numbers.")
+        );
+        assert!(loaded_pptx.content.contains("Final roadmap milestones"));
+
+        let pptx_no_ext = tmp.path().join("deck_without_ext");
+        std::fs::write(&pptx_no_ext, &pptx).unwrap();
+        assert_eq!(
+            DocumentLoader::load_file(&pptx_no_ext, &scraper)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Quarterly Deck")
+        );
+
+        let bad_docx = tmp.path().join("corrupt.docx");
+        std::fs::write(&bad_docx, b"not a zip").unwrap();
+        assert!(DocumentLoader::load_file(&bad_docx, &scraper).is_err());
     }
 }
