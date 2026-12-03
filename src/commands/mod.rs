@@ -747,7 +747,7 @@ fn visible_subcommands(cmd: &clap::Command) -> Vec<&clap::Command> {
 fn is_file_arg(arg: &clap::Arg) -> bool {
     matches!(
         arg.get_id().as_str(),
-        "config" | "output" | "document" | "path"
+        "config" | "output" | "document" | "path" | "opml"
     )
 }
 
@@ -1104,6 +1104,11 @@ mod tests {
                 "--limit",
                 "--output",
                 "--web",
+                "--lang",
+                "--focus",
+                "--tag",
+                "--sources",
+                "--opml",
             ] {
                 let exp = if matches!(shell, Shell::Fish) && req.starts_with("--") {
                     format!("-l {}", &req[2..])

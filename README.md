@@ -14,7 +14,7 @@
   <a href="https://github.com/NewGuy012/srz/blob/master/src/lib.rs"><img src="https://img.shields.io/badge/Unsafe-forbidden-3178c6?style=flat" alt="Unsafe: forbidden"></a>
   <a href="https://crates.io/crates/redb"><img src="https://img.shields.io/badge/redb-%3E%3D5.0-38bdf8?style=flat" alt="redb >=5.0"></a>
   <a href="#configuring-your-llm-backend"><img src="https://img.shields.io/badge/LLM-Local--First-0f766e?style=flat" alt="LLM: Local-First"></a>
-  <a href="#usage"><img src="https://img.shields.io/badge/Formats-.pdf%20%C2%B7%20.epub%20%C2%B7%20.md%20%C2%B7%20.html-7c3aed?style=flat" alt="Formats: .pdf, .epub, .md, .html"></a>
+  <a href="#usage"><img src="https://img.shields.io/badge/Formats-.pdf%20%C2%B7%20.epub%20%C2%B7%20.docx%20%C2%B7%20.pptx%20%C2%B7%20.md-7c3aed?style=flat" alt="Formats: .pdf, .epub, .docx, .pptx, .md"></a>
   <a href="#installation"><img src="https://img.shields.io/badge/OS-macOS%20%C2%B7%20Linux%20%C2%B7%20Win-ea580c?style=flat" alt="OS: macOS, Linux, Windows"></a>
 </p>
 
@@ -26,7 +26,7 @@
 - 📚 **Books**
 - 📰 **Live news digests & universal RSS/Atom feeds**
 - 📺 **YouTube video transcripts**
-- 📄 **PDF documents, EPUB ebooks, & local files**
+- 📄 **PDF documents, EPUB ebooks, Word (`.docx`), PowerPoint (`.pptx`), & local files**
 - ⌨️ **Unix stdin streams**
 
 <p align="center">
@@ -74,10 +74,10 @@ flowchart LR
 ```
 
 - 🔒 **100% Local & Private**: Runs on your device with zero fees and no API keys.
-- 🎯 **3 Summary Presets**: Choose concise, bulleted, or detailed summaries.
+- 🎯 **Custom Styles, Focus & Translation**: Built-in presets (`concise`, `bullets`, `detailed`), user-defined `[styles.*]`, `--focus`, and `--lang`.
 - ⚡ **Zero-Worry Dynamic Sizing**: Automatically probes server context (`n_ctx`) to size inputs with CPU heading-skeleton + BM25 salience compression and eliminate OOM crashes.
-- 💬 **Interactive Q&A**: Chat and ask questions about any document or read with token-budgeted memory.
-- 🖥️ **Terminal Dashboard**: Browse, search, filter, and read past summaries.
+- 💬 **Single & Multi-Document Grounded Q&A**: Chat across a document, topic bundle, or up to 10 tagged library summaries with `[#ID]` citations.
+- 🖥️ **Terminal Dashboard**: Browse, filter by tag/source (`f`), search, and read past summaries.
 
 
 ## Prerequisites: LLM Backend Server
@@ -133,12 +133,14 @@ srz recommend
 
 ### Summarize
 ```bash
-srz web "https://en.wikipedia.org/wiki/Rust_(programming_language)" # Web article
-srz web "https://youtu.be/5C_HPTJg5ek"          # YouTube video
-srz document assets/document.pdf                # Local document (PDF, EPUB, MD, HTML, TXT)
-srz book "The Rust Programming Language"        # Book synopsis & metadata
-srz news "Rust language updates"                # Live news digest
-git diff | srz stdin                            # Piped stdin stream
+srz web "https://en.wikipedia.org/wiki/Rust_(programming_language)" --tag rust # Web article with tag
+srz web "https://youtu.be/5C_HPTJg5ek"                  # YouTube video
+srz document assets/document.pdf                        # Local doc (PDF, EPUB, DOCX, PPTX, HTML, MD, JSON, TXT)
+srz book "The Rust Programming Language"                # Book synopsis & metadata
+srz news "Rust language updates"                        # Live news digest
+srz news @morning                                       # Named [feeds.morning] bundle from config.toml
+srz news --opml subscriptions.opml                      # Digest from an OPML feed export
+git diff | srz stdin --focus "security risks" --lang English # Focused/translated stdin summary
 ```
 
 ### Ask & Chat
@@ -146,15 +148,18 @@ git diff | srz stdin                            # Piped stdin stream
 srz ask "What are the main findings?"                      # Ask latest read
 srz ask --document assets/document.pdf "Summary"           # Ask local document
 srz ask --web "https://youtu.be/5C_HPTJg5ek" "Key points?" # Ask web URL / YouTube / PDF
+srz ask --tag rust --sources 5 "Compare memory models"     # Cross-document Q&A over saved summaries
 srz ask -i                                                 # Interactive chat
 ```
 
 ### Library, Search & Telemetry
 ```bash
-srz browse                                      # Terminal dashboard (press 'a' for grounded chat)
-srz find "keyword"                              # Search past summaries
+srz browse                                      # Terminal dashboard ('a' chat, 'f' cycle type filter)
+srz find "keyword" --tag rust                   # Search past summaries (or omit query with --tag)
+srz history --tag rust                          # Recent reads filtered by tag
+srz show 42                                     # Display a saved summary by entry ID
 srz stats                                       # Library and LLM telemetry
-srz export --format markdown ~/Notes/Vault/     # Export vault for Obsidian / Logseq
+srz export --format markdown ~/Notes/Vault/     # Export vault for Obsidian / Logseq (with YAML tags)
 srz export --format json library.json           # Export as structured JSON
 ```
 

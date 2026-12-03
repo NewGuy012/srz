@@ -1,6 +1,6 @@
 # Architecture & Design
 
-`srz` (Summarize) is a fast command-line tool that turns **webpages**, **YouTube videos**, **PDFs & ebooks**, **local files**, **piped text**, **books**, and **news feeds** into clear summaries using AI models—especially local models running privately on your own computer (`llama.cpp`, `Ollama`, `LM Studio`, `vLLM`).
+`srz` (Summarize) is a fast command-line tool that turns **webpages**, **YouTube videos**, **PDFs, ebooks & Office documents (`.docx`, `.pptx`)**, **local files**, **piped text**, **books**, and **news feeds / bundles / OPML** into clear summaries using AI models—especially local models running privately on your own computer (`llama.cpp`, `Ollama`, `LM Studio`, `vLLM`).
 
 Designed to work locally first, `srz` starts immediately, stays comfortably within your computer's memory limits, saves your reading history in a single private database on your device, and streams answers live as the model writes them.
 
@@ -17,11 +17,11 @@ flowchart TD
         Router -->|"srz web &lt;URL&gt; (YouTube)"| YTFlow["YouTube Timed-Text Client"]
         Router -->|"srz web &lt;URL&gt; (Article)"| WebFlow["Web Scraper (dom_smoothie Readability)"]
         Router -->|"srz web (.pdf) / srz document (PDF)"| PDFFlow["Pure-Rust PDF Extractor"]
-        Router -->|"srz document (EPUB)"| EPUBFlow["Pure-Rust Zero-Dependency EPUB Extractor"]
+        Router -->|"srz document (EPUB / DOCX / PPTX)"| OfficeFlow["Pure-Rust Zero-Dependency ZIP Extractors"]
         Router -->|"srz document (Text/HTML) or srz stdin"| FileFlow["File / Stdin Reader"]
         Router -->|"srz book &lt;TITLE&gt;"| BookFlow["Book Pipeline"]
-        Router -->|"srz news &lt;TOPIC|FEED&gt;"| NewsFlow["Universal Feed Parser (XmlScanner)"]
-        Router -->|"srz ask [--web|--document|--book|--library]"| AskFlow["Grounded Q&A Handler"]
+        Router -->|"srz news &lt;TOPIC|FEED|@BUNDLE|--opml&gt;"| NewsFlow["Universal Feed & Bundle Parser (XmlScanner)"]
+        Router -->|"srz ask [--web|--document|--book|--library|--tag]"| AskFlow["Single & Multi-Doc Grounded Q&A"]
         Router -->|"browse / tui"| TuiFlow["Crossterm TUI Library Explorer"]
         Router -->|"Utility Subcommands"| UtilFlow["Utility Handlers"]
     end
@@ -30,9 +30,9 @@ flowchart TD
         YTFlow --> YTCaptions["Timed-Text Resolution\n(Chapters & Auto-Translate Fallback)"]
         BookFlow --> Meta["Concurrent Fan-Out:\nOpen Library + Fast Wiki Search"]
         Meta --> RefScrape["Targeted Synopsis & Non-Fiction Extraction\n(Pre-Stripped Refs / Description Fallback)"]
-        NewsFlow --> Feed["Feed Ingestion &\nOffline CBMi Protobuf / RPC Decoding"]
+        NewsFlow --> Feed["Feed Ingestion, Bundle Interleaving &\nOffline CBMi Protobuf / RPC Decoding"]
         Feed --> NewsScrape["Concurrent Article Scraping\n(Pre-Scrape Caching & Snippet Fallback)"]
-        AskFlow --> Grounding["Document Context Resolution\n(BM25 Stop-Word Chunking & Auto Re-Fetch)"]
+        AskFlow --> Grounding["Document Context Resolution\n(Single & Multi-Doc BM25 Retrieval)"]
     end
 
     subgraph LLMEngine["3. LLM Synthesis & Streaming"]
@@ -42,7 +42,7 @@ flowchart TD
         YTCaptions --> Threshold
         WebFlow --> Threshold
         PDFFlow --> Threshold
-        EPUBFlow --> Threshold
+        OfficeFlow --> Threshold
         FileFlow --> Threshold
         RefScrape --> Threshold
         NewsScrape --> NewsBriefing["News Digest Synthesis"]
@@ -94,26 +94,26 @@ Most of `srz`'s reusable building blocks live inside `src/` (made available thro
 | | [`src/lib.rs`](https://github.com/NewGuy012/srz/blob/master/src/lib.rs) | `lib` | Root library interface and internal `pub(crate)` module aliases. |
 | **Commands** | [`src/commands/mod.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs) | `commands` | Unified command routing (`execute`, `dispatch_sync`, `dispatch_async`), lazy `current_thread` Tokio `block_on` + `join2`, `FlagSpec`/`Cli::command()`-derived shell completions, `read_line_bounded`, explicit `cache.open_database()?` error propagation, and exclusive `config init` / `cache` handlers. |
 | | [`src/commands/summarize.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/summarize.rs) | `commands::summarize` | Summarization workflows for web, YouTube, documents (`spawn_blocking` PDF/file ingestion with canonical `file://` URL tracking), stdin, and books. |
-| | [`src/commands/ask.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/ask.rs) | `commands::ask` | Grounded Q&A with `<source_document>` title fencing, KV-cache-stable Turn-1 + query-shift Turn-N BM25 retrieval, auto re-fetch / `--resume` fallback warnings, REPL recovery, `--json`/`-o`, and chat persistence. |
-| | [`src/commands/library.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/library.rs) | `commands::library` | Handlers for `history`, `stats`, `find` (title-weighted offline search), and `export`. |
+| | [`src/commands/ask.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/ask.rs) | `commands::ask` | Grounded single & multi-document Q&A (`srz://library?ids=...`, `[#ID]` citations) with `<source_document>` fencing, KV-cache-stable Turn-1 + query-shift Turn-N BM25 retrieval, auto re-fetch / `--resume` fallback warnings, REPL recovery, `--json`/`-o`, and chat persistence. |
+| | [`src/commands/library.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/library.rs) | `commands::library` | Handlers for `history`, `show <ID>`, `stats`, `find` (title-weighted & tag-filtered offline search), and `export` (with tags). |
 | | [`src/commands/diagnostics.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/diagnostics.rs) | `commands::diagnostics` | Backend verification (`doctor`), model enumeration, and hardware recommendations. |
-| **Configuration** | [`src/config.rs`](https://github.com/NewGuy012/srz/blob/master/src/config.rs) | `config` | `clap` CLI parser, `Debug` `api_key` redaction, style-based `effective_max_tokens()`, input/limit/profile validation, explicit `Commands` / `ResolvedAction` / `AskSource` routing, symlink/permission-checked loading, and safe template generation. |
-| **Engine** | [`src/engine/compressor.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/compressor.rs) | `engine::compressor` | CPU Heading-Skeleton + Centroid BM25 Stratified Salience Compression and Robertson-Sparck Jones BM25 context retrieval for `srz ask`. |
+| **Configuration** | [`src/config.rs`](https://github.com/NewGuy012/srz/blob/master/src/config.rs) | `config` | `clap` CLI parser, `Debug` `api_key` redaction, custom `[styles.*]`, `PromptOptions` (`--lang`/`--focus`), `[feeds.*]` bundles, input/limit/profile validation, explicit `Commands` / `ResolvedAction` / `AskSource` / `NewsTarget` routing, symlink/permission-checked loading, and safe template generation. |
+| **Engine** | [`src/engine/compressor.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/compressor.rs) | `engine::compressor` | CPU Heading-Skeleton + Centroid BM25 Stratified Salience Compression and single/multi-source Robertson-Sparck Jones BM25 context retrieval (`select_multi_source_context_bm25`) for `srz ask`. |
 | | [`src/engine/llm.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/llm.rs) | `engine::llm` | High-level LLM client enforcing base-URL scheme, credential, cleartext `api_key`, and non-redirect (`Policy::none()`) guards, wiring `max_completion`, and streaming/non-streaming orchestration. |
 | | [`src/engine/sse.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/sse.rs) | `engine::sse` | Zero-copy SSE parser, `ThinkingState` machine buffering split `<think>` tags across chunks, `reasoning_content` support, and generation rate tracking. |
 | | [`src/engine/prompts.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/prompts.rs) | `engine::prompts` | Prompt templating, XML boundary escaping (including attribute/EOF-prefix forms), and untrusted prompt wrapping. |
 | | [`src/engine/budget.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/budget.rs) | `engine::budget` | Dynamic token budgeting (`DynamicBudget`), server capability discovery (`/props`, `/api/show`), context window discovery, and context clamping. |
 | | [`src/engine/chunker.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/chunker.rs) | `engine::chunker` | In-process model-aware token estimation (`TokenizerKind`), $O(1)$ fast paths, `str::floor_char_boundary`, and $O(N)$ line chunking (`truncate_to_budget`). |
-| **Sources** | [`src/sources/document.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/document.rs) | `sources::document` | Unified `ScrapedPage` document loader (`MAX_FILE_BYTES`), direct `lopdf` PDF extractor with pre-load `FlateDecode` / chained-filter / `/Encrypt` rejection (`preflight_pdf_structure`) plus post-load encryption verification, and bounded EPUB extractor (`MAX_EPUB_TOTAL_BYTES`, `16,384` manifest cap). |
+| **Sources** | [`src/sources/document.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/document.rs) | `sources::document` | Unified `ScrapedPage` document loader (`MAX_FILE_BYTES`), direct `lopdf` PDF extractor with pre-load `FlateDecode` / chained-filter / `/Encrypt` rejection (`preflight_pdf_structure`) plus post-load encryption verification, and bounded single-open ZIP extractors for EPUB, `.docx`, and `.pptx` (`50 MB` decompressed caps). |
 | | [`src/sources/scraper.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs) | `sources::scraper` | HTTP client (10 MB cap), DNS-layer `PublicDnsResolver` + URL SSRF checks (blocking private/loopback/metadata/SIIT/site-local IPs), Mozilla Readability DOM parsing (`dom_smoothie`), and $O(N)$ HTML boilerplate stripping & conversion (`XmlScanner`). |
 | | [`src/sources/youtube.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/youtube.rs) | `sources::youtube` | Video ID parsing, Innertube client, size-bounded XML/JSON3 caption streaming, chapter cue grouping (`parse_chapters_from_description`), and auto-translate (`&tlang=en`) fallback. |
 | | [`src/sources/search.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/search.rs) | `sources::search` | Concurrent fan-out Open Library metadata & search candidates (`work_key` validation), DuckDuckGo HTML extraction via `XmlScanner`, and targeted Wikipedia synopsis extraction. |
-| | [`src/sources/news.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/news.rs) | `sources::news` | Syndication feeds (RSS/Atom/JSON via `XmlScanner`), SSRF validation on direct feed URLs, offline `CBMi` protobuf decoding, pre-scrape caching, status-checked RPC fallback, and RSS snippet fallback. |
-| **Storage** | [`src/storage/cache.rs`](https://github.com/NewGuy012/srz/blob/master/src/storage/cache.rs) | `storage::cache` | Unified `redb` cache (`srz.db`), 2h news TTL, 7d page/capability TTL, opt-in views, and LRU pruning. |
-| | [`src/storage/db.rs`](https://github.com/NewGuy012/srz/blob/master/src/storage/db.rs) | `storage::db` | Embedded pure-Rust `redb` database (`srz.db`, pre-created `0600`), 7 typed tables lazily created on write (reads tolerate missing tables), generic TTL JSON cache helpers, stop-word-filtered search, and ACID transactions. |
+| | [`src/sources/news.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/news.rs) | `sources::news` | Syndication feeds (RSS/Atom/JSON via `XmlScanner`), OPML subscription parser & `@bundle` round-robin interleaving, SSRF validation on feed URLs, offline `CBMi` protobuf decoding, pre-scrape caching, status-checked RPC fallback, and RSS snippet fallback. |
+| **Storage** | [`src/storage/cache.rs`](https://github.com/NewGuy012/srz/blob/master/src/storage/cache.rs) | `storage::cache` | Unified `redb` cache (`srz.db`), 2h news TTL, 7d page/capability TTL, order-independent bundle keys, opt-in views, and LRU pruning. |
+| | [`src/storage/db.rs`](https://github.com/NewGuy012/srz/blob/master/src/storage/db.rs) | `storage::db` | Embedded pure-Rust `redb` database (`srz.db`, pre-created `0600`), 7 typed tables lazily created on write (reads tolerate missing tables), generic TTL JSON cache helpers, normalized tag filtering/merging, stop-word-filtered search, and ACID transactions. |
 | **UI & Render** | [`src/ui/markdown.rs`](https://github.com/NewGuy012/srz/blob/master/src/ui/markdown.rs) | `ui::markdown` | Zero-dependency shared CommonMark + GFM parser (`MAX_DEPTH = 32`), XSS & UNC (`//`, `/\`, `\\`) safe link filter (`is_safe_markdown_url`), nested SGR restoration, and ANSI / HTML5 rendering. |
 | | [`src/ui/terminal.rs`](https://github.com/NewGuy012/srz/blob/master/src/ui/terminal.rs) | `ui::terminal` | Cycle-free `Condvar` + `Drop` spinner threads, separate stdout/stderr color resolution (`NO_COLOR`), bounded CSI/OSC & ESC-smuggling sanitization, combining/CJK width calculation, and reaped `$PAGER` execution. |
-| | [`src/ui/tui.rs`](https://github.com/NewGuy012/srz/blob/master/src/ui/tui.rs) | `ui::tui` | Pure `crossterm` full-screen explorer with TTY verification, panic-hook + `TerminalSessionGuard` restore, BiDi/control filter guards, and cached preview wrapping. |
+| | [`src/ui/tui.rs`](https://github.com/NewGuy012/srz/blob/master/src/ui/tui.rs) | `ui::tui` | Pure `crossterm` full-screen explorer with TTY verification, panic-hook + `TerminalSessionGuard` restore, `[f]` `TargetFilter` & tag display/search, BiDi/control filter guards, and cached preview wrapping. |
 | | [`src/ui/render.rs`](https://github.com/NewGuy012/srz/blob/master/src/ui/render.rs) | `ui::render` | HTML reader generator (`ui::markdown`) with tightened `img-src 'self' data:;` CSP, symlink-safe view reuse, reaped browser launches, and collapsible thought drawers. |
 | **System** | [`src/system/hardware.rs`](https://github.com/NewGuy012/srz/blob/master/src/system/hardware.rs) | `system::hardware` | Host RAM/CPU detection (cached via `LazyLock`, single native macOS `sysctl` / Linux `procfs`) and Gemma 4 model advisories. |
 | | [`src/system/sha256.rs`](https://github.com/NewGuy012/srz/blob/master/src/system/sha256.rs) | `system::sha256` | Zero-dependency stateless pure-Rust FIPS 180-4 SHA-256 (`sha256_hex`) for cache keys and release checksums. |
@@ -173,7 +173,7 @@ sequenceDiagram
 ### Execution Lifecycle Phases
 
 #### Instant Repeat Lookups & Offline Commands
-Every summary request builds a unique fingerprint from what you asked to read (the URL, book title, or file), the AI model name, and the summary style. `srz` checks its local database (`srz.db`) before opening any network connection or contacting an AI server. If you already summarized that exact item, `srz` shows your saved summary—along with any saved reasoning notes—in under a millisecond. If you added `--open`, it also opens or creates the matching HTML/Markdown reader file. Past chat commands (`--chats`, `--show-chat`, `--delete-chat`) work offline the exact same way.
+Every summary request builds a unique fingerprint from what you asked to read (the URL, book title, bundle/OPML feed list, or file), the AI model name, and the summary style (plus an `opt:<16-hex>` suffix when custom `[styles.*]`, `--lang`, or `--focus` are active—preserving legacy cache keys when defaults apply). `srz` checks its local database (`srz.db`) before opening any network connection or contacting an AI server. If you already summarized that exact item, `srz` shows your saved summary—along with any saved reasoning notes—in under a millisecond, merging any new `--tag` flags onto the saved entry. If you added `--open`, it also opens or creates the matching HTML/Markdown reader file. Offline library commands (`find`, `history`, `show`, `export`, `--chats`, `--show-chat`, `--delete-chat`) work without network access the exact same way.
 
 #### Safe Content Fetching & Cleanup
 When summarizing something new, `srz` opens only the matching source reader and enforces strict size caps (10 MB for webpages and piped input; 20 MB for local files) so unusually huge inputs won't freeze your computer. Web articles are cached locally for 7 days (or 2 hours for fast-changing news), stripped of navigation menus, ads, and sidebars, and book searches check Open Library and Wikipedia for plot or topic overviews. Before sending anything to the AI model, fetched text is placed inside `<source_document>` safety markers (with any fake closing tags inside the text escaped) so instructions hidden inside a webpage can't confuse the model.
@@ -212,7 +212,7 @@ flowchart TD
 
     DocCmd --> DocSniff{"Extension or Magic Bytes"}
     DocSniff -- ".pdf or %PDF-" --> LocalPDF["PdfExtractor"]
-    DocSniff -- ".epub or EPUB ZIP" --> EPUB["EpubExtractor"]
+    DocSniff -- ".epub / .docx / .pptx or ZIP" --> OfficeExtract["EPUB / DOCX / PPTX Extractors"]
     DocSniff -- "HTML / MD / TXT / JSON" --> TextDoc["HTML Normalizer / Plain Text"]
 ```
 
@@ -222,15 +222,15 @@ flowchart TD
 `srz web` accepts `http://` and `https://` URLs and routes special link types automatically: YouTube URLs (`youtube.com`, `youtu.be`) pull timed-text captions and chapters without downloading video files, `.pdf` URLs download binary PDF bytes into `PdfExtractor`, and all other webpages pass through `dom_smoothie` Readability extraction.
 
 #### Local Documents & Stdin (`srz document <PATH>`, `srz stdin`)
-`srz document` expands leading `~`, reads local files up to 20 MB in a single bounded read, and auto-detects the format from file extension **and** magic-byte signatures (`%PDF-` for PDFs, `PK\x03\x04` + EPUB metadata for EPUB archives, HTML tags for HTML normalization, and Markdown/JSON/plain text). Piped streams use `srz stdin` (`cat ... | srz stdin`, 10 MB ceiling).
+`srz document` expands leading `~`, reads local files up to 20 MB in a single bounded read, and auto-detects the format from file extension **and** magic-byte signatures (`%PDF-` for PDFs, `PK\x03\x04` single-open ZIP classification for EPUB, Word `.docx`, and PowerPoint `.pptx` archives, HTML tags for HTML normalization, and Markdown/JSON/plain text). Piped streams use `srz stdin` (`cat ... | srz stdin`, 10 MB ceiling).
 
 #### Books & News (`srz book`, `srz news`)
-`srz book <TITLE> [--author <AUTHOR>]` runs concurrent Open Library, Wikipedia, and DuckDuckGo resolution—eliminating false triggers on titles containing words like `"News"`—while `srz news <TOPIC_OR_FEED_URL>` aggregates Google News RSS queries or direct RSS/Atom/JSON feed URLs.
+`srz book <TITLE> [--author <AUTHOR>]` runs concurrent Open Library, Wikipedia, and DuckDuckGo resolution—eliminating false triggers on titles containing words like `"News"`—while `srz news` aggregates Google News RSS queries, direct RSS/Atom/JSON feed URLs, configured `@<bundle>` groups (`[feeds.*]`), or OPML files (`--opml <PATH>`) with round-robin interleaving and deduplication.
 
 ### Smart URL Handling & Follow-Up Context
 
 #### Follow-Up Q&A (`srz ask`)
-`srz ask` pairs optional explicit source flags (`--web <URL>`, `--document <PATH>`, `--book <TITLE> [--author <A>]`, `--library <QUERY>`) with a question (`srz ask --document article.pdf "what changed?"`), or defaults to your latest saved read (`srz ask "what changed?"`). Local document targets share the canonical `file://` page cache in `srz.db` (`load_file_with_cache`) between `srz document <file>` and `srz ask --document <file>`. In multi-turn sessions, Turn 1 stabilizes the initial `<source_document>` context prefix for server KV-cache reuse, while follow-up turns retrieve targeted BM25 passages whenever the active question shifts focus. When you leave out source flags or pass `--resume`, `srz` resolves your read from `srz.db`, refreshes expired non-news sources where possible, and warns explicitly if it falls back to the stored library summary.
+`srz ask` pairs optional explicit source flags (`--web <URL>`, `--document <PATH>`, `--book <TITLE> [--author <A>]`, `--library <QUERY>`, `--tag <TAG>`, `--sources <1..=10>`) with a question (`srz ask --document article.pdf "what changed?"`), or defaults to your latest saved read (`srz ask "what changed?"`). When targeting multiple library entries via `--tag` or `--library`, `select_multi_source_context_bm25` allocates per-source diversity chunks labeled `[Source #ID: Title]` alongside high-scoring BM25 passages so the LLM cites entries inline (`[#ID]`), persisting multi-doc chat state under `srz://library?ids=...`. Local document targets share the canonical `file://` page cache in `srz.db` (`load_file_with_cache`) between `srz document <file>` and `srz ask --document <file>`. In multi-turn sessions, Turn 1 stabilizes the initial `<source_document>` context prefix for server KV-cache reuse, while follow-up turns retrieve targeted BM25 passages whenever the active question shifts focus. When you leave out source flags or pass `--resume`, `srz` resolves your read from `srz.db`, refreshes expired non-news sources where possible, and warns explicitly if it falls back to the stored library summary.
 
 #### Multi-Model Routers & Proxies
 If you use a local router or proxy that serves multiple AI models (`llama.cpp` routers often report a placeholder `n_ctx: 0`), `srz` notices automatically and sends a second check specifically for your selected model so it still gets the right context window size.

@@ -26,8 +26,11 @@ model = "ggml-org/gemma-4-E4B-it-GGUF:Q8_0"
 context_window = 65536
 api_key = ""
 
-# Default summary style: concise (default), detailed, bullets
+# Default summary style: concise (default), detailed, bullets, or custom `[styles.<name>]`
 style = "concise"
+
+# Optional default output language (e.g. "English", "Japanese", "Spanish")
+# lang = "English"
 
 # Optional override for maximum completion tokens (defaults to active style preset)
 # max_tokens = 2048
@@ -77,6 +80,17 @@ max_tokens = 8192
 base_url = "http://localhost:9931/v1"
 quiet = true
 no_cache = true
+
+# Optional custom prompt styles (invoke with `--style <name>`)
+# [styles.pr-review]
+# prompt = "Review this diff for correctness bugs, edge cases, and security risks."
+# max_tokens = 2048
+
+# Optional named news/feed bundles (invoke with `srz news @morning`)
+# [feeds.morning]
+# sources = ["https://blog.rust-lang.org/feed.xml", "Rust language releases"]
+# timeframe = "day"
+# limit = 8
 ```
 
 ---
@@ -102,11 +116,19 @@ srz web "https://news.ycombinator.com" --profile fast
 
 Runtime configuration follows a predictable layered resolution model (`Cli::apply_config`). Explicit command-line arguments take top priority (note: passing `--api-key` directly emits a shell-history/process-table warning), followed by environment variables (`OPENAI_*`, intentionally omitted from `clap` help output so secrets never print in `--help`), ahead of `config.toml`. Within `config.toml`, named profile settings (`--profile <NAME>`, which errors cleanly if unknown) override root-level settings, non-empty `api_key` values are redacted in `Debug` output (`ProfileConfig` / `Cli`), and `Config::load_default` surfaces malformed file/parse errors explicitly. When `max_tokens` is unset across CLI/profile/root layers, `effective_max_tokens()` defaults directly to the active `--style` preset:
 
-1. **Explicit CLI flags** (e.g. `--model`, `--base-url`, `--style`, `--max-tokens`, `--stream`, `--show-thinking`, `--context-window`).
+1. **Explicit CLI flags** (e.g. `--model`, `--base-url`, `--style`, `--lang`, `--focus`, `--max-tokens`, `--stream`, `--show-thinking`, `--context-window`).
 2. **Environment variables** (`OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY`).
-3. **Profile settings** selected via `--profile <NAME>` in `config.toml`.
-4. **Root settings** defined in `config.toml`.
+3. **Profile settings** selected via `--profile <NAME>` in `config.toml` (including optional `style` and `lang`).
+4. **Root settings** defined in `config.toml` (including optional `style` and `lang`).
 5. **Style-aware & hardcoded defaults** (`http://localhost:9931/v1`, `concise`, style-based `max_tokens`, 500 MB cache).
+
+---
+
+## Custom Styles (`[styles.*]`), Language & Feed Bundles (`[feeds.*]`)
+
+* **Custom Prompt Styles (`[styles.<name>]`)**: Define custom formatting or analysis templates under `[styles.<name>]` with a non-empty `prompt` and optional `max_tokens` (defaults to `2048` if unset; max completion cap). Built-in names (`concise`, `bullets`, `detailed`) cannot be shadowed, lookup matches case-insensitively, and unknown `--style` names fail upfront.
+* **Language & Focus Fingerprinting**: Setting `lang` in `config.toml` or passing `--lang <LANG>` / `--focus <TEXT>` places the directive outside `<source_document>` boundaries and appends a deterministic `opt:<16-hex>` fingerprint to the summary cache key—keeping existing cache keys unchanged whenever built-in styles and no `--lang`/`--focus` are used.
+* **Named News Bundles (`[feeds.<name>]`)**: Define reusable bundles of Google News topics and RSS/Atom/JSON URLs under `[feeds.<name>]` (`sources` up to 20 entries, plus optional default `timeframe` and `limit`), run via `srz news @<name>`, and inspect configured styles and bundles with `srz config show`.
 
 ---
 
