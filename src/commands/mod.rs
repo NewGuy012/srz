@@ -24,8 +24,8 @@ use library::{
     update_index_dashboard,
 };
 use summarize::{
-    SummaryOutcome, fetch_url_content, file_info, handle_file, handle_news, handle_stdin,
-    prepare_book_query, present_summary_outcome, summarize_fetched_web_page,
+    ResolvedNewsTarget, SummaryOutcome, fetch_url_content, file_info, handle_file, handle_news,
+    handle_stdin, prepare_book_query, present_summary_outcome, summarize_fetched_web_page,
     summarize_prepared_book, target_type_for_url,
 };
 
@@ -244,6 +244,14 @@ fn handle_config(
                     println!("- {}", crate::ui::sanitize_title(name));
                 }
             }
+            if !config.feeds.is_empty() {
+                println!("\n# Configured feed bundles in config.toml:");
+                let mut names: Vec<&str> = config.feeds.keys().map(String::as_str).collect();
+                names.sort_unstable();
+                for name in names {
+                    println!("- @{}", crate::ui::sanitize_title(name));
+                }
+            }
         }
         ConfigSubcommand::Init => {
             let default_path = Config::default_config_path();
@@ -280,7 +288,12 @@ fn build_cache(args: &Cli, config: &Config) -> Cache {
     cache
 }
 
-fn try_cached_summary(action: &ResolvedAction<'_>, args: &Cli, cache: &Cache) -> Result<bool> {
+fn try_cached_summary(
+    action: &ResolvedAction<'_>,
+    resolved_news: Option<&ResolvedNewsTarget>,
+    args: &Cli,
+    cache: &Cache,
+) -> Result<bool> {
     if args.no_cache {
         return Ok(false);
     }
@@ -322,15 +335,10 @@ fn try_cached_summary(action: &ResolvedAction<'_>, args: &Cli, cache: &Cache) ->
                 tags: tags.as_slice(),
             })
         }
-        ResolvedAction::News {
-            topic,
-            timeframe,
-            tags,
-            ..
-        } => Some(CacheProbe {
+        ResolvedAction::News { tags, .. } => resolved_news.map(|rn| CacheProbe {
             target_type: "news",
-            id: Cache::news_cache_title(topic, *timeframe),
-            fallback_url: Some(crate::sources::news::GoogleNewsClient::search_url_for_topic(topic)),
+            id: rn.cache_key.clone(),
+            fallback_url: rn.source_url.clone(),
             label: "news briefing",
             tags: tags.as_slice(),
         }),
@@ -409,6 +417,7 @@ fn run_browse(args: &Cli, cache: &Cache) -> Result<()> {
 
 async fn execute_async_action(
     action: &ResolvedAction<'_>,
+    resolved_news: Option<&ResolvedNewsTarget>,
     args: &Cli,
     cache: &Cache,
 ) -> Result<()> {
@@ -475,14 +484,17 @@ async fn execute_async_action(
                     (handle_stdin(&scraper, &llm, args).await, tags.as_slice())
                 }
                 ResolvedAction::News {
-                    topic,
                     timeframe,
                     limit,
                     tags,
-                } => (
-                    handle_news(topic, *timeframe, *limit, &scraper, &llm, cache, args).await,
-                    tags.as_slice(),
-                ),
+                    ..
+                } => {
+                    let rn = resolved_news.context("News target missing")?;
+                    (
+                        handle_news(rn, *timeframe, *limit, &scraper, &llm, cache, args).await,
+                        tags.as_slice(),
+                    )
+                }
                 ResolvedAction::Web { .. }
                 | ResolvedAction::Book { .. }
                 | ResolvedAction::Subcommand(_) => unreachable!(),
@@ -565,10 +577,21 @@ pub fn execute(args: Cli, config: Config, config_path: Option<PathBuf>) -> Resul
             | Commands::News { .. } => unreachable!("resolved to dedicated variants"),
         },
         _ => {
-            if try_cached_summary(&action, &args, &cache)? {
+            let resolved_news = match &action {
+                ResolvedAction::News {
+                    target, timeframe, ..
+                } => Some(ResolvedNewsTarget::resolve(target, *timeframe)?),
+                _ => None,
+            };
+            if try_cached_summary(&action, resolved_news.as_ref(), &args, &cache)? {
                 return Ok(());
             }
-            block_on(execute_async_action(&action, &args, &cache))
+            block_on(execute_async_action(
+                &action,
+                resolved_news.as_ref(),
+                &args,
+                &cache,
+            ))
         }
     }
 }
@@ -1168,7 +1191,7 @@ mod tests {
         ]);
         args.model = "gemma-4".into();
         let action = args.resolve_action().unwrap();
-        assert!(try_cached_summary(&action, &args, &cache).unwrap());
+        assert!(try_cached_summary(&action, None, &args, &cache).unwrap());
         let updated = db.get_library_item_by_id(id).unwrap().unwrap();
         assert_eq!(updated.tags, vec!["initial", "rust"]);
     }

@@ -1,9 +1,10 @@
 use clap::{CommandFactory, FromArgMatches, Parser};
 use srz::config::{
-    AskSource, CacheCommand, Cli, Commands, Config, NewsTimeframe, PagingMode, ResolvedAction,
-    SummaryStyle,
+    AskSource, CacheCommand, Cli, Commands, Config, NewsTarget, NewsTimeframe, PagingMode,
+    ResolvedAction, SummaryStyle,
 };
 use srz::engine::llm::StreamMode;
+use std::path::PathBuf;
 use std::time::Duration;
 
 fn check_action(argv: &[&str], expected: ResolvedAction<'_>) {
@@ -49,9 +50,20 @@ fn test_cli_action_resolution_and_validation() {
     check_cmd(
         "srz news ai -t day -l 8",
         ResolvedAction::News {
-            topic: "ai".into(),
+            target: NewsTarget::TopicOrFeed("ai".into()),
             timeframe: NewsTimeframe::Day,
             limit: 8,
+            tags: vec![],
+        },
+    );
+    check_cmd(
+        "srz news --opml subs.opml",
+        ResolvedAction::News {
+            target: NewsTarget::Opml {
+                path: PathBuf::from("subs.opml"),
+            },
+            timeframe: NewsTimeframe::All,
+            limit: 5,
             tags: vec![],
         },
     );
@@ -206,7 +218,8 @@ fn test_config_toml_deserialization_and_cli_merge() {
         "base_url = \"http://localhost:11434/v1\"\nmodel = \"llama3:8b\"\nstyle = \"bullets\"\nlang = \"English\"\n\
          [cache]\nmax_size_mb = 750\npages_ttl_days = 3\nnews_ttl_hours = 4\nauto_prune = false\n\
          [profiles.deep]\nmodel = \"deepseek-r1:14b\"\nstyle = \"detailed\"\ncontext_window = 65536\n\
-         [styles.pr-review]\nprompt = \"Review diff for bugs and regressions.\"\nmax_tokens = 1234\n",
+         [styles.pr-review]\nprompt = \"Review diff for bugs and regressions.\"\nmax_tokens = 1234\n\
+         [feeds.morning]\nsources = [\"rust programming\", \"https://lobste.rs/rss\"]\ntimeframe = \"week\"\nlimit = 12\n",
     )
     .unwrap();
     let policy = config.cache.as_ref().unwrap().to_policy();
@@ -256,4 +269,32 @@ fn test_config_toml_deserialization_and_cli_merge() {
     assert!(opts.cache_fingerprint().is_some());
     assert!(apply(&["srz", "book", "Dune", "--profile", "nope"]).is_err());
     assert!(apply(&["srz", "book", "Dune", "--style", "missing-style"]).is_err());
+
+    let bundle_default = apply(&["srz", "news", "@morning"]).unwrap();
+    assert_eq!(
+        bundle_default.resolve_action().unwrap(),
+        ResolvedAction::News {
+            target: NewsTarget::Bundle {
+                name: "morning".into(),
+                sources: vec!["rust programming".into(), "https://lobste.rs/rss".into(),],
+            },
+            timeframe: NewsTimeframe::Week,
+            limit: 12,
+            tags: vec![],
+        }
+    );
+
+    let bundle_override = apply(&["srz", "news", "@morning", "-t", "month", "-l", "3"]).unwrap();
+    assert_eq!(
+        bundle_override.resolve_action().unwrap(),
+        ResolvedAction::News {
+            target: NewsTarget::Bundle {
+                name: "morning".into(),
+                sources: vec!["rust programming".into(), "https://lobste.rs/rss".into(),],
+            },
+            timeframe: NewsTimeframe::Month,
+            limit: 3,
+            tags: vec![],
+        }
+    );
 }

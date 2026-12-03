@@ -176,7 +176,8 @@ impl PromptOptions {
     }
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NewsTimeframe {
     /// Past 24 hours / current day
     Day,
@@ -298,6 +299,9 @@ pub struct Cli {
 
     #[arg(skip)]
     resolved_style: Option<ResolvedStyle>,
+
+    #[arg(skip)]
+    configured_feeds: HashMap<String, FeedBundleConfig>,
 
     /// Maximum tokens to generate (defaults to the active `--style` preset)
     #[arg(long, global = true)]
@@ -534,16 +538,19 @@ pub enum Commands {
         #[arg(long)]
         delete_chat: Option<i64>,
     },
-    /// Search and summarize latest news on a topic using RSS/Atom/JSON feeds
+    /// Search and summarize latest news on a topic, feed URL, `@bundle`, or OPML file
     News {
-        /// Topic, search phrase, or direct feed URL
-        topic: String,
-        /// Timeframe for news recency
-        #[arg(short = 't', long, value_enum, default_value = "all")]
-        timeframe: NewsTimeframe,
-        /// Maximum number of top articles to aggregate and summarize
-        #[arg(short, long, default_value_t = DEFAULT_NEWS_LIMIT)]
-        limit: usize,
+        /// Topic, search phrase, direct feed URL, or `@bundle` name from config.toml
+        topic: Option<String>,
+        /// Path to a local OPML subscription file
+        #[arg(long, value_name = "PATH")]
+        opml: Option<PathBuf>,
+        /// Timeframe for news recency (defaults to bundle setting or `all`)
+        #[arg(short = 't', long, value_enum)]
+        timeframe: Option<NewsTimeframe>,
+        /// Maximum number of top articles to aggregate and summarize (defaults to bundle setting or 5)
+        #[arg(short, long)]
+        limit: Option<usize>,
         /// Attach one or more tags to the saved summary (repeatable or comma-separated)
         #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
         tags: Vec<String>,
@@ -624,6 +631,13 @@ pub enum AskSource {
     LibraryId(i64),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewsTarget {
+    TopicOrFeed(String),
+    Bundle { name: String, sources: Vec<String> },
+    Opml { path: PathBuf },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolvedAction<'a> {
     Web {
@@ -643,7 +657,7 @@ pub enum ResolvedAction<'a> {
         tags: Vec<String>,
     },
     News {
-        topic: String,
+        target: NewsTarget,
         timeframe: NewsTimeframe,
         limit: usize,
         tags: Vec<String>,
@@ -879,15 +893,103 @@ impl Cli {
             }
             Commands::News {
                 topic,
+                opml,
                 timeframe,
                 limit,
                 tags,
             } => {
                 let max_limit = crate::sources::news::MAX_NEWS_LIMIT;
-                if *limit == 0 || *limit > max_limit {
+                let max_bundle = crate::sources::news::MAX_BUNDLE_SOURCES;
+                let norm_tags = crate::db::normalize_tags(tags)?;
+                if topic.is_some() && opml.is_some() {
+                    anyhow::bail!("Cannot combine a news topic/bundle with `--opml`");
+                }
+                if let Some(opml_path) = opml {
+                    let resolved_limit = limit.unwrap_or(DEFAULT_NEWS_LIMIT);
+                    if resolved_limit == 0 || resolved_limit > max_limit {
+                        anyhow::bail!("--limit must be between 1 and {max_limit}");
+                    }
+                    let path = validate_doc_path(
+                        "--opml",
+                        "`srz news <FEED_URL>`",
+                        &opml_path.to_string_lossy(),
+                    )?;
+                    return Ok(ResolvedAction::News {
+                        target: NewsTarget::Opml { path },
+                        timeframe: timeframe.unwrap_or_default(),
+                        limit: resolved_limit,
+                        tags: norm_tags,
+                    });
+                }
+
+                let raw_topic = topic
+                    .as_deref()
+                    .context("Provide a news topic, feed URL, `@bundle`, or `--opml <PATH>`")?;
+                let trimmed = validate_non_empty("News topic, feed URL, or @bundle", raw_topic)?;
+                if let Some(raw_bundle) = trimmed.strip_prefix('@') {
+                    let bundle_name = validate_inline_option("@bundle", raw_bundle, 64)?;
+                    let (matched_name, bundle) = self
+                        .configured_feeds
+                        .get_key_value(bundle_name)
+                        .or_else(|| {
+                            self.configured_feeds
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(bundle_name))
+                        })
+                        .ok_or_else(|| {
+                            let safe = crate::ui::sanitize_title(bundle_name);
+                            if self.configured_feeds.is_empty() {
+                                anyhow::anyhow!(
+                                    "Unknown feed bundle '@{safe}'. Define bundles under `[feeds.<name>]` in config.toml."
+                                )
+                            } else {
+                                let mut names: Vec<&str> =
+                                    self.configured_feeds.keys().map(String::as_str).collect();
+                                names.sort_unstable();
+                                anyhow::anyhow!(
+                                    "Unknown feed bundle '@{safe}'. Configured bundles: {}",
+                                    names.join(", ")
+                                )
+                            }
+                        })?;
+
+                    if bundle.sources.is_empty() {
+                        anyhow::bail!("Feed bundle '@{matched_name}' has no sources configured");
+                    }
+                    if bundle.sources.len() > max_bundle {
+                        anyhow::bail!(
+                            "Feed bundle '@{matched_name}' exceeds maximum of {max_bundle} sources"
+                        );
+                    }
+                    let mut cleaned_sources = Vec::with_capacity(bundle.sources.len());
+                    for src in &bundle.sources {
+                        let s = validate_non_empty("Feed bundle source", src)?;
+                        if crate::sources::news::GoogleNewsClient::is_direct_feed(s) {
+                            cleaned_sources.push(s.to_string());
+                        } else {
+                            cleaned_sources.push(clean_news_query(s));
+                        }
+                    }
+                    let resolved_limit = limit.or(bundle.limit).unwrap_or(DEFAULT_NEWS_LIMIT);
+                    if resolved_limit == 0 || resolved_limit > max_limit {
+                        anyhow::bail!("--limit must be between 1 and {max_limit}");
+                    }
+                    let resolved_tf = timeframe.or(bundle.timeframe).unwrap_or_default();
+                    return Ok(ResolvedAction::News {
+                        target: NewsTarget::Bundle {
+                            name: matched_name.clone(),
+                            sources: cleaned_sources,
+                        },
+                        timeframe: resolved_tf,
+                        limit: resolved_limit,
+                        tags: norm_tags,
+                    });
+                }
+
+                let resolved_limit = limit.unwrap_or(DEFAULT_NEWS_LIMIT);
+                if resolved_limit == 0 || resolved_limit > max_limit {
                     anyhow::bail!("--limit must be between 1 and {max_limit}");
                 }
-                let trimmed = validate_non_empty("News topic or feed URL", topic)?;
                 let clean_topic = if crate::sources::news::GoogleNewsClient::is_direct_feed(trimmed)
                 {
                     trimmed.to_string()
@@ -895,10 +997,10 @@ impl Cli {
                     clean_news_query(trimmed)
                 };
                 Ok(ResolvedAction::News {
-                    topic: clean_topic,
-                    timeframe: *timeframe,
-                    limit: *limit,
-                    tags: crate::db::normalize_tags(tags)?,
+                    target: NewsTarget::TopicOrFeed(clean_topic),
+                    timeframe: timeframe.unwrap_or_default(),
+                    limit: resolved_limit,
+                    tags: norm_tags,
                 })
             }
             cmd => Ok(ResolvedAction::Subcommand(cmd)),
@@ -1002,6 +1104,7 @@ impl Cli {
         let resolved = ResolvedStyle::resolve(&self.style, &config.styles)?;
         self.style = resolved.name.clone();
         self.resolved_style = Some(resolved);
+        self.configured_feeds = config.feeds.clone();
         Ok(())
     }
 }
@@ -1123,6 +1226,13 @@ impl CacheConfig {
     }
 }
 
+#[derive(Clone, Default, Debug, Deserialize, PartialEq, Eq)]
+pub struct FeedBundleConfig {
+    pub sources: Vec<String>,
+    pub timeframe: Option<NewsTimeframe>,
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct Config {
     #[serde(flatten)]
@@ -1131,6 +1241,8 @@ pub struct Config {
     pub profiles: HashMap<String, ProfileConfig>,
     #[serde(default)]
     pub styles: HashMap<String, StyleConfig>,
+    #[serde(default)]
+    pub feeds: HashMap<String, FeedBundleConfig>,
     #[serde(default)]
     pub cache: Option<CacheConfig>,
 }
@@ -1262,6 +1374,12 @@ max_tokens = 8192
 # [styles.pr-review]
 # prompt = "Review this diff for correctness bugs, edge cases, and security risks."
 # max_tokens = 2048
+
+# Optional named news/feed bundles (invoke with `srz news @morning`)
+# [feeds.morning]
+# sources = ["https://blog.rust-lang.org/feed.xml", "Rust language releases"]
+# timeframe = "day"
+# limit = 8
 "#,
             hw.total_memory_gb,
             hw.tier.display_name(),
@@ -1494,5 +1612,64 @@ mod tests {
             lang_opts.cache_fingerprint(),
             focus_opts.cache_fingerprint()
         );
+    }
+
+    #[test]
+    fn test_news_bundles_and_opml_resolution() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let config: Config = toml::from_str(
+            "[feeds.morning]\nsources = [\"rust programming\", \"https://lobste.rs/rss\"]\ntimeframe = \"week\"\nlimit = 9\n\
+             [feeds.empty]\nsources = []\n\
+             [feeds.huge]\nsources = [\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\",\"13\",\"14\",\"15\",\"16\",\"17\",\"18\",\"19\",\"20\",\"21\"]\n",
+        )
+        .unwrap();
+
+        let apply = |argv: &[&str]| -> Result<Cli> {
+            let m = Cli::command().get_matches_from(argv);
+            let mut args = Cli::from_arg_matches(&m)?;
+            args.apply_config(&config, Some(&m))?;
+            Ok(args)
+        };
+
+        let cli_morning = apply(&["srz", "news", "@morning"]).unwrap();
+        let resolved_morning = cli_morning.resolve_action().unwrap();
+        assert_eq!(
+            resolved_morning,
+            ResolvedAction::News {
+                target: NewsTarget::Bundle {
+                    name: "morning".into(),
+                    sources: vec!["rust programming".into(), "https://lobste.rs/rss".into()],
+                },
+                timeframe: NewsTimeframe::Week,
+                limit: 9,
+                tags: vec![],
+            }
+        );
+
+        let cli_override = apply(&["srz", "news", "@morning", "-t", "month", "-l", "4"]).unwrap();
+        let resolved_override = cli_override.resolve_action().unwrap();
+        assert!(matches!(
+            resolved_override,
+            ResolvedAction::News {
+                timeframe: NewsTimeframe::Month,
+                limit: 4,
+                ..
+            }
+        ));
+
+        for bad in [
+            &["srz", "news"][..],
+            &["srz", "news", "@unknown"][..],
+            &["srz", "news", "@"][..],
+            &["srz", "news", "@empty"][..],
+            &["srz", "news", "@huge"][..],
+            &["srz", "news", "ai", "--opml", "subs.opml"][..],
+            &["srz", "news", "--opml", "   "][..],
+        ] {
+            let cli = apply(bad);
+            let succeeded = matches!(cli, Ok(ref c) if c.resolve_action().is_ok());
+            assert!(!succeeded, "expected error for {bad:?}");
+        }
     }
 }

@@ -549,6 +549,19 @@ impl Cache {
         }
     }
 
+    pub fn bundle_cache_title(label: &str, sources: &[String], timeframe: NewsTimeframe) -> String {
+        let mut sorted: Vec<&str> = sources.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let joined = sorted.join("\0");
+        let hash = sha256_hex(joined.as_bytes());
+        format!(
+            "Bundle:{}:{}:{}",
+            label.trim(),
+            timeframe.display_label(),
+            &hash[..16]
+        )
+    }
+
     pub fn news_cache_title(topic: &str, timeframe: NewsTimeframe) -> String {
         if crate::sources::news::GoogleNewsClient::is_direct_feed(topic) {
             format!("News: {}", topic.trim())
@@ -888,5 +901,30 @@ mod tests {
             PruneStats::default()
         );
         assert!(!empty_cache.db_path().exists());
+
+        let sources_ab = vec![
+            "https://lobste.rs/rss".to_string(),
+            "rust programming".to_string(),
+        ];
+        let sources_ba = vec![
+            "rust programming".to_string(),
+            "https://lobste.rs/rss".to_string(),
+        ];
+        assert_eq!(
+            Cache::bundle_cache_title("morning", &sources_ab, NewsTimeframe::Day),
+            Cache::bundle_cache_title("morning", &sources_ba, NewsTimeframe::Day)
+        );
+        assert_ne!(
+            Cache::bundle_cache_title("morning", &sources_ab, NewsTimeframe::Day),
+            Cache::bundle_cache_title("morning", &sources_ab, NewsTimeframe::Week)
+        );
+        assert_ne!(
+            Cache::bundle_cache_title("morning", &sources_ab, NewsTimeframe::Day),
+            Cache::bundle_cache_title(
+                "morning",
+                &["rust programming".to_string()],
+                NewsTimeframe::Day
+            )
+        );
     }
 }

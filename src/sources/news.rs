@@ -5,11 +5,14 @@ use crate::scraper::{
 use crate::system::text_util::{
     XmlEvent, XmlScanner, decode_html_entities, is_http_url, url_encode, xml_attr, xml_local_name,
 };
-use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use anyhow::{Context, Result};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 pub const MAX_NEWS_LIMIT: usize = 50;
+pub const MAX_BUNDLE_SOURCES: usize = 20;
+const MAX_OPML_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NewsArticleItem {
@@ -174,8 +177,6 @@ impl GoogleNewsClient {
         scraper: &WebScraper,
         cache: Option<&crate::cache::Cache>,
     ) -> Result<Vec<NewsDigestSource>> {
-        const MAX_CONCURRENT_NEWS_SCRAPES: usize = 6;
-
         let target_limit = limit.clamp(1, MAX_NEWS_LIMIT);
         let fetch_limit = target_limit.saturating_mul(5).clamp(15, MAX_NEWS_LIMIT);
         let feed_items = self.fetch_feed(topic, timeframe, fetch_limit).await?;
@@ -200,6 +201,93 @@ impl GoogleNewsClient {
                 tip
             );
         }
+
+        self.collect_items_with_cache(topic, feed_items, target_limit, scraper, cache)
+            .await
+    }
+
+    /// Fetches a bundle of feeds/topics concurrently, interleaves items round-robin, and scrapes top articles.
+    pub async fn collect_bundle_articles_with_cache(
+        &self,
+        bundle_label: &str,
+        sources: &[String],
+        timeframe: NewsTimeframe,
+        limit: usize,
+        scraper: &WebScraper,
+        cache: Option<&crate::cache::Cache>,
+    ) -> Result<Vec<NewsDigestSource>> {
+        if sources.is_empty() {
+            anyhow::bail!("Feed bundle '{bundle_label}' contains no sources");
+        }
+        let target_limit = limit.clamp(1, MAX_NEWS_LIMIT);
+        let fetch_limit = target_limit.saturating_mul(5).clamp(15, MAX_NEWS_LIMIT);
+        let per_feed_limit = (fetch_limit / sources.len()).clamp(4, MAX_NEWS_LIMIT);
+
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, source) in sources.iter().take(MAX_BUNDLE_SOURCES).enumerate() {
+            let client = self.clone();
+            let src = source.clone();
+            let permit_sem = sem.clone();
+            join_set.spawn(async move {
+                let Ok(_permit) = permit_sem.acquire().await else {
+                    return (idx, src, Err(anyhow::anyhow!("Feed fetch cancelled")));
+                };
+                let res = client.fetch_feed(&src, timeframe, per_feed_limit).await;
+                (idx, src, res)
+            });
+        }
+
+        let mut per_source: BTreeMap<usize, Vec<NewsArticleItem>> = BTreeMap::new();
+        let mut any_success = false;
+        let mut last_err = None;
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, src, feed_res)) = res {
+                match feed_res {
+                    Ok(items) => {
+                        any_success = true;
+                        per_source.insert(idx, items);
+                    }
+                    Err(err) => {
+                        crate::ui::Ui::warn(&format!(
+                            "Feed '{}' failed ({err}); continuing with remaining sources.",
+                            crate::ui::sanitize_title(&src)
+                        ));
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if !any_success {
+            return Err(last_err.unwrap_or_else(|| {
+                anyhow::anyhow!("All feeds in '{bundle_label}' failed to load")
+            }));
+        }
+
+        let interleaved =
+            interleave_and_dedup_items(per_source.into_values().collect(), fetch_limit);
+        if interleaved.is_empty() {
+            anyhow::bail!(
+                "No recent articles found across feed bundle '{}' ({}).",
+                bundle_label,
+                timeframe.display_label()
+            );
+        }
+
+        self.collect_items_with_cache(bundle_label, interleaved, target_limit, scraper, cache)
+            .await
+    }
+
+    async fn collect_items_with_cache(
+        &self,
+        label: &str,
+        feed_items: Vec<NewsArticleItem>,
+        target_limit: usize,
+        scraper: &WebScraper,
+        cache: Option<&crate::cache::Cache>,
+    ) -> Result<Vec<NewsDigestSource>> {
+        const MAX_CONCURRENT_NEWS_SCRAPES: usize = 6;
 
         let mut collected: BTreeMap<usize, NewsDigestSource> = BTreeMap::new();
         let mut uncached_items: Vec<(usize, NewsArticleItem)> = Vec::new();
@@ -341,12 +429,102 @@ impl GoogleNewsClient {
         if collected.is_empty() {
             anyhow::bail!(
                 "Found headlines for '{}', but none of the article pages could be scraped.",
-                topic
+                label
             );
         }
 
         Ok(collected.into_values().take(target_limit).collect())
     }
+}
+
+/// Parses an OPML subscription file into validated public HTTP(S) feed URLs (capped at `MAX_BUNDLE_SOURCES`).
+pub fn parse_opml_feed_urls(path: &Path) -> Result<Vec<String>> {
+    let bytes = crate::fs_util::read_file_bytes_limited(path, MAX_OPML_BYTES, true, "OPML file")?;
+    let xml = std::str::from_utf8(&bytes)
+        .with_context(|| format!("OPML file {:?} is not valid UTF-8", path))?;
+    let mut scanner = XmlScanner::new(xml);
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut truncated = false;
+
+    while let Some(ev) = scanner.next_event() {
+        let XmlEvent::Start { name, attrs, .. } = ev else {
+            continue;
+        };
+        if !xml_local_name(name).eq_ignore_ascii_case("outline") {
+            continue;
+        }
+        let Some(raw_url) = xml_attr(attrs, "xmlUrl") else {
+            continue;
+        };
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        validate_public_http_url(trimmed).with_context(|| {
+            format!(
+                "Invalid or unsafe feed URL in OPML file: {}",
+                crate::ui::sanitize_title(trimmed)
+            )
+        })?;
+        let canonical = trimmed.to_string();
+        if seen.insert(canonical.clone()) {
+            if urls.len() >= MAX_BUNDLE_SOURCES {
+                truncated = true;
+                break;
+            }
+            urls.push(canonical);
+        }
+    }
+
+    if truncated {
+        crate::ui::Ui::warn(&format!(
+            "OPML file contains more than {MAX_BUNDLE_SOURCES} feeds; using the first {MAX_BUNDLE_SOURCES}."
+        ));
+    }
+    anyhow::ensure!(
+        !urls.is_empty(),
+        "No valid feed URLs (`xmlUrl`) found in OPML file {:?}",
+        path
+    );
+    Ok(urls)
+}
+
+fn interleave_and_dedup_items(
+    feeds: Vec<Vec<NewsArticleItem>>,
+    max_items: usize,
+) -> Vec<NewsArticleItem> {
+    if feeds.is_empty() || max_items == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_items);
+    let mut seen_links = HashSet::new();
+    let mut seen_titles = HashSet::new();
+    let mut cursors = vec![0usize; feeds.len()];
+
+    loop {
+        let mut progressed = false;
+        for (feed, cursor) in feeds.iter().zip(cursors.iter_mut()) {
+            while let Some(item) = feed.get(*cursor) {
+                *cursor += 1;
+                let norm_link = item.google_link.trim().trim_end_matches('/').to_string();
+                let norm_title = item.title.trim().to_ascii_lowercase();
+                if !seen_links.insert(norm_link) || !seen_titles.insert(norm_title) {
+                    continue;
+                }
+                out.push(item.clone());
+                progressed = true;
+                if out.len() >= max_items {
+                    return out;
+                }
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
 }
 
 fn make_digest_source(
@@ -906,5 +1084,101 @@ mod tests {
             .to_string();
             assert_eq!(parse_batchexecute_destination_url(&rpc), None);
         }
+    }
+
+    #[test]
+    fn test_parse_opml_feed_urls_and_security_guards() {
+        let tmp = crate::fs_util::tempdir().unwrap();
+        let opml_path = tmp.path().join("feeds.opml");
+        let valid_opml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Subs</title></head>
+  <body>
+    <outline text="Tech">
+      <outline type="rss" text="Lobsters" xmlUrl="https://lobste.rs/rss" />
+      <outline type="rss" text="Rust" xmlUrl="https://blog.rust-lang.org/feed.xml" />
+      <outline type="rss" text="Dup" xmlUrl="https://lobste.rs/rss" />
+    </outline>
+    <outline text="FolderWithoutUrl" />
+  </body>
+</opml>"#;
+        std::fs::write(&opml_path, valid_opml).unwrap();
+        assert_eq!(
+            parse_opml_feed_urls(&opml_path).unwrap(),
+            vec![
+                "https://lobste.rs/rss".to_string(),
+                "https://blog.rust-lang.org/feed.xml".to_string(),
+            ]
+        );
+
+        let cap_path = tmp.path().join("many.opml");
+        let many_outlines: String = (0..(MAX_BUNDLE_SOURCES + 5))
+            .map(|i| {
+                format!("<outline type=\"rss\" xmlUrl=\"https://example.com/feed-{i}.xml\" />")
+            })
+            .collect();
+        std::fs::write(
+            &cap_path,
+            format!("<opml version=\"2.0\"><body>{many_outlines}</body></opml>"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_opml_feed_urls(&cap_path).unwrap().len(),
+            MAX_BUNDLE_SOURCES
+        );
+
+        let ssrf_path = tmp.path().join("ssrf.opml");
+        std::fs::write(
+            &ssrf_path,
+            r#"<opml><body><outline xmlUrl="http://127.0.0.1/private.xml" /></body></opml>"#,
+        )
+        .unwrap();
+        assert!(parse_opml_feed_urls(&ssrf_path).is_err());
+
+        let empty_path = tmp.path().join("empty.opml");
+        std::fs::write(
+            &empty_path,
+            r#"<opml><body><outline text="Empty" /></body></opml>"#,
+        )
+        .unwrap();
+        assert!(parse_opml_feed_urls(&empty_path).is_err());
+
+        #[cfg(unix)]
+        {
+            let sym_path = tmp.path().join("sym.opml");
+            std::os::unix::fs::symlink(&opml_path, &sym_path).unwrap();
+            assert!(
+                parse_opml_feed_urls(&sym_path)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("symlink")
+            );
+        }
+    }
+
+    #[test]
+    fn test_interleave_and_dedup_items() {
+        let mk = |title: &str, link: &str| NewsArticleItem {
+            title: title.to_string(),
+            google_link: link.to_string(),
+            source_name: None,
+            pub_date: None,
+            snippet: None,
+        };
+        let feed_a = vec![
+            mk("A1", "https://a.com/1"),
+            mk("A2", "https://a.com/2"),
+            mk("A3", "https://a.com/3"),
+        ];
+        let feed_b = vec![
+            mk("B1", "https://b.com/1"),
+            mk("A1 dup link", "https://a.com/1/"),
+            mk("  a2  ", "https://b.com/other"),
+            mk("B2", "https://b.com/2"),
+        ];
+        let interleaved = interleave_and_dedup_items(vec![feed_a, feed_b], 4);
+        let titles: Vec<&str> = interleaved.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(titles, vec!["A1", "B1", "A2", "B2"]);
+        assert!(interleave_and_dedup_items(vec![], 5).is_empty());
     }
 }

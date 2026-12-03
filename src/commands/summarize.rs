@@ -1,6 +1,6 @@
 use crate::cache::{Cache, CachedSummary};
 use crate::commands::{open_db_or_warn, print_json, read_line_bounded, update_index_dashboard};
-use crate::config::{Cli, NewsTimeframe};
+use crate::config::{Cli, NewsTarget, NewsTimeframe};
 use crate::db::NewSummaryRecord;
 use crate::engine::prompts::truncate_words_preserving_lines;
 use crate::llm::{LlmClient, LlmOutput};
@@ -381,8 +381,57 @@ pub(super) async fn summarize_fetched_web_page(
     ))
 }
 
+pub(super) enum NewsSources {
+    Single(String),
+    Bundle(Vec<String>),
+}
+
+pub(super) struct ResolvedNewsTarget {
+    pub display_topic: String,
+    pub cache_key: String,
+    pub source_url: Option<String>,
+    pub sources: NewsSources,
+}
+
+impl ResolvedNewsTarget {
+    pub(super) fn resolve(target: &NewsTarget, timeframe: NewsTimeframe) -> Result<Self> {
+        match target {
+            NewsTarget::TopicOrFeed(topic) => Ok(Self {
+                display_topic: topic.clone(),
+                cache_key: Cache::news_cache_title(topic, timeframe),
+                source_url: Some(GoogleNewsClient::search_url_for_topic(topic)),
+                sources: NewsSources::Single(topic.clone()),
+            }),
+            NewsTarget::Bundle { name, sources } => {
+                let display_topic = format!("@{name}");
+                let cache_key = Cache::bundle_cache_title(&display_topic, sources, timeframe);
+                Ok(Self {
+                    display_topic,
+                    cache_key,
+                    source_url: None,
+                    sources: NewsSources::Bundle(sources.clone()),
+                })
+            }
+            NewsTarget::Opml { path } => {
+                let urls = crate::sources::news::parse_opml_feed_urls(path)?;
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "opml".to_string());
+                let cache_key = Cache::bundle_cache_title(&label, &urls, timeframe);
+                Ok(Self {
+                    display_topic: label,
+                    cache_key,
+                    source_url: None,
+                    sources: NewsSources::Bundle(urls),
+                })
+            }
+        }
+    }
+}
+
 pub(super) async fn handle_news(
-    topic: &str,
+    resolved: &ResolvedNewsTarget,
     timeframe: NewsTimeframe,
     limit: usize,
     scraper: &WebScraper,
@@ -390,26 +439,52 @@ pub(super) async fn handle_news(
     cache: &Cache,
     args: &Cli,
 ) -> Result<SummaryOutcome> {
+    let topic = resolved.display_topic.as_str();
     let title_display = format!("News: {topic}");
-    let is_direct_feed = GoogleNewsClient::is_direct_feed(topic);
-    let search_url = GoogleNewsClient::search_url_for_topic(topic);
     let news_client = GoogleNewsClient::from_scraper(scraper);
 
-    if is_direct_feed {
-        Ui::info(&format!(
-            "Fetching syndication feed '{topic}' (max articles: {limit})..."
-        ));
-    } else {
-        Ui::info(&format!(
-            "Searching Google News for '{topic}' ({}, max articles: {limit})...",
-            timeframe.display_label()
-        ));
+    match &resolved.sources {
+        NewsSources::Single(single) => {
+            if GoogleNewsClient::is_direct_feed(single) {
+                Ui::info(&format!(
+                    "Fetching syndication feed '{single}' (max articles: {limit})..."
+                ));
+            } else {
+                Ui::info(&format!(
+                    "Searching Google News for '{single}' ({}, max articles: {limit})...",
+                    timeframe.display_label()
+                ));
+            }
+        }
+        NewsSources::Bundle(sources) => {
+            Ui::info(&format!(
+                "Aggregating {} feed source(s) for '{topic}' ({}, max articles: {limit})...",
+                sources.len(),
+                timeframe.display_label()
+            ));
+        }
     }
 
     let pb = Ui::spinner("Fetching and reading news articles...");
-    let sources = news_client
-        .collect_news_articles_with_cache(topic, timeframe, limit, scraper, Some(cache))
-        .await?;
+    let sources = match &resolved.sources {
+        NewsSources::Single(single) => {
+            news_client
+                .collect_news_articles_with_cache(single, timeframe, limit, scraper, Some(cache))
+                .await?
+        }
+        NewsSources::Bundle(feed_sources) => {
+            news_client
+                .collect_bundle_articles_with_cache(
+                    topic,
+                    feed_sources,
+                    timeframe,
+                    limit,
+                    scraper,
+                    Some(cache),
+                )
+                .await?
+        }
+    };
     Ui::finish_spinner(
         &pb,
         &format!(
@@ -458,10 +533,10 @@ pub(super) async fn handle_news(
         "news",
         title_display,
         Some(author_str),
-        Some(search_url),
+        resolved.source_url.clone(),
         total_words,
         output,
-        Some(Cache::news_cache_title(topic, timeframe)),
+        Some(resolved.cache_key.clone()),
     ))
 }
 
