@@ -22,6 +22,21 @@ All notable changes to `srz` are documented in this file.
 
 ---
 
+## v0.7.17
+
+### Summary
+
+> Adds custom `[styles.*]` prompt templates, `--focus` and `--lang` directives, library tagging with `srz show` and cited multi-document `srz ask`, zero-dependency `.docx`/`.pptx` extraction, and `@bundle` / `--opml` news digests with zero new external dependencies.
+
+### Changes
+- **Custom Styles, Focus & Output Language**: Added `[styles.<name>]` prompt templates in `config.toml`, `--focus <TEXT>` directives, and `--lang <LANG>` translation support (placed outside `<source_document>` boundaries with backward-compatible cache fingerprinting).
+- **Library Tags, `srz show` & TUI Filtering**: Added `--tag <TAG>` across ingestion commands, `find` (optional query), and `history` (merging tags on cache hits and exporting them in Markdown YAML frontmatter and CSV), added `srz show <ID>`, and added `#tag` display plus `[f]` source-type cycling in `srz browse`.
+- **Multi-Document Q&A & Office Documents**: Added cross-library BM25 Q&A via `srz ask --tag` / `--library` (`--sources 1..=10`) with `[#ID]` citations and bounded `srz://library?ids=...` `--resume` support, plus zero-dependency `.docx` and `.pptx` extraction (including slide speaker notes and unified `50 MB` archive bounds) using single-open `ZipReader` inspection.
+- **News Bundles, OPML & Docs**: Added named `[feeds.*]` bundles (`srz news @morning` with bundle defaults and `-t`/`-l` overrides) and SSRF/symlink-guarded `--opml <PATH>` imports with bounded round-robin interleaving and deduplication, along with updated shell completions and documentation.
+- **Supply-Chain Slimming, Hardening & Consolidation**: Dropped `reqwest` `gzip` and `system-proxy` features (`Cargo.lock`: 269 → 260 packages; removing `async-compression`, `compression-codecs`, `system-configuration`, and `core-foundation:0.9`) in favor of bounded `flate2` gzip decompression (`maybe_gunzip`), blocked single-label/dotless hostnames in SSRF checks, sanitized invalid tags, URLs, unknown `--profile` names, and terminal `#tag` badges, fixed OOXML parser depth/heading/path edge cases, and consolidated duplicated logic and test fixtures.
+
+---
+
 ## v0.7.16
 
 ### Summary

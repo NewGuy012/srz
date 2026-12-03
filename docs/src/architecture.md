@@ -84,7 +84,7 @@ src/
 └── main.rs       # Binary entry point, lazy Tokio startup, and top-level error reporting
 ```
 
-Most of `srz`'s reusable building blocks live inside `src/` (made available through `src/lib.rs`), while `src/main.rs` handles reading your settings and delegating to `commands::execute`, which resolves actions and cache configuration once, runs synchronous offline/cache-hit commands via `dispatch_sync`, and lazily creates a `current_thread` Tokio runtime only when async network or TUI work is required.
+Most of `srz`'s reusable building blocks live inside `src/` (made available through `src/lib.rs`), while `src/main.rs` handles reading your settings and delegating to `commands::execute`, which resolves actions and cache configuration once, executes offline subcommands and cache fast-paths synchronously, and lazily creates a `current_thread` Tokio runtime (`block_on`) only when async network work or `execute_async_action` is required.
 
 ### Module Responsibilities
 
@@ -92,7 +92,7 @@ Most of `srz`'s reusable building blocks live inside `src/` (made available thro
 | :--- | :--- | :--- | :--- |
 | **Entry Points** | [`src/main.rs`](https://github.com/NewGuy012/srz/blob/master/src/main.rs) | `main` | Application lifecycle, config resolution, unified `commands::execute` handoff, and top-level error reporting. |
 | | [`src/lib.rs`](https://github.com/NewGuy012/srz/blob/master/src/lib.rs) | `lib` | Root library interface and internal `pub(crate)` module aliases. |
-| **Commands** | [`src/commands/mod.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs) | `commands` | Unified command routing (`execute`, `dispatch_sync`, `dispatch_async`), lazy `current_thread` Tokio `block_on` + `join2`, `FlagSpec`/`Cli::command()`-derived shell completions, `read_line_bounded`, explicit `cache.open_database()?` error propagation, and exclusive `config init` / `cache` handlers. |
+| **Commands** | [`src/commands/mod.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs) | `commands` | Unified command routing (`execute`, `execute_async_action`), lazy `current_thread` Tokio `block_on` + `join2`, `Cli::command()`-derived shell completions, `read_line_bounded`, explicit `cache.open_database()?` error propagation, and exclusive `config init` / `cache` handlers. |
 | | [`src/commands/summarize.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/summarize.rs) | `commands::summarize` | Summarization workflows for web, YouTube, documents (`spawn_blocking` PDF/file ingestion with canonical `file://` URL tracking), stdin, and books. |
 | | [`src/commands/ask.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/ask.rs) | `commands::ask` | Grounded single & multi-document Q&A (`srz://library?ids=...`, `[#ID]` citations) with `<source_document>` fencing, KV-cache-stable Turn-1 + query-shift Turn-N BM25 retrieval, auto re-fetch / `--resume` fallback warnings, REPL recovery, `--json`/`-o`, and chat persistence. |
 | | [`src/commands/library.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/library.rs) | `commands::library` | Handlers for `history`, `show <ID>`, `stats`, `find` (title-weighted & tag-filtered offline search), and `export` (with tags). |
@@ -104,8 +104,8 @@ Most of `srz`'s reusable building blocks live inside `src/` (made available thro
 | | [`src/engine/prompts.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/prompts.rs) | `engine::prompts` | Prompt templating, XML boundary escaping (including attribute/EOF-prefix forms), and untrusted prompt wrapping. |
 | | [`src/engine/budget.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/budget.rs) | `engine::budget` | Dynamic token budgeting (`DynamicBudget`), server capability discovery (`/props`, `/api/show`), context window discovery, and context clamping. |
 | | [`src/engine/chunker.rs`](https://github.com/NewGuy012/srz/blob/master/src/engine/chunker.rs) | `engine::chunker` | In-process model-aware token estimation (`TokenizerKind`), $O(1)$ fast paths, `str::floor_char_boundary`, and $O(N)$ line chunking (`truncate_to_budget`). |
-| **Sources** | [`src/sources/document.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/document.rs) | `sources::document` | Unified `ScrapedPage` document loader (`MAX_FILE_BYTES`), direct `lopdf` PDF extractor with pre-load `FlateDecode` / chained-filter / `/Encrypt` rejection (`preflight_pdf_structure`) plus post-load encryption verification, and bounded single-open ZIP extractors for EPUB, `.docx`, and `.pptx` (`50 MB` decompressed caps). |
-| | [`src/sources/scraper.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs) | `sources::scraper` | HTTP client (10 MB cap), DNS-layer `PublicDnsResolver` + URL SSRF checks (blocking private/loopback/metadata/SIIT/site-local IPs), Mozilla Readability DOM parsing (`dom_smoothie`), and $O(N)$ HTML boilerplate stripping & conversion (`XmlScanner`). |
+| **Sources** | [`src/sources/document.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/document.rs) | `sources::document` | Unified `ScrapedPage` document loader (`MAX_FILE_BYTES`), direct `lopdf` PDF extractor with pre-load `FlateDecode` / chained-filter / `/Encrypt` rejection (`preflight_pdf_structure`) plus post-load encryption verification, and bounded single-open `ZipReader::with_max_total_bytes` (`50 MB` `MAX_ARCHIVE_TOTAL_BYTES`) extractors (`ZipDocKind`) for EPUB, `.docx`, and `.pptx`. |
+| | [`src/sources/scraper.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs) | `sources::scraper` | HTTP client (10 MB cap + bounded `flate2` gzip decode via `maybe_gunzip`), DNS-layer `PublicDnsResolver` + URL SSRF checks (blocking private/loopback/metadata/SIIT/site-local IPs and single-label/dotless hostnames), Mozilla Readability DOM parsing (`dom_smoothie`), and $O(N)$ HTML boilerplate stripping & conversion (`XmlScanner`). |
 | | [`src/sources/youtube.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/youtube.rs) | `sources::youtube` | Video ID parsing, Innertube client, size-bounded XML/JSON3 caption streaming, chapter cue grouping (`parse_chapters_from_description`), and auto-translate (`&tlang=en`) fallback. |
 | | [`src/sources/search.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/search.rs) | `sources::search` | Concurrent fan-out Open Library metadata & search candidates (`work_key` validation), DuckDuckGo HTML extraction via `XmlScanner`, and targeted Wikipedia synopsis extraction. |
 | | [`src/sources/news.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/news.rs) | `sources::news` | Syndication feeds (RSS/Atom/JSON via `XmlScanner`), OPML subscription parser & `@bundle` round-robin interleaving, SSRF validation on feed URLs, offline `CBMi` protobuf decoding, pre-scrape caching, status-checked RPC fallback, and RSS snippet fallback. |
@@ -319,7 +319,7 @@ When you search with `srz find <QUERY>`, `srz` searches your saved library (`srz
 
 When you ask a question about a long report or webpage with `srz ask`, sending the entire 300-page document could overflow the AI's memory or drown out the answer. Instead, `srz` splits the document into short passages and scores which paragraphs are most relevant to your question's unique keywords (giving extra weight to rare topic words and preferring whole-word matches rather than tiny noisy fragments). The top-scoring passages that fit within `ask_doc_budget` are then put back in their original reading order so the AI answers using exact quotes and context.
 
-For readers curious about the underlying ranking formula (`compute_bm25_scores`), `srz` uses standard Robertson-Sparck Jones BM25 scoring:
+For readers curious about the underlying ranking formula (`score_chunks_bm25`), `srz` uses standard Robertson-Sparck Jones BM25 scoring:
 
 $$
 \text{Score}(D, Q) = \sum_{t \in Q} \max(\text{IDF}(t), 0.1) \cdot \frac{f(t, D) \cdot (k_1 + 1)}{f(t, D) + k_1 \cdot \left(1 - b + b \cdot \frac{|D|}{\text{avgdl}}\right)}
@@ -372,7 +372,7 @@ $$
 - **Safety Buffer (`cushion`)**: Sets aside 5% of `n_ctx` (`(n_ctx / 20).clamp(200, 1600)`) so minor counting differences never overflow the server.
 - **Q&A Mode (`srz ask`)**: Splits usable input room cleanly between relevant document passages (`ask_doc_budget`, 50%) and recent conversation messages (`ask_hist_budget`, 40%).
 
-Because different AI models count words and subwords slightly differently (off by 15–25% if you only count one way), `srz` carries built-in lightweight counting profiles (`TokenizerKind` for Gemma, Llama 3, `o200k_base`, and `cl100k_base`). Everything is measured locally in memory with zero extra server roundtrips.
+Because different AI models count words and subwords slightly differently (off by 15–25% if you only count one way), `srz` carries built-in lightweight counting profiles (`TokenizerKind` for `Gemma`, `Llama3`, and `Cl100k`). Everything is measured locally in memory with zero extra server roundtrips.
 
 ---
 

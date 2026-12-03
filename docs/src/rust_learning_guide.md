@@ -326,7 +326,7 @@ Structs allow you to package related values together into named types, creating 
       && let Some(db) = open_db_or_warn(cache)
   {
       let record = NewSummaryRecord { /* ... */ };
-      if let Err(err) = db.record_summary(&record, outcome.cache_key.as_deref()) {
+      if let Err(err) = db.record_summary(&record, outcome.cache_key.as_deref(), opts_fp.as_deref()) {
           Ui::warn(&format!("Failed to save summary to database: {err:#}"));
       }
   }
@@ -336,18 +336,17 @@ Structs allow you to package related values together into named types, creating 
 <a id="43-match-guards--offline-fast-paths"></a>
 ### 4.3 Match Guards & Offline Fast-Paths
 - 💡 **Simple Analogy:** An express checkout lane at a supermarket: *"If you have 10 items or fewer, skip the entire main queue."*
-- 💡 **The "Click" Moment: Short-Circuiting Heavy Runtime Setup:** Rust allows `match` arms to attach an extra `if <condition>` **match guard** directly onto the destructured pattern. In `srz`, utility inspection flags like `srz ask --chats`, `--show-chat`, and `--delete-chat` share the same `ResolvedAction::Ask` enum variant as live LLM Q&A—yet they need zero HTTP clients or model probing. By guarding that arm with `if *list_chats || show_chat.is_some() || delete_chat.is_some()`, `dispatch_sync` intercepts and handles offline chat management immediately, before starting Tokio or initializing scrapers and LLM clients. (Similarly, `try_cached_summary` probes the local `redb` cache in sub-millisecond time before connecting to backends.)
+- 💡 **The "Click" Moment: Short-Circuiting Heavy Runtime Setup:** Rust allows `match` arms to attach an extra `if <condition>` **match guard** directly onto the destructured pattern. In `srz`, utility inspection flags like `srz ask --chats`, `--show-chat`, and `--delete-chat` share the same `ResolvedAction::Ask` enum variant as live LLM Q&A—yet they need zero HTTP clients or model probing. By guarding that arm with `if *list_chats || show_chat.is_some() || delete_chat.is_some()`, `commands::execute` intercepts and handles offline chat management immediately, before starting Tokio via `block_on` or initializing scrapers and LLM clients. (Similarly, `try_cached_summary` probes the local `redb` cache in sub-millisecond time before connecting to backends.)
 - 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs)):**
   ```rust
-  match action {
+  match &action {
       ResolvedAction::Ask {
           list_chats,
           show_chat,
           delete_chat,
           ..
       } if *list_chats || show_chat.is_some() || delete_chat.is_some() => {
-          handle_ask_management(*list_chats, *show_chat, *delete_chat, cache, args.json)?;
-          return Ok(true);
+          handle_ask_management(*list_chats, *show_chat, *delete_chat, &cache, args.json)
       }
       ResolvedAction::Subcommand(cmd) => match cmd { /* ... */ }
       // ...
@@ -357,8 +356,8 @@ Structs allow you to package related values together into named types, creating 
 - 📖 **The Rust Book Reference:** [Chapter 18.3: Pattern Syntax (Extra Conditionals with Match Guards)](https://doc.rust-lang.org/book/ch18-03-pattern-syntax.html#extra-conditionals-with-match-guards)
 
 > 🧪 **Try It Yourself (Break It on Purpose):**
-> 1. In [`src/commands/mod.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs), inspect `dispatch_sync` and `dispatch_async`. Adding a new variant to `ResolvedAction` in [`src/config.rs`](https://github.com/NewGuy012/srz/blob/master/src/config.rs) without handling it in `dispatch_async` produces compiler error `E0004` (*non-exhaustive patterns*).
-> 2. Notice why the inner `match cmd` inside `dispatch_sync` ends with `_ => {}`: async subcommands like `Commands::Models` and `Commands::Doctor` fall through to `dispatch_async`! Run the CLI routing suite to see how all action resolutions are tested:
+> 1. In [`src/commands/mod.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs), inspect `execute` and `execute_async_action`. Adding a new variant to `ResolvedAction` in [`src/config.rs`](https://github.com/NewGuy012/srz/blob/master/src/config.rs) without handling it in `execute_async_action` produces compiler error `E0004` (*non-exhaustive patterns*).
+> 2. Notice how offline subcommands complete synchronously in `execute`, while `Commands::Models`, `Commands::Doctor`, and live summarization arms route through `block_on` / `execute_async_action`! Run the CLI routing suite to see how all action resolutions are tested:
 >    ```bash
 >    cargo test --test integration_tests test_cli_action_resolution_and_validation
 >    ```
@@ -785,7 +784,7 @@ Because `LazyLock` is integrated directly into the standard library in modern Ru
 
 <a id="111-lazy-async-runtime--join2-block_on"></a>
 ### 11.1 Lazy Async Runtime & `join2` (`block_on`)
-- 💡 **Simple Analogy:** A busy restaurant waiter serving tables without hiring a whole kitchen brigade upfront: offline orders are handed over immediately at the counter (`dispatch_sync`), and the full kitchen burner (`current_thread` Tokio `Runtime`) is only lit when a live async task actually needs network I/O.
+- 💡 **Simple Analogy:** A busy restaurant waiter serving tables without hiring a whole kitchen brigade upfront: offline orders are handed over immediately at the counter inside `commands::execute`, and the full kitchen burner (`current_thread` Tokio `Runtime` via `block_on`) is only lit when a live async task actually needs network I/O.
 - 💡 **The "Click" Moment: Zero-Macro Async Without Proc-Macro Overhead:** Instead of eagerly wrapping `main()` in `#[tokio::main]` (which pulls in `tokio-macros` / `syn` proc-macro compilation and boots an async executor even for offline `--help`, `config`, or cache hits), `srz` keeps `fn main()` synchronous and constructs a lean `current_thread` Tokio `Builder` inside `block_on` only when needed. To overlap independent HTTP futures like `/props` probing and page scraping without the `tokio::join!` macro, `srz` polls both futures concurrently with a tiny generic `join2` helper backed by `std::future::poll_fn`.
 - 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L82-L106)):**
   ```rust
@@ -1223,7 +1222,7 @@ flowchart TD
 ### 13.2 End-to-End Data Flow
 
 1. **System & Profiling Layer (`src/system/`)**: Detects physical host memory and CPU architecture via safe native kernel sysctls/WMI and procfs, classifying machines into hardware tiers and recommending optimal high-fidelity Gemma 4 quantization presets (`Q8_0`), alongside zero-dependency SHA-256 hashing (`sha256.rs`), DEFLATE ZIP reading (`zip.rs`), and streaming XML parsing (`XmlScanner`).
-2. **CLI Layer (`src/main.rs`, `src/config.rs`, `src/commands/`)**: Parses arguments with `clap`, merges defaults from `config.toml` (redacting `api_key` in `Debug`), resolves user intentions into strongly typed `ResolvedAction` variants once in `commands::execute`, and runs synchronous subcommands and sub-millisecond cache fast-paths (`dispatch_sync`) before lazily constructing a `current_thread` Tokio runtime for `dispatch_async`.
+2. **CLI Layer (`src/main.rs`, `src/config.rs`, `src/commands/`)**: Parses arguments with `clap`, merges defaults from `config.toml` (redacting `api_key` in `Debug`), resolves user intentions into strongly typed `ResolvedAction` variants once in `commands::execute`, and runs synchronous subcommands and sub-millisecond cache fast-paths directly before lazily constructing a `current_thread` Tokio runtime via `block_on` for `execute_async_action`.
 3. **Sources Layer (`src/sources/`)**: Fetches data from webpages, YouTube timed-text caption tracks (XML/JSON3), PDF documents, EPUB ebooks (`.epub` via `text_util::XmlScanner` and `crate::system::zip`), local text/JSON files, Unix stdin streams, Open Library & Wikipedia book candidates, and live Google News / RSS / Atom / JSON feeds. Uses `dom_smoothie` (Mozilla Readability) and streaming `text_util::XmlScanner` event parsing, enforcing strict URL + DNS-rebinding SSRF checks and decompression/byte limits.
 4. **Engine Layer (`src/engine/`)**: Discovers OpenAI/llama.cpp/Ollama server capabilities (`n_ctx`), eliminates tokenizer drift via model-aware `TokenizerKind` profiles, compresses oversized texts via heading-skeleton + centroid BM25 salience and lead/tail anchoring, ranks Q&A passages via BM25, and dynamically sizes context budgets and completion headroom (`DynamicBudget`).
 5. **Storage Layer (`src/storage/`)**: Caches server capabilities (`cache_caps`), scraped pages (`cache_pages`), and search metadata (`cache_search`), and persists reading history (`history` + `cache_key_to_id`) and chat sessions (`chat_sessions` with embedded turn messages) inside pure-Rust `redb` (`srz.db`, pre-created `0600`) using borrowed records (`NewSummaryRecord<'a>`) and stop-word-filtered title-weighted `srz find` search, while keeping rendered HTML/MD files opt-in under `views/`.
@@ -1252,7 +1251,7 @@ flowchart TD
 | **Crash-Safe Terminal (RAII)** | [`src/ui/tui.rs`](https://github.com/NewGuy012/srz/blob/master/src/ui/tui.rs) | **Hotel keycard light switch**: Restores normal terminal modes upon function exit or panic via panic hook + `TerminalSessionGuard`. | [Ch 15.3: Drop Trait](https://doc.rust-lang.org/book/ch15-03-drop.html) |
 | **Cycle-Free `Arc` + `Drop` Thread Join** | [`src/ui/terminal.rs`](https://github.com/NewGuy012/srz/blob/master/src/ui/terminal.rs) | **Kitchen timer on exit door**: Separates `Arc<SpinnerShared>` from `JoinHandle` and joins cleanly inside `Drop`. | [Ch 15.6: Reference Cycles](https://doc.rust-lang.org/book/ch15-06-reference-cycles.html) |
 | **`LazyLock<T>`** | [`src/system/hardware.rs`](https://github.com/NewGuy012/srz/blob/master/src/system/hardware.rs) | **Motion-sensor light**: Safe, one-time, thread-safe hardware specs detection cached across calls with zero ongoing lock cost. | [Ch 16.3: Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html) |
-| **Lazy `current_thread` Tokio** | [`src/commands/mod.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs) | **Restaurant waiter on call**: Runs offline commands synchronously (`dispatch_sync`) and builds a single-thread async executor only for `dispatch_async`. | [Ch 17: Async/Await](https://doc.rust-lang.org/book/ch17-00-async-await.html) |
+| **Lazy `current_thread` Tokio** | [`src/commands/mod.rs`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs) | **Restaurant waiter on call**: Runs offline commands synchronously inside `execute` and builds a single-thread async executor (`block_on`) only when async network work runs. | [Ch 17: Async/Await](https://doc.rust-lang.org/book/ch17-00-async-await.html) |
 | **`#[cfg(unix)]`** | [`src/system/fs_util.rs#L113-L121`](https://github.com/NewGuy012/srz/blob/master/src/system/fs_util.rs#L113-L121) | **Packing for the weather**: Zero-overhead platform-specific file permissions compiled without runtime checks. | [Ch 14.1: Profiles](https://doc.rust-lang.org/book/ch14-01-release-profiles.html) |
 | **`#![forbid(unsafe_code)]`** | [`src/main.rs#L1`](https://github.com/NewGuy012/srz/blob/master/src/main.rs#L1), [`src/lib.rs#L1`](https://github.com/NewGuy012/srz/blob/master/src/lib.rs#L1) | **Sealed cockpit door**: Mathematical compile-time guarantee of zero memory corruption or segfaults. | [Ch 19.1: Unsafe Rust](https://doc.rust-lang.org/book/ch19-01-unsafe-rust.html) |
 | **Derive Macros** | [`src/config.rs`](https://github.com/NewGuy012/srz/blob/master/src/config.rs) | **3D architectural printer**: Generates hundreds of lines of type validation and `--help` CLI text at compile time. | [Ch 19.5: Macros](https://doc.rust-lang.org/book/ch19-06-macros.html#how-to-write-a-custom-derive-macro) |

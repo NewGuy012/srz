@@ -113,7 +113,7 @@ When a document exceeds that threshold—such as a long book, transcript, or mul
 
 Selecting the appropriate local model requires balancing comprehension quality with battery efficiency and RAM usage. For everyday reading on laptops and workstations, `srz` recommends Google's Gemma 4 series with 8-bit quantization (`Q8_0`).
 
-Gemma 4 models offer exceptional reasoning density and instruction adherence per parameter, outperforming earlier-generation 7B and 8B models while drawing less electrical power. While 4-bit quantizations (`Q4_K_M`) reduce download sizes, they often degrade nuanced arguments and introduce hallucinations during long-form synthesis. In contrast, 8-bit `Q8_0` preserves near-lossless precision, fits comfortably in unified memory, and scales natively to 128k context windows without degradation. In addition, in-process model-aware tokenizer profiles (`TokenizerKind` covering Gemma, Llama 3, `o200k`, and `cl100k`) estimate context budgets locally with zero network roundtrips.
+Gemma 4 models offer exceptional reasoning density and instruction adherence per parameter, outperforming earlier-generation 7B and 8B models while drawing less electrical power. While 4-bit quantizations (`Q4_K_M`) reduce download sizes, they often degrade nuanced arguments and introduce hallucinations during long-form synthesis. In contrast, 8-bit `Q8_0` preserves near-lossless precision, fits comfortably in unified memory, and scales natively to 128k context windows without degradation. In addition, in-process model-aware tokenizer profiles (`TokenizerKind` covering `Gemma`, `Llama3`, and `Cl100k`) estimate context budgets locally with zero network roundtrips.
 
 ---
 
@@ -196,7 +196,7 @@ srz ask --show-chat 1
 
 ## 5. Terminal Explorer & Offline Library Search
 
-### Full-Screen Ratatui Terminal Dashboard (`srz browse`)
+### Full-Screen Terminal Dashboard (`srz browse`)
 Explore your reading history, filter items by category, copy summaries to clipboard, or read in fullscreen:
 
 ```bash
