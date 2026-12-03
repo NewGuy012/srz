@@ -506,6 +506,14 @@ pub enum Commands {
         #[arg(long, value_name = "QUERY", group = "ask_source")]
         library: Option<String>,
 
+        /// Filter or ground Q&A on library summaries matching tag(s)
+        #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+        tags: Vec<String>,
+
+        /// Maximum library entries to include in multi-source Q&A (1-10)
+        #[arg(long = "sources", default_value_t = 5, value_name = "N")]
+        sources: usize,
+
         /// Run in interactive multi-turn chat mode
         #[arg(short, long)]
         interactive: bool,
@@ -608,7 +616,11 @@ pub enum AskSource {
         title: String,
         author: Option<String>,
     },
-    LibraryQuery(String),
+    LibraryScope {
+        query: Option<String>,
+        tags: Vec<String>,
+        max_sources: usize,
+    },
     LibraryId(i64),
 }
 
@@ -789,6 +801,8 @@ impl Cli {
                 book,
                 author,
                 library,
+                tags,
+                sources,
                 interactive,
                 chats,
                 resume,
@@ -804,11 +818,22 @@ impl Cli {
                 if author.is_some() && book.is_none() {
                     anyhow::bail!("--author can only be used with --book");
                 }
-                let has_source =
-                    web.is_some() || document.is_some() || book.is_some() || library.is_some();
+                if *sources == 0 || *sources > 10 {
+                    anyhow::bail!("--sources must be between 1 and 10");
+                }
+                let norm_tags = crate::db::normalize_tags(tags)?;
+                if !norm_tags.is_empty() && (web.is_some() || document.is_some() || book.is_some())
+                {
+                    anyhow::bail!("--tag can only be used alone or with --library");
+                }
+                let has_source = web.is_some()
+                    || document.is_some()
+                    || book.is_some()
+                    || library.is_some()
+                    || !norm_tags.is_empty();
                 if has_source && (mgmt_count > 0 || resume.is_some()) {
                     anyhow::bail!(
-                        "Source flags (--web, --document, --book, --library) cannot be combined with session management flags"
+                        "Source flags (--web, --document, --book, --library, --tag) cannot be combined with session management flags"
                     );
                 }
                 let clean_question = trim_non_empty(question.as_deref()).map(str::to_string);
@@ -829,10 +854,16 @@ impl Cli {
                         title: validate_non_empty("`--book` title", title)?.to_string(),
                         author: trim_non_empty(author.as_deref()).map(str::to_string),
                     }
-                } else if let Some(query) = library {
-                    AskSource::LibraryQuery(
-                        validate_non_empty("`--library` query", query)?.to_string(),
-                    )
+                } else if library.is_some() || !norm_tags.is_empty() {
+                    let clean_query = match library.as_deref() {
+                        Some(q) => Some(validate_non_empty("`--library` query", q)?.to_string()),
+                        None => None,
+                    };
+                    AskSource::LibraryScope {
+                        query: clean_query,
+                        tags: norm_tags,
+                        max_sources: *sources,
+                    }
                 } else {
                     AskSource::Latest
                 };

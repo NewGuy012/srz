@@ -95,6 +95,63 @@ fn fit_assembled_to_budget<'a>(
     }
 }
 
+fn build_query_terms(question: &str) -> Option<HashMap<String, usize>> {
+    let mut scratch = String::with_capacity(32);
+    let mut all_terms: HashMap<String, usize> = HashMap::new();
+    let mut non_stop: HashMap<String, usize> = HashMap::new();
+    for_each_word_token(question, &mut scratch, |tok| {
+        if !all_terms.contains_key(tok) {
+            let id = all_terms.len();
+            all_terms.insert(tok.to_string(), id);
+        }
+        if !is_stop_word(tok) && !non_stop.contains_key(tok) {
+            let id = non_stop.len();
+            non_stop.insert(tok.to_string(), id);
+        }
+    });
+    if all_terms.is_empty() {
+        None
+    } else if non_stop.is_empty() {
+        Some(all_terms)
+    } else {
+        Some(non_stop)
+    }
+}
+
+fn score_chunks_bm25<'a>(
+    chunks: impl Iterator<Item = (&'a str, usize)>,
+    n_docs: usize,
+    total_tokens: usize,
+    term_index: &HashMap<String, usize>,
+) -> Vec<f64> {
+    let mut scratch = String::with_capacity(32);
+    let mut term_postings: Vec<Vec<(usize, usize)>> = vec![Vec::new(); term_index.len()];
+    let mut doc_counts = vec![0usize; term_index.len()];
+    let mut lengths = Vec::with_capacity(n_docs);
+
+    for (doc_idx, (chunk, tokens)) in chunks.enumerate() {
+        lengths.push(tokens);
+        doc_counts.fill(0);
+        for_each_word_token(chunk, &mut scratch, |tok| {
+            if let Some(&tid) = term_index.get(tok) {
+                doc_counts[tid] += 1;
+            }
+        });
+        for (tid, &tf) in doc_counts.iter().enumerate() {
+            if tf > 0 {
+                term_postings[tid].push((doc_idx, tf));
+            }
+        }
+    }
+
+    let mut scores = vec![0.0f64; n_docs];
+    let norm_lens = bm25_norm_lens(lengths.into_iter(), total_tokens, n_docs);
+    for postings in &term_postings {
+        accumulate_bm25_postings(&mut scores, &norm_lens, n_docs, postings.len(), postings);
+    }
+    scores
+}
+
 /// Selects the most relevant sections of `content` when it exceeds `max_tokens` using BM25 ranking.
 pub(crate) fn select_relevant_context_bm25<'a>(
     content: &'a str,
@@ -109,30 +166,8 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         return Cow::Borrowed(content);
     }
 
-    let Some(q) = question else {
+    let Some(term_index) = question.and_then(build_query_terms) else {
         return compress_document_stratified(content, max_tokens, tokenizer_kind);
-    };
-
-    let mut scratch = String::with_capacity(32);
-    let mut all_terms: HashMap<String, usize> = HashMap::new();
-    let mut non_stop: HashMap<String, usize> = HashMap::new();
-    for_each_word_token(q, &mut scratch, |tok| {
-        if !all_terms.contains_key(tok) {
-            let id = all_terms.len();
-            all_terms.insert(tok.to_string(), id);
-        }
-        if !is_stop_word(tok) && !non_stop.contains_key(tok) {
-            let id = non_stop.len();
-            non_stop.insert(tok.to_string(), id);
-        }
-    });
-    if all_terms.is_empty() {
-        return compress_document_stratified(content, max_tokens, tokenizer_kind);
-    }
-    let term_index = if non_stop.is_empty() {
-        all_terms
-    } else {
-        non_stop
     };
 
     let max_chunk_cap = (max_tokens / 2).clamp(16, 2000);
@@ -154,32 +189,12 @@ pub(crate) fn select_relevant_context_bm25<'a>(
     }
 
     let n_docs = chunks_with_counts.len();
-    let mut term_postings: Vec<Vec<(usize, usize)>> = vec![Vec::new(); term_index.len()];
-    let mut doc_counts = vec![0usize; term_index.len()];
-
-    for (doc_idx, (chunk, _)) in chunks_with_counts.iter().enumerate() {
-        doc_counts.fill(0);
-        for_each_word_token(chunk.as_ref(), &mut scratch, |tok| {
-            if let Some(&tid) = term_index.get(tok) {
-                doc_counts[tid] += 1;
-            }
-        });
-        for (tid, &tf) in doc_counts.iter().enumerate() {
-            if tf > 0 {
-                term_postings[tid].push((doc_idx, tf));
-            }
-        }
-    }
-
-    let mut scores = vec![0.0f64; n_docs];
-    let norm_lens = bm25_norm_lens(
-        chunks_with_counts.iter().map(|(_, len)| *len),
-        total_tokens,
+    let scores = score_chunks_bm25(
+        chunks_with_counts.iter().map(|(c, t)| (c.as_ref(), *t)),
         n_docs,
+        total_tokens,
+        &term_index,
     );
-    for postings in &term_postings {
-        accumulate_bm25_postings(&mut scores, &norm_lens, n_docs, postings.len(), postings);
-    }
 
     let mut scored: Vec<(usize, f64, usize)> = chunks_with_counts
         .iter()
@@ -238,6 +253,207 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         max_tokens,
         tokenizer_kind,
     )
+}
+
+/// Selects and attributes passages across multiple `(id, title, content)` sources using BM25.
+pub(crate) fn select_multi_source_context_bm25(
+    sources: &[(i64, String, String)],
+    question: Option<&str>,
+    max_tokens: usize,
+    tokenizer_kind: TokenizerKind,
+) -> String {
+    use std::fmt::Write as _;
+
+    if sources.is_empty() || max_tokens == 0 {
+        return String::new();
+    }
+
+    let headers: Vec<String> = sources
+        .iter()
+        .map(|(id, title, _)| format!("[Source #{id}: {title}]"))
+        .collect();
+    let header_tokens: Vec<usize> = headers
+        .iter()
+        .map(|h| tokenizer_kind.count_tokens(h) + 2)
+        .collect();
+
+    // Fast path: emit all sources intact when total fits comfortably within budget.
+    let raw_total: usize = sources
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, content))| header_tokens[i] + tokenizer_kind.count_tokens(content) + 2)
+        .sum();
+    if raw_total <= max_tokens {
+        let mut full = String::new();
+        for (i, (_, _, content)) in sources.iter().enumerate() {
+            if !full.is_empty() {
+                full.push_str("\n\n");
+            }
+            let _ = write!(full, "{}\n{}", headers[i], content.trim());
+        }
+        if tokenizer_kind.fits_within(&full, max_tokens) {
+            return full;
+        }
+    }
+
+    let max_chunk_cap = (max_tokens / 2).clamp(16, 1200);
+    let chunk_size = (max_tokens / 8).clamp(64, 1000).min(max_chunk_cap);
+    let chunk_overlap = (chunk_size / 12).clamp(8, 120).min(chunk_size / 3);
+
+    let mut all_chunks: Vec<(usize, usize, Cow<'_, str>, usize)> = Vec::new();
+    let mut total_tokens = 0usize;
+    for (src_idx, (_, _, content)) in sources.iter().enumerate() {
+        let pieces = TextChunker::chunk_by_tokens_with_counts_and_kind(
+            content,
+            chunk_size,
+            chunk_overlap,
+            tokenizer_kind,
+        );
+        for (local_idx, (chunk, tok_cnt)) in pieces.into_iter().enumerate() {
+            total_tokens = total_tokens.saturating_add(tok_cnt);
+            all_chunks.push((src_idx, local_idx, chunk, tok_cnt));
+        }
+    }
+    if all_chunks.is_empty() {
+        return String::new();
+    }
+
+    let n_docs = all_chunks.len();
+    let term_index = question.and_then(build_query_terms);
+    let scores = match &term_index {
+        Some(terms) => {
+            let mut s = score_chunks_bm25(
+                all_chunks.iter().map(|(_, _, c, t)| (c.as_ref(), *t)),
+                n_docs,
+                total_tokens,
+                terms,
+            );
+            // Slight boost when query words appear in the source title or leading passage.
+            let mut scratch = String::with_capacity(32);
+            let title_boosts: Vec<f64> = sources
+                .iter()
+                .map(|(_, title, _)| {
+                    let mut hits = 0usize;
+                    for_each_word_token(title, &mut scratch, |tok| {
+                        if terms.contains_key(tok) {
+                            hits += 1;
+                        }
+                    });
+                    hits as f64 * 0.4
+                })
+                .collect();
+            for (idx, (src_idx, local_idx, _, _)) in all_chunks.iter().enumerate() {
+                s[idx] += title_boosts[*src_idx] + if *local_idx == 0 { 0.25 } else { 0.0 };
+            }
+            s
+        }
+        None => all_chunks
+            .iter()
+            .map(|(src_idx, local_idx, _, _)| {
+                1000.0 - (*local_idx as f64 * 10.0) - (*src_idx as f64 * 0.01)
+            })
+            .collect(),
+    };
+
+    let mut ranked: Vec<(usize, f64)> = scores.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    // Reserve one top-scoring chunk per source first (ordered by source max relevance) so one verbose doc cannot crowd out others.
+    let mut best_per_src: Vec<(usize, usize, f64)> = Vec::new();
+    let mut seen_src = vec![false; sources.len()];
+    for &(chunk_idx, score) in &ranked {
+        let src_idx = all_chunks[chunk_idx].0;
+        if !seen_src[src_idx] {
+            seen_src[src_idx] = true;
+            best_per_src.push((chunk_idx, src_idx, score));
+        }
+    }
+
+    let sep_tokens = tokenizer_kind.count_tokens("...");
+    let mut selected = vec![false; n_docs];
+    let mut src_selected = vec![false; sources.len()];
+    let mut selected_order = Vec::with_capacity(n_docs);
+    let mut token_sum = 0usize;
+
+    let try_select = |chunk_idx: usize,
+                      selected: &mut [bool],
+                      src_selected: &mut [bool],
+                      selected_order: &mut Vec<usize>,
+                      token_sum: &mut usize| {
+        if selected[chunk_idx] {
+            return;
+        }
+        let (src_idx, _, _, chunk_toks) = all_chunks[chunk_idx];
+        let hdr_cost = if src_selected[src_idx] {
+            sep_tokens
+        } else {
+            header_tokens[src_idx] + usize::from(!selected_order.is_empty()) * 2
+        };
+        let cost = chunk_toks.saturating_add(hdr_cost);
+        if token_sum.saturating_add(cost) <= max_tokens {
+            selected[chunk_idx] = true;
+            src_selected[src_idx] = true;
+            selected_order.push(chunk_idx);
+            *token_sum = token_sum.saturating_add(cost);
+        }
+    };
+
+    for (chunk_idx, _, _) in best_per_src {
+        try_select(
+            chunk_idx,
+            &mut selected,
+            &mut src_selected,
+            &mut selected_order,
+            &mut token_sum,
+        );
+    }
+    for &(chunk_idx, _) in &ranked {
+        try_select(
+            chunk_idx,
+            &mut selected,
+            &mut src_selected,
+            &mut selected_order,
+            &mut token_sum,
+        );
+    }
+
+    if selected_order.is_empty()
+        && let Some(&(best_idx, _)) = ranked.first()
+    {
+        let src_idx = all_chunks[best_idx].0;
+        let single = format!("{}\n{}", headers[src_idx], all_chunks[best_idx].2.as_ref());
+        return TextChunker::truncate_to_budget(&single, max_tokens, tokenizer_kind).to_owned();
+    }
+
+    fit_assembled_to_budget(
+        selected_order,
+        &mut selected,
+        |idx| all_chunks[idx].3,
+        |sel| {
+            let mut out = String::new();
+            let mut active_src: Option<usize> = None;
+            for (idx, (src_idx, _, chunk, _)) in all_chunks.iter().enumerate() {
+                if !sel[idx] {
+                    continue;
+                }
+                if active_src != Some(*src_idx) {
+                    if !out.is_empty() {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(&headers[*src_idx]);
+                    out.push('\n');
+                    active_src = Some(*src_idx);
+                } else {
+                    out.push_str("\n\n...\n\n");
+                }
+                out.push_str(chunk.as_ref());
+            }
+            out
+        },
+        max_tokens,
+        tokenizer_kind,
+    )
+    .into_owned()
 }
 
 struct Segment<'a> {
@@ -755,5 +971,42 @@ mod tests {
 
         let no_q = select_relevant_context_bm25(&combined, None, 100, TokenizerKind::Cl100k);
         assert!(TokenizerKind::Cl100k.count_tokens(&no_q) <= 100);
+    }
+
+    #[test]
+    fn test_select_multi_source_context_bm25_preserves_attribution_and_diversity() {
+        let sources = vec![
+            (
+                12_i64,
+                "Async Pinning Notes".to_string(),
+                format!(
+                    "{}\n\n{}\n\n{}",
+                    "Generic intro about state machines.".repeat(12),
+                    "Unpin prevents self-referential coroutine moves across awaits.".repeat(10),
+                    "Appendix trivia about syntax.".repeat(12),
+                ),
+            ),
+            (
+                18_i64,
+                "Tokio Cancellation".to_string(),
+                format!(
+                    "{}\n\n{}",
+                    "Structured task cancellation propagates drop signals safely.".repeat(10),
+                    "Unrelated benchmark chart table.".repeat(15),
+                ),
+            ),
+        ];
+
+        let out = select_multi_source_context_bm25(
+            &sources,
+            Some("self-referential cancellation"),
+            260,
+            TokenizerKind::Cl100k,
+        );
+        assert!(TokenizerKind::Cl100k.count_tokens(&out) <= 260);
+        assert!(out.contains("[Source #12: Async Pinning Notes]"));
+        assert!(out.contains("[Source #18: Tokio Cancellation]"));
+        assert!(out.contains("self-referential"));
+        assert!(out.contains("cancellation"));
     }
 }

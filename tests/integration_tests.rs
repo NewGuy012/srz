@@ -98,8 +98,32 @@ fn test_cli_action_resolution_and_validation() {
         ),
         (
             "srz ask --library rust 1.0?",
-            AskSource::LibraryQuery("rust".into()),
+            AskSource::LibraryScope {
+                query: Some("rust".into()),
+                tags: vec![],
+                max_sources: 5,
+            },
             Some("1.0?"),
+            false,
+        ),
+        (
+            "srz ask --library rust --tag perf --sources 3 Compare?",
+            AskSource::LibraryScope {
+                query: Some("rust".into()),
+                tags: vec!["perf".into()],
+                max_sources: 3,
+            },
+            Some("Compare?"),
+            false,
+        ),
+        (
+            "srz ask --tag rust Summary?",
+            AskSource::LibraryScope {
+                query: None,
+                tags: vec!["rust".into()],
+                max_sources: 5,
+            },
+            Some("Summary?"),
             false,
         ),
         ("srz ask --resume 42", AskSource::Resume(42), None, true),
@@ -138,11 +162,20 @@ fn test_cli_action_resolution_and_validation() {
             "{bad}"
         );
     }
-    assert!(
-        Cli::parse_from(["srz", "book", "Dune", "--style", "super-long"])
-            .resolve_action()
-            .is_err()
-    );
+    for bad_resolve in [
+        "srz book Dune --style super-long",
+        "srz ask --web https://a.com --tag rust",
+        "srz ask --tag rust --resume 1",
+        "srz ask --library rust --sources 0",
+        "srz ask --library rust --sources 99",
+    ] {
+        assert!(
+            Cli::parse_from(bad_resolve.split_whitespace())
+                .resolve_action()
+                .is_err(),
+            "{bad_resolve}"
+        );
+    }
 }
 
 #[test]
