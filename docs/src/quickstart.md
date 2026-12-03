@@ -130,8 +130,8 @@ srz web "https://en.wikipedia.org/wiki/Rust_(programming_language)"
 srz web "https://youtu.be/5C_HPTJg5ek"
 ```
 
-### Summarize a Local Document (PDF, EPUB, HTML, Markdown, Text)
-Pass any local file path to `srz document`. It automatically detects PDF, EPUB, HTML, Markdown, JSON, and plain text by extension and magic bytes:
+### Summarize a Local Document (PDF, EPUB, DOCX, PPTX, HTML, Markdown, Text)
+Pass any local file path to `srz document`. It automatically detects PDF, EPUB, DOCX, PPTX, HTML, Markdown, JSON, and plain text by extension and magic bytes:
 
 ```bash
 srz document assets/document.pdf

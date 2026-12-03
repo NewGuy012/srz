@@ -266,7 +266,7 @@ fn redact_secret(secret: &str) -> &'static str {
     version,
     about = "Modular CLI to summarize web links, documents, books, news, and Q&A using local LLMs",
     long_about = "A fast, modular CLI that extracts and summarizes web pages, YouTube transcripts, \
-                  local PDF/EPUB/text documents, stdin, books, and news feeds via OpenAI-compatible \
+                  local PDF/EPUB/DOCX/PPTX/text documents, stdin, books, and news feeds via OpenAI-compatible \
                   backends (llama.cpp, Ollama, LM Studio, vLLM, or cloud endpoints)."
 )]
 pub struct Cli {
