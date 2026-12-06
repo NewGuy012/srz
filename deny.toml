@@ -22,7 +22,6 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "deny"
 skip = [
-    { crate = "cpufeatures:0.2", reason = "aes 0.8 and sha2 0.10 use 0.2 while chacha20 0.10 (via rand 0.10) uses 0.3 inside lopdf 0.42" },
     { crate = "syn:2", reason = "derive_more-impl, jni-macros, jni-sys-macros, and phf_macros use syn 2 while other proc-macros use syn 3" },
 ]
 

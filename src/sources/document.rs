@@ -111,7 +111,7 @@ impl<'a> PdfWalker<'a> {
                 }
                 Object::Array(arr) => self.decode_operands(font, arr)?,
                 Object::Integer(i) if *i < -100 => self.push_sep(' '),
-                Object::Real(f) if f64::from(*f) < -100.0 => self.push_sep(' '),
+                Object::Real(f) if *f < -100.0 => self.push_sep(' '),
                 _ => {}
             }
             anyhow::ensure!(
@@ -154,7 +154,7 @@ impl<'a> PdfWalker<'a> {
         for op in ops {
             let num = |i| match op.operands.get(i)? {
                 Object::Integer(v) => Some(*v as f64),
-                Object::Real(f) => Some(f64::from(*f)),
+                Object::Real(f) => Some(*f),
                 _ => None,
             };
             let name0 = || op.operands.first().and_then(|o| o.as_name().ok());
@@ -694,19 +694,28 @@ impl PdfExtractor {
             filters.len()
         );
         let bytes: Cow<'a, [u8]> = match filters.first().copied() {
-            Some(b"FlateDecode") => {
+            Some(b"FlateDecode" | b"Fl") => {
                 let (n, buf) = Self::decode_flate_bounded(&stream.content, *remaining, capture)?;
                 *remaining = remaining.saturating_sub(n);
                 return Ok(Cow::Owned(buf));
             }
-            Some(b"LZWDecode" | b"RunLengthDecode") => {
+            Some(b"LZWDecode" | b"LZW" | b"RunLengthDecode" | b"RL") => {
                 anyhow::bail!("Unsupported PDF stream filter")
             }
-            Some(_) => Cow::Owned(
-                stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone()),
-            ),
+            Some(_) => {
+                let limit = usize::try_from(*remaining).unwrap_or(usize::MAX);
+                match stream.decompressed_content_with_limit(limit) {
+                    Ok(buf) => Cow::Owned(buf),
+                    Err(lopdf::Error::Decompress(
+                        lopdf::DecompressError::MemoryLimitExceeded { .. },
+                    )) => {
+                        anyhow::bail!(
+                            "PDF stream exceeds maximum allowed size of {MAX_PDF_TEXT_BYTES} bytes"
+                        );
+                    }
+                    Err(_) => Cow::Borrowed(&stream.content),
+                }
+            }
             None => Cow::Borrowed(&stream.content),
         };
         anyhow::ensure!(
@@ -798,7 +807,11 @@ impl PdfExtractor {
         OBJSTM_REMAINING.with(|r| r.set(MAX_PDF_TEXT_BYTES as u64));
         let doc = Document::load_mem_with_options(
             bytes,
-            lopdf::LoadOptions::with_filter(Self::preflight_objstm_filter),
+            lopdf::LoadOptions {
+                filter: Some(Self::preflight_objstm_filter),
+                max_decompressed_size: Some(MAX_PDF_TEXT_BYTES),
+                ..Default::default()
+            },
         )
         .context("Failed to parse PDF document")?;
         anyhow::ensure!(
