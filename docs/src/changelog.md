@@ -22,6 +22,18 @@ All notable changes to `srz` are documented in this file.
 
 ---
 
+## v0.8.0
+
+### Summary
+
+> Upgrades `lopdf` to `0.48` with stricter bounded PDF stream decompression, supports abbreviated PDF stream filter names, and refreshes lockfile dependencies.
+
+### Changes
+- **PDF Decompression Limits & Filter Aliases**: Upgraded `lopdf` (`0.42` → `0.48`) in `Cargo.toml` and `src/sources/document.rs`, enforced `max_decompressed_size` via `lopdf::LoadOptions` and `stream.decompressed_content_with_limit` on fallback streams, recognized abbreviated PDF filter names (`Fl`, `LZW`, `RL`), and updated `Object::Real` handling for `lopdf` 0.48's `f64` values.
+- **Dependency & Policy Updates**: Refreshed `Cargo.lock` dependencies (`lopdf` `0.42.0` → `0.48.0`, `redb` `5.0.0` → `5.0.1`, `rustls` `0.23.46` → `0.23.48`, `http` `1.5.0` → `1.6.0`, `sha2` `0.10.9` → `0.11.3`, `aes` `0.8.4` → `0.9.4`, `weezl` `0.1.12` → `0.2.1`) and removed the obsolete `cpufeatures:0.2` duplicate-version exemption from `deny.toml`.
+
+---
+
 ## v0.7.17
 
 ### Summary
