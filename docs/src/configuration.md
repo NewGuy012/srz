@@ -114,11 +114,11 @@ srz web "https://news.ycombinator.com" --profile fast
 
 ## Precedence & Resolution Order
 
-Runtime configuration follows a predictable layered resolution model (`Cli::apply_config`). Explicit command-line arguments take top priority (note: passing `--api-key` directly emits a shell-history/process-table warning), followed by environment variables (`OPENAI_*`, intentionally omitted from `clap` help output so secrets never print in `--help`), ahead of `config.toml`. Within `config.toml`, named profile settings (`--profile <NAME>`, which errors cleanly if unknown) override root-level settings, non-empty `api_key` values are redacted in `Debug` output (`ProfileConfig` / `Cli`), and `Config::load_default` surfaces malformed file/parse errors explicitly. When `max_tokens` is unset across CLI/profile/root layers, `effective_max_tokens()` defaults directly to the active `--style` preset:
+Runtime configuration follows a predictable layered resolution model (`Cli::apply_config`). Explicit command-line arguments take top priority (note: passing `--api-key` directly emits a shell-history/process-table warning), followed by selected `--profile <NAME>` settings in `config.toml` (which error cleanly if unknown), ahead of `OPENAI_*` environment variables (intentionally omitted from `clap` help output so secrets never print in `--help`), and finally root settings in `config.toml`. Non-empty `api_key` values are redacted in `Debug` output (`ProfileConfig` / `Cli`), and `Config::load_default` surfaces malformed file/parse errors explicitly. When `max_tokens` is unset across CLI/profile/root layers, `effective_max_tokens()` defaults directly to the active `--style` preset:
 
 1. **Explicit CLI flags** (e.g. `--model`, `--base-url`, `--style`, `--lang`, `--focus`, `--max-tokens`, `--stream`, `--show-thinking`, `--context-window`).
-2. **Environment variables** (`OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY`).
-3. **Profile settings** selected via `--profile <NAME>` in `config.toml` (including optional `style` and `lang`).
+2. **Profile settings** selected via `--profile <NAME>` in `config.toml` (including optional `style` and `lang`).
+3. **Environment variables** (`OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY`).
 4. **Root settings** defined in `config.toml` (including optional `style` and `lang`).
 5. **Style-aware & hardcoded defaults** (`http://localhost:9931/v1`, `concise`, style-based `max_tokens`, 500 MB cache).
 
@@ -126,7 +126,7 @@ Runtime configuration follows a predictable layered resolution model (`Cli::appl
 
 ## Custom Styles (`[styles.*]`), Language & Feed Bundles (`[feeds.*]`)
 
-* **Custom Prompt Styles (`[styles.<name>]`)**: Define custom formatting or analysis templates under `[styles.<name>]` with a non-empty `prompt` and optional `max_tokens` (defaults to `2048` if unset; max completion cap). Built-in names (`concise`, `bullets`, `detailed`) cannot be shadowed, lookup matches case-insensitively, and unknown `--style` names fail upfront.
+* **Custom Prompt Styles (`[styles.<name>]`)**: Define custom formatting or analysis templates under `[styles.<name>]` with a non-empty `prompt` (up to 4,096 characters) and optional `max_tokens` (defaults to `2048` if unset; max completion cap). Lookup matches case-insensitively, custom styles can override built-in names (`concise`, `bullets`, `detailed`) while keeping cache keys isolated via `opt:<16-hex>`, and unknown `--style` names fail upfront.
 * **Language & Focus Fingerprinting**: Setting `lang` in `config.toml` or passing `--lang <LANG>` / `--focus <TEXT>` places the directive outside `<source_document>` boundaries and appends a deterministic `opt:<16-hex>` fingerprint to the summary cache key—keeping existing cache keys unchanged whenever built-in styles and no `--lang`/`--focus` are used.
 * **Named News Bundles (`[feeds.<name>]`)**: Define reusable bundles of Google News topics and RSS/Atom/JSON URLs under `[feeds.<name>]` (`sources` up to 20 entries, plus optional default `timeframe` and `limit`), run via `srz news @<name>`, and inspect configured styles and bundles with `srz config show`.
 
@@ -140,7 +140,7 @@ The `[cache]` table controls how `srz` manages disk storage across `srz.db` and 
 | :--- | :--- | :--- | :--- |
 | `max_size_mb` | integer | `500` | Total storage budget in megabytes across `srz.db` and `views/`. LRU eviction triggers when exceeded. |
 | `pages_ttl_days` | integer | `7` | Retention for cached web pages, YouTube transcripts, and PDF text in `srz.db`. |
-| `news_ttl_hours` | integer | `2` | Short-lived retention for news articles and syndication feeds to prevent stale briefings (must be `> 0`). |
+| `news_ttl_hours` | integer | `2` | Short-lived retention for news articles and syndication feeds to prevent stale briefings (`0` disables news caching). |
 | `search_ttl_days` | integer | `14` | Retention for Open Library book metadata and search query candidates. |
 | `summaries_ttl_days` | integer | `90` | Cache lookup retention window for generated summaries in `srz.db` (`(target, model, style)`). |
 | `views_ttl_days` | integer | `14` | Retention for opt-in standalone HTML and Markdown view files in `views/` (generated via `--open`). |

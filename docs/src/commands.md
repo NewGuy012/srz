@@ -106,17 +106,19 @@ Launches a lightweight interactive, full-screen `crossterm` terminal dashboard f
 
 | Key | Action |
 | :--- | :--- |
-| `j` / `Down` | Move selection down |
-| `k` / `Up` | Move selection up |
-| `Enter` | Open the reader view for the selected summary |
+| `j` / `Down` | Move selection down (or scroll preview down when focused) |
+| `k` / `Up` | Move selection up (or scroll preview up when focused) |
+| `J` / `PageDown` | Scroll reader preview down faster |
+| `K` / `PageUp` | Scroll reader preview up faster |
+| `Enter` / `b` | Open styled HTML view in default browser |
 | `/` | Focus live search bar to filter summaries in real time (matches titles, URLs, authors, and tags) |
-| `f` | Cycle source-type filter (`All` -> `Web` -> `YouTube` -> `File` -> `Book` -> `News` -> `Stdin`) |
+| `f` | Cycle source-type filter (`All` -> `Books` -> `Web` -> `Videos` -> `News` -> `Files` -> `Stdin`) |
 | `Tab` | Switch focus between summary list and reader preview |
 | `a` | Seamlessly launch grounded interactive chat (`srz ask`) on the selected document |
 | `y` / `c` | Copy summary markdown to system clipboard |
 | `d` | Delete selected summary from history |
-| `Esc` / `q` | Exit search focus, close reader view, or quit application |
-| `Ctrl+U` | Clear the active search filter query (while focused or browsing) |
+| `Esc` / `q` | `Esc` exits search focus, clears active filters, or quits; `q` quits immediately |
+| `Ctrl+U` | Clear the active search filter query (while filtering) |
 | `Ctrl+C` / `Ctrl+D` / `Ctrl+Q` | Exit immediately |
 
 ---
@@ -235,15 +237,15 @@ Exports your offline summarized library into standard portable formats:
 
 * **Markdown Vault (`--format markdown`)**: Exports every summary into an individual Markdown file equipped with Obsidian and Logseq-compatible YAML frontmatter (`title`, `target_type`, `model`, `style`, `word_count`, `created_at`, `author`, `url`, and `tags` when present).
   ```bash
-  srz export --format markdown ~/Obsidian/Vault/Summaries/
+  srz export --format markdown -o ~/Obsidian/Vault/Summaries/
   ```
 * **Structured JSON (`--format json`)**: Exports the entire library and metadata into a single formatted JSON file.
   ```bash
-  srz export --format json ~/backup_library.json
+  srz export --format json -o ~/backup_library.json
   ```
 * **CSV (`--format csv`)**: Exports all library rows and timing metrics as a spreadsheet-friendly CSV.
   ```bash
-  srz export --format csv ~/summaries.csv
+  srz export --format csv -o ~/summaries.csv
   ```
 
 ---
@@ -286,7 +288,7 @@ srz config <SUBCOMMAND>
 srz recommend
 srz recommend --json
 
-# Comprehensive diagnostic audit (hardware, LLM latency, n_ctx, database, cache, pager)
+# Comprehensive diagnostic audit (hardware, LLM latency, n_ctx, database, cache)
 srz doctor
 
 # List available models reported by the connected backend

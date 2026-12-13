@@ -2029,7 +2029,7 @@ pub fn normalize(&self, url: &str, raw_html: &str) -> Result<ScrapedPage> {
     let markdown = html_to_markdown(&extracted_html);
 
     // 4. Single-pass whitespace cleanup & word count
-    let (cleaned, word_count) = clean_text(&markdown, true, 2);
+    let (cleaned, word_count) = clean_text(&markdown);
 
     Ok(ScrapedPage { url: url.to_string(), title, content: cleaned, word_count })
 }

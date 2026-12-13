@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NewGuy012/srz/blob/master/Cargo.toml"><img src="https://img.shields.io/badge/Rust-%3E%3D1.85-dea584?style=flat&logo=rust&logoColor=white" alt="Rust >=1.85"></a>
+  <a href="https://github.com/NewGuy012/srz/blob/master/Cargo.toml"><img src="https://img.shields.io/badge/Rust-%3E%3D1.91-dea584?style=flat&logo=rust&logoColor=white" alt="Rust >=1.91"></a>
   <a href="https://github.com/NewGuy012/srz/blob/master/src/lib.rs"><img src="https://img.shields.io/badge/Unsafe-forbidden-3178c6?style=flat" alt="Unsafe: forbidden"></a>
   <a href="https://crates.io/crates/redb"><img src="https://img.shields.io/badge/redb-%3E%3D5.0-38bdf8?style=flat" alt="redb >=5.0"></a>
   <a href="#configuring-your-llm-backend"><img src="https://img.shields.io/badge/LLM-Local--First-0f766e?style=flat" alt="LLM: Local-First"></a>
@@ -159,8 +159,8 @@ srz find "keyword" --tag rust                   # Search past summaries (or omit
 srz history --tag rust                          # Recent reads filtered by tag
 srz show 42                                     # Display a saved summary by entry ID
 srz stats                                       # Library and LLM telemetry
-srz export --format markdown ~/Notes/Vault/     # Export vault for Obsidian / Logseq (with YAML tags)
-srz export --format json library.json           # Export as structured JSON
+srz export --format markdown -o ~/Notes/Vault/  # Export vault for Obsidian / Logseq (with YAML tags)
+srz export --format json -o library.json        # Export as structured JSON
 ```
 
 ### Cache & Storage Maintenance

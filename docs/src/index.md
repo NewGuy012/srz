@@ -10,7 +10,7 @@
 - 📚 **Books**
 - 📰 **Live news digests & universal RSS/Atom feeds**
 - 📺 **YouTube video transcripts**
-- 📄 **PDF documents, EPUB ebooks, & local files**
+- 📄 **PDF documents, EPUB ebooks, Word (`.docx`), PowerPoint (`.pptx`), & local files**
 - ⌨️ **Unix stdin streams**
 
 ---

@@ -255,7 +255,7 @@ graph TD
         subgraph UnifiedDB["Unified redb Database (srz.db, 0600)"]
             D["srz.db (7 Typed Tables, ACID Transactions)"]
             D --> T1["history (LibraryItem: metadata, words, tokens, summary & reasoning)"]
-            D --> T2["cache_key_to_id (SHA-256 summary cache key -> history ID, 90d TTL)"]
+            D --> T2["cache_key_to_id (\0 composite key + opt fingerprint -> history ID, 90d TTL)"]
             D --> T3["chat_sessions (ChatSession with embedded multi-turn messages)"]
             D --> T4["cache_pages (web, YouTube, PDF: 7d TTL; news: 2h TTL)"]
             D --> T5["cache_search (Open Library metadata & candidates, 14d TTL)"]
@@ -403,7 +403,7 @@ Google News feeds wrap article addresses inside encoded links that normally requ
 When summarizing a book, `srz` searches Open Library and Wikipedia together and cuts out long bibliography, cast, and edition tables before sending Wikipedia text to the AI—shrinking prompt size by up to 70% while keeping the main plot, overview, and themes intact. For YouTube, it reads chapter timestamps straight from the video description and switches automatically to English auto-translation when needed.
 
 #### Whole-Word Q&A Matching
-When `srz ask` picks passages to answer a question, common filler words are filtered out so specific topic words carry full weight. Keywords are matched strictly on whole-word boundaries (`is_word_boundary`) so searching for `"rust"` won't accidentally match `"trust"` or `"frustrated"`.
+When `srz ask` picks passages to answer a question, common filler words are filtered out so specific topic words carry full weight. Keywords are matched strictly on whole-word boundaries (`for_each_word_token`) so searching for `"rust"` won't accidentally match `"trust"` or `"frustrated"`.
 
 #### Compressed Downloads & Parallel Startup
 Web fetches, news feeds, and API calls use transparent `gzip` compression so pages download faster. On uncached book lookups, `srz` checks your AI server's capabilities at the same time it searches online, and waits to run background cache cleanup until after your summary finishes printing.
@@ -422,7 +422,7 @@ Before extracting article text from HTML, `srz` removes scripts, stylesheets, ve
 Every line of `srz` is written in 100% safe Rust—`unsafe` code is banned project-wide at the compiler level (`#![forbid(unsafe_code)]` in both `src/lib.rs` and `src/main.rs`). That means whole classes of memory corruption, buffer overflows, and crash bugs are prevented at compile time.
 
 ### Private Local Storage & Safe File Writes
-`srz` never sends telemetry, analytics, or usage data anywhere. Its history and cache folders are locked to your user account only (`0700` directory and `0600` file permissions), and non-empty `api_key` values are redacted in `Debug` output while `config init` uses exclusive creation (`write_private_file_exclusive` / `create_new(true)`). Settings files (`config.toml`), local document loads (`fs_util::read_file_bytes_limited` inspecting file-descriptor metadata before bounded reads), cached HTML views (`ensure_view_files_unique`), databases, and updates refuse shortcut links (`symlinks`) and write safely through temporary files before renaming, blocking tricks that attempt to overwrite unrelated system files. Single-document HTML views enforce a strict Content Security Policy (`default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;`), and EPUB ZIP entry resolution (`resolve_epub_path`) additionally normalizes both `/` and `\` segments after percent-decoding to clamp in-archive path traversal.
+`srz` never sends telemetry, analytics, or usage data anywhere. Its history and cache folders are locked to your user account only (`0700` directory and `0600` file permissions), and non-empty `api_key` values are redacted in `Debug` output while `config init` uses exclusive creation (`write_private_file_exclusive` / `create_new(true)`). Settings files (`config.toml`), cached HTML views (`ensure_view_files_unique`), databases, and updates refuse symlinks and write safely through temporary files before renaming (`CWE-59`), while local document loads (`fs_util::read_file_bytes_limited`) verify regular-file metadata on the opened handle before bounded reads. Single-document HTML views enforce a strict Content Security Policy (`default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;`), and EPUB ZIP entry resolution (`resolve_epub_path`) additionally normalizes both `/` and `\` segments after percent-decoding to clamp in-archive path traversal.
 
 ### Keeping Web Text Separate from Instructions
 Because downloaded webpages and PDFs can contain hidden prompt-injection instructions, `srz` wraps external content—including untrusted document titles in `srz ask`—inside `<source_document>` boundaries and neutralizes any look-alike closing tags inside the text so untrusted documents stay strictly treated as data to summarize.
