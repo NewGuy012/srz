@@ -901,6 +901,40 @@ pub(super) fn present_summary_outcome(
     args: &Cli,
     cache: &Cache,
 ) -> Result<()> {
+    // Persist before rendering/--output so a failing write or broken pipe never loses an LLM summary.
+    if !outcome.cached
+        && let Some(db) = open_db_or_warn(cache)
+    {
+        let prompt_opts = args.prompt_options();
+        let opts_fp = prompt_opts.cache_fingerprint();
+        let record = NewSummaryRecord {
+            target_type: &outcome.target_type,
+            title: &outcome.title,
+            author: outcome.author.as_deref(),
+            url: outcome.url.as_deref(),
+            style: &prompt_opts.style.name,
+            model: &args.model,
+            word_count: outcome.word_count,
+            prompt_tokens: outcome.prompt_tokens,
+            completion_tokens: outcome.completion_tokens,
+            duration_ms: outcome.duration_ms,
+            tokens_per_second: outcome.tokens_per_second,
+            summary: &outcome.summary,
+            reasoning: outcome.reasoning.as_deref(),
+            tags: &outcome.tags,
+        };
+        if let Err(err) =
+            db.record_summary(&record, outcome.cache_key.as_deref(), opts_fp.as_deref())
+        {
+            Ui::warn(&format!("Failed to save summary to database: {err:#}"));
+        }
+        if args.open
+            && let Err(err) = update_index_dashboard(&db, cache)
+        {
+            Ui::warn(&format!("Failed to update library dashboard: {err:#}"));
+        }
+    }
+
     if args.json {
         print_json(&outcome)?;
     } else if let Some(output_path) = &args.output {
@@ -961,39 +995,6 @@ pub(super) fn present_summary_outcome(
             if !is_tty {
                 print_view_and_hint(view_files.as_ref(), hint_ref);
             }
-        }
-    }
-
-    if !outcome.cached
-        && let Some(db) = open_db_or_warn(cache)
-    {
-        let prompt_opts = args.prompt_options();
-        let opts_fp = prompt_opts.cache_fingerprint();
-        let record = NewSummaryRecord {
-            target_type: &outcome.target_type,
-            title: &outcome.title,
-            author: outcome.author.as_deref(),
-            url: outcome.url.as_deref(),
-            style: &prompt_opts.style.name,
-            model: &args.model,
-            word_count: outcome.word_count,
-            prompt_tokens: outcome.prompt_tokens,
-            completion_tokens: outcome.completion_tokens,
-            duration_ms: outcome.duration_ms,
-            tokens_per_second: outcome.tokens_per_second,
-            summary: &outcome.summary,
-            reasoning: outcome.reasoning.as_deref(),
-            tags: &outcome.tags,
-        };
-        if let Err(err) =
-            db.record_summary(&record, outcome.cache_key.as_deref(), opts_fp.as_deref())
-        {
-            Ui::warn(&format!("Failed to save summary to database: {err:#}"));
-        }
-        if args.open
-            && let Err(err) = update_index_dashboard(&db, cache)
-        {
-            Ui::warn(&format!("Failed to update library dashboard: {err:#}"));
         }
     }
 
@@ -1063,6 +1064,46 @@ mod tests {
         let db = cache.open_database().unwrap();
         let stats = db.get_stats().unwrap();
         assert_eq!(stats.total_summaries, 1);
+        drop(db);
+
+        // Fresh summary must still be persisted even if `--output` write fails.
+        let mut fail_args = Cli::try_parse_from([
+            "srz",
+            "-o",
+            &tmp.path().display().to_string(),
+            "web",
+            "https://example.org",
+        ])
+        .unwrap();
+        fail_args.model = "gemma-4".to_string();
+        let outcome2 = SummaryOutcome {
+            target_type: "web".to_string(),
+            title: "Persisted On Write Error".to_string(),
+            author: None,
+            url: Some("https://example.org".to_string()),
+            summary: "Survives failed output write.".to_string(),
+            reasoning: None,
+            word_count: 4,
+            prompt_tokens: None,
+            completion_tokens: None,
+            duration_ms: 5,
+            tokens_per_second: None,
+            hint: None,
+            tags: Vec::new(),
+            streamed_to_stdout: false,
+            cached: false,
+            cache_key: Some("https://example.org".to_string()),
+        };
+        assert!(present_summary_outcome(outcome2, &fail_args, &cache).is_err());
+        assert_eq!(
+            cache
+                .open_database()
+                .unwrap()
+                .get_stats()
+                .unwrap()
+                .total_summaries,
+            2
+        );
     }
 
     #[test]

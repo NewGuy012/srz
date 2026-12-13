@@ -578,12 +578,7 @@ impl SseStreamState {
             StreamMode::Stdout { header_title } => {
                 if is_first {
                     pb.finish_and_clear();
-                    let safe_title = crate::ui::sanitize_title(header_title);
-                    if safe_title.starts_with("Answer:") || safe_title.starts_with("Summary:") {
-                        Ui::header(&safe_title);
-                    } else {
-                        Ui::header(&format!("Summary: {safe_title}"));
-                    }
+                    Ui::header(&crate::ui::format_section_header(header_title));
                     self.stream_renderer = Some(crate::ui::StreamMarkdownRenderer::new());
                 }
                 let clean_text = crate::ui::sanitize_terminal_text(text_to_emit);

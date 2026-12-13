@@ -423,7 +423,7 @@ impl Cache {
     }
 
     pub fn maybe_auto_prune(&self) -> Option<PruneStats> {
-        if !self.enabled {
+        if !self.enabled || self.policy.auto_prune_interval == Duration::MAX {
             return None;
         }
         let marker = self.base_dir.join(".last_prune");
@@ -884,6 +884,20 @@ mod tests {
         assert!(cache.get_book_metadata("Dune", None).is_some());
         assert!(tmp.path().join(".last_prune").exists());
         assert!(cache.maybe_auto_prune().is_none());
+
+        // `auto_prune = false` (Duration::MAX) must never prune even without `.last_prune`.
+        let _ = std::fs::remove_file(tmp.path().join(".last_prune"));
+        cache.set_page(
+            "https://example.com/keep",
+            &make_page("https://example.com/keep", "Keep", &body, 100),
+        );
+        cache
+            .open_database()
+            .unwrap()
+            .backdate_for_test("https://example.com/keep", 10_000_000);
+        cache.policy.auto_prune_interval = Duration::MAX;
+        assert!(cache.maybe_auto_prune().is_none());
+        assert!(!tmp.path().join(".last_prune").exists());
 
         fs_util::create_private_dir_all(&cache.views_dir()).unwrap();
         fs_util::write_private_file(&cache.views_dir().join("big.html"), vec![b'V'; 3000]).unwrap();

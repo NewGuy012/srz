@@ -631,12 +631,15 @@ pub(super) fn extract_title_from_html(html: &str) -> Option<String> {
     let mut title_fallback: Option<String> = None;
     let mut h1_fallback: Option<String> = None;
 
-    while let Some(XmlEvent::Start {
-        name,
-        attrs,
-        is_empty,
-    }) = scanner.next_event()
-    {
+    while let Some(ev) = scanner.next_event() {
+        let XmlEvent::Start {
+            name,
+            attrs,
+            is_empty,
+        } = ev
+        else {
+            continue;
+        };
         let local = xml_local_name(name);
         if local.eq_ignore_ascii_case("meta") {
             if xml_attr(attrs, "property")
@@ -999,6 +1002,27 @@ mod tests {
             )
             .as_deref(),
             Some("Small &lt;Tag&gt;")
+        );
+        assert_eq!(
+            extract_title_from_html(
+                "<!DOCTYPE html>\n<html>\n  <head>\n    <script>var x=1;</script>\n    <title>Indented Title</title>\n    <meta property=\"og:title\" content=\"OG Win\">\n  </head>\n  <body><h1>Body H1</h1></body>\n</html>"
+            )
+            .as_deref(),
+            Some("OG Win")
+        );
+        assert_eq!(
+            extract_title_from_html(
+                "\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <title>Fallback Title</title>\n  </head>\n</html>"
+            )
+            .as_deref(),
+            Some("Fallback Title")
+        );
+        assert_eq!(
+            extract_title_from_html(
+                "\n<html>\n  <body>\n    <h1>Heading Title</h1>\n  </body>\n</html>"
+            )
+            .as_deref(),
+            Some("Heading Title")
         );
     }
 

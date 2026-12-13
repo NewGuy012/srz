@@ -664,7 +664,10 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
             .or(item.url.as_deref())
             .unwrap_or("N/A");
         let tokens = match (item.prompt_tokens, item.completion_tokens) {
-            (Some(p), Some(c)) => format!("{p} prompt + {c} comp = {} total", p + c),
+            (Some(p), Some(c)) => format!(
+                "{p} prompt + {c} comp = {} total",
+                u64::from(p) + u64::from(c)
+            ),
             _ => "N/A".to_string(),
         };
         let speed = item
@@ -906,13 +909,16 @@ mod tests {
         let cut_before_reset = fit_padded_line("\x1b[36mHello\x1b[0m world", 6, None);
         assert!(cut_before_reset.ends_with("\x1b[0m"));
 
-        let item = make_item(1, "book", "Dune", "**Arrakis**");
+        let mut item = make_item(1, "book", "Dune", "**Arrakis**");
+        item.meta.prompt_tokens = Some(u32::MAX);
+        item.meta.completion_tokens = Some(u32::MAX);
         let mut state = AppState::new(vec![item], PathBuf::from("/tmp"));
-        let frame = render_frame(100, 30, &mut state);
+        let frame = render_frame(140, 30, &mut state);
         assert!(
             frame.contains("Library Explorer")
                 && frame.contains("Dune")
                 && frame.contains("Arrakis")
+                && frame.contains("8589934590 total")
         );
         assert!(state.preview_cache.as_ref().is_some_and(|c| c.item_id == 1));
         assert!(render_frame(20, 10, &mut state).contains("Terminal too small"));

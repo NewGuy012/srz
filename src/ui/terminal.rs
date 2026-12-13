@@ -822,6 +822,15 @@ pub(crate) fn file_url(path: &Path) -> String {
     url
 }
 
+pub(crate) fn format_section_header(title: &str) -> String {
+    let safe = sanitize_title(title);
+    if safe == "Answer" || safe.starts_with("Answer:") || safe.starts_with("Summary:") {
+        safe
+    } else {
+        format!("Summary: {safe}")
+    }
+}
+
 fn build_summary_output(
     title: &str,
     content: &str,
@@ -831,7 +840,7 @@ fn build_summary_output(
     view_files: Option<(&Path, &Path)>,
     hint: Option<&str>,
 ) -> String {
-    let sanitized_title = sanitize_title(title);
+    let header_title = format_section_header(title);
     let sanitized_content = sanitize_terminal_text(content);
     let color = !plain && use_color;
 
@@ -839,7 +848,7 @@ fn build_summary_output(
     if !plain {
         let _ = write!(
             out,
-            "\n{}=== Summary: {sanitized_title} ==={}\n\n",
+            "\n{}=== {header_title} ==={}\n\n",
             if color { "\x1b[1;36m" } else { "" },
             if color { "\x1b[0m" } else { "" }
         );
@@ -1084,6 +1093,13 @@ mod tests {
         assert!(out.contains("file:///tmp/a.html"));
         assert!(out.contains("Hint text"));
         assert!(!out.contains('\x1b'));
+        assert_eq!(format_section_header("Answer"), "Answer");
+        assert_eq!(format_section_header("Answer: Doc"), "Answer: Doc");
+        assert_eq!(format_section_header("Summary: Doc"), "Summary: Doc");
+        assert!(
+            build_summary_output("Answer: Doc", "Body", false, false, Some(80), None, None)
+                .contains("=== Answer: Doc ===")
+        );
     }
 
     #[test]

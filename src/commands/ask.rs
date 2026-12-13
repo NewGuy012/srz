@@ -44,6 +44,23 @@ enum AskCorpus {
     Multi(Vec<(i64, String, String)>),
 }
 
+impl AskCorpus {
+    fn fits_within(&self, max_tokens: usize, tokenizer: TokenizerKind) -> bool {
+        match self {
+            Self::Single(content) => tokenizer.fits_within(content, max_tokens),
+            Self::Multi(sources) => {
+                sources
+                    .iter()
+                    .map(|(_, title, content)| {
+                        tokenizer.count_tokens(title) + tokenizer.count_tokens(content) + 16
+                    })
+                    .sum::<usize>()
+                    <= max_tokens
+            }
+        }
+    }
+}
+
 fn lookup_cached_page_offline(
     cache: &Cache,
     target_type: &str,
@@ -527,6 +544,7 @@ pub(super) async fn handle_ask(
     let safe_title = sanitize_title(&title);
     let budget = llm.budget();
     let tokenizer = llm.tokenizer_kind();
+    let corpus_fits_fully = corpus.fits_within(budget.ask_doc_budget, tokenizer);
     let mut history_turn_tokens: Vec<usize> = history
         .iter()
         .map(|(q, a)| tokenizer.count_tokens(q) + tokenizer.count_tokens(a))
@@ -556,6 +574,7 @@ pub(super) async fn handle_ask(
         title: &title,
         safe_title: &safe_title,
         corpus: &corpus,
+        corpus_fits_fully,
         first_turn_context,
         doc_budget: budget.ask_doc_budget,
         chat_id,
@@ -734,6 +753,38 @@ fn build_chat_messages<'a>(
     messages
 }
 
+fn followup_doc_budget(
+    single_pass_threshold: usize,
+    ask_doc_budget: usize,
+    initial_tokens: usize,
+    question_tokens: usize,
+) -> usize {
+    let remaining =
+        single_pass_threshold.saturating_sub(initial_tokens.saturating_add(question_tokens));
+    (remaining / 2).min(ask_doc_budget / 2)
+}
+
+fn effective_history_budget(
+    single_pass_threshold: usize,
+    ask_hist_budget: usize,
+    initial_context: &str,
+    turn_context: &str,
+    question: &str,
+    tokenizer: TokenizerKind,
+) -> usize {
+    let initial_tokens = tokenizer.count_tokens(initial_context);
+    let extra_doc_tokens = if turn_context == initial_context {
+        0
+    } else {
+        tokenizer.count_tokens(turn_context)
+    };
+    let question_tokens = tokenizer.count_tokens(question);
+    let fixed_tokens = initial_tokens
+        .saturating_add(extra_doc_tokens)
+        .saturating_add(question_tokens);
+    ask_hist_budget.min(single_pass_threshold.saturating_sub(fixed_tokens))
+}
+
 async fn ask_turn(
     ctx: &AskSessionContext<'_>,
     initial_context: &str,
@@ -744,10 +795,18 @@ async fn ask_turn(
     llm: &LlmClient,
 ) -> Result<(String, usize)> {
     let budget = llm.budget();
+    let max_hist_budget = effective_history_budget(
+        budget.single_pass_threshold,
+        budget.ask_hist_budget,
+        initial_context,
+        turn_context,
+        question,
+        llm.tokenizer_kind(),
+    );
     let mut history_tokens = 0;
     let mut start_idx = history.len();
     for (i, &tokens) in turn_tokens.iter().enumerate().rev() {
-        if history_tokens + tokens > budget.ask_hist_budget {
+        if history_tokens + tokens > max_hist_budget {
             break;
         }
         history_tokens += tokens;
@@ -845,6 +904,7 @@ struct AskSessionContext<'a> {
     title: &'a str,
     safe_title: &'a str,
     corpus: &'a AskCorpus,
+    corpus_fits_fully: bool,
     first_turn_context: Option<String>,
     doc_budget: usize,
     chat_id: Option<i64>,
@@ -866,13 +926,37 @@ async fn record_and_ask_turn(
     query: &str,
     llm: &LlmClient,
 ) -> Result<()> {
-    let turn_context = format_grounded_context(
-        ctx.title,
-        ctx.corpus,
-        Some(query),
-        ctx.doc_budget,
-        llm.tokenizer_kind(),
-    );
+    let budget = llm.budget();
+    let tokenizer = llm.tokenizer_kind();
+    let turn_context: Cow<'_, str> = match ctx.first_turn_context.as_deref() {
+        Some(initial) if ctx.corpus_fits_fully => Cow::Borrowed(initial),
+        Some(initial) => {
+            let f_budget = followup_doc_budget(
+                budget.single_pass_threshold,
+                ctx.doc_budget,
+                tokenizer.count_tokens(initial),
+                tokenizer.count_tokens(query),
+            );
+            if f_budget >= 32 {
+                Cow::Owned(format_grounded_context(
+                    ctx.title,
+                    ctx.corpus,
+                    Some(query),
+                    f_budget,
+                    tokenizer,
+                ))
+            } else {
+                Cow::Borrowed(initial)
+            }
+        }
+        None => Cow::Owned(format_grounded_context(
+            ctx.title,
+            ctx.corpus,
+            Some(query),
+            ctx.doc_budget,
+            tokenizer,
+        )),
+    };
     let initial_context = ctx.initial_context(&turn_context);
     let (ans, turn_toks) = ask_turn(
         ctx,
@@ -885,7 +969,8 @@ async fn record_and_ask_turn(
     )
     .await?;
     if ctx.first_turn_context.is_none() {
-        ctx.first_turn_context = Some(turn_context);
+        let owned = turn_context.into_owned();
+        ctx.first_turn_context = Some(owned);
     }
     if let (Some(cid), Some(db_ref)) = (ctx.chat_id, ctx.db)
         && let Err(err) = db_ref.add_chat_turn(cid, query, &ans)
@@ -987,6 +1072,7 @@ mod tests {
             title: "Doc",
             safe_title: "Doc",
             corpus: &corpus,
+            corpus_fits_fully: true,
             first_turn_context: None,
             doc_budget: 1000,
             chat_id: None,
@@ -1006,6 +1092,77 @@ mod tests {
             &mut last,
         );
         assert_eq!(turn2[1].content, "Turn1Ctx\n\nQuestion: Q1");
+
+        // Multi-turn follow-up on oversized doc must never overflow `single_pass_threshold`.
+        let budget = crate::engine::budget::DynamicBudget::new(4096, None);
+        let tok = TokenizerKind::Cl100k;
+        let big_body = format!(
+            "{}\n\n{}",
+            "Alpha solar panel efficiency report paragraph.\n\n".repeat(120),
+            "Beta fusion reactor tokamak confinement paragraph.\n\n".repeat(120),
+        );
+        let big_corpus = AskCorpus::Single(big_body);
+        assert!(!big_corpus.fits_within(budget.ask_doc_budget, tok));
+        let ctx1 = format_grounded_context(
+            "Big",
+            &big_corpus,
+            Some("solar"),
+            budget.ask_doc_budget,
+            tok,
+        );
+        let q2 = "tokamak confinement";
+        let f_budget = followup_doc_budget(
+            budget.single_pass_threshold,
+            budget.ask_doc_budget,
+            tok.count_tokens(&ctx1),
+            tok.count_tokens(q2),
+        );
+        let ctx2 = format_grounded_context("Big", &big_corpus, Some(q2), f_budget, tok);
+        let max_hist = effective_history_budget(
+            budget.single_pass_threshold,
+            budget.ask_hist_budget,
+            &ctx1,
+            &ctx2,
+            q2,
+            tok,
+        );
+        let hist_ans = "Detailed answer. ".repeat(120);
+        let big_hist = [
+            ("solar".to_string(), hist_ans.clone()),
+            ("other".to_string(), hist_ans),
+        ];
+        let hist_toks: Vec<usize> = big_hist
+            .iter()
+            .map(|(q, a)| tok.count_tokens(q) + tok.count_tokens(a))
+            .collect();
+        let mut h_sum = 0usize;
+        let mut start_idx = big_hist.len();
+        for (i, &t) in hist_toks.iter().enumerate().rev() {
+            if h_sum + t > max_hist {
+                break;
+            }
+            h_sum += t;
+            start_idx = i;
+        }
+        let msgs = build_chat_messages(
+            ASK_SYSTEM_PROMPT,
+            &ctx1,
+            &ctx2,
+            &big_hist[start_idx..],
+            q2,
+            &mut first,
+            &mut last,
+        );
+        let prompt_toks: usize = msgs
+            .iter()
+            .skip(1)
+            .map(|m| tok.count_tokens(m.content))
+            .sum();
+        assert!(
+            prompt_toks <= budget.single_pass_threshold + 16,
+            "prompt_toks={prompt_toks} usable={}",
+            budget.single_pass_threshold
+        );
     }
 
     #[test]
