@@ -22,6 +22,20 @@ All notable changes to `srz` are documented in this file.
 
 ---
 
+## v0.8.1
+
+### Summary
+
+> Fixes formatted HTML title extraction, multi-turn `srz ask` context overflows, `auto_prune = false` initial cleanup, UI header formatting, and summary persistence durability; tightens prompt, PDF, and color-env bounds; refreshes lockfile dependencies while pruning `fs_extra`; and syncs CLI and configuration documentation.
+
+### Changes
+- **HTML Title, Multi-Turn Q&A & Persistence Fixes**: Fixed `extract_title_from_html` aborting on leading whitespace or closing tags in formatted HTML; capped follow-up retrieval and conversation history tokens in multi-turn `srz ask` sessions (reusing Turn 1 context directly when the full corpus fits); lazily created Q&A database chat sessions only after the first completed LLM turn; prevented `auto_prune = false` from running on initial execution without `.last_prune`; widened TUI token sums to `u64`; unified `Summary` / `Answer` header formatting; and persisted fresh summaries to `srz.db` before writing `--output` or stdout.
+- **Prompt, PDF & Terminal Hardening**: Bounded custom `[styles.<name>]` prompts to 4,096 characters and accounted for directive/wrapper tokens before body truncation in `LlmClient::prepare_prompt`; capped PDF operand array nesting depth in `PdfWalker::decode_operands`; ignored empty `NO_COLOR` / `CLICOLOR_FORCE` variables per spec; surfaced warnings on cached tag-merge failures; and deduplicated Bash file completions.
+- **Deterministic Outputs & Dependency Refresh**: Added deterministic sorting for `srz doctor --json` profile lists, DB stats/session tie-breakers, and BM25 centroid selection; switched `srz upgrade` tarball extraction to `MultiGzDecoder`; updated 26 compatible transitive crates in `Cargo.lock` (`aws-lc-rs`, `aws-lc-sys`, `rustls`, `hyper`, `tokio`, `serde`); and removed unused `fs_extra`.
+- **Documentation Sync**: Fixed missing `-o` flags in `srz export` examples across `README.md` and `docs/src/commands.md`, replaced local filesystem links in `docs/src/security_audit.md`, and aligned config precedence, custom style rules, `news_ttl_hours`, Rust MSRV badge (`>=1.91`), TUI keybindings, and architecture notes.
+
+---
+
 ## v0.8.0
 
 ### Summary
