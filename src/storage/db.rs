@@ -782,7 +782,11 @@ impl Database {
                 messages: Vec::new(),
             });
         }
-        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        sessions.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         sessions.truncate(limit);
         Ok(sessions)
     }
@@ -937,7 +941,9 @@ impl Database {
                 },
             });
         }
-        stats.models.sort_by_key(|a| std::cmp::Reverse(a.runs));
+        stats
+            .models
+            .sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.model.cmp(&b.model)));
 
         stats.top_domains = domain_map
             .into_iter()
@@ -947,9 +953,12 @@ impl Database {
                 total_words,
             })
             .collect();
-        stats
-            .top_domains
-            .sort_by_key(|a| std::cmp::Reverse(a.count));
+        stats.top_domains.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.total_words.cmp(&a.total_words))
+                .then_with(|| a.domain.cmp(&b.domain))
+        });
         stats.top_domains.truncate(5);
 
         Ok(stats)

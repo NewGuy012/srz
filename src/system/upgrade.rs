@@ -1,7 +1,7 @@
 use crate::system::sha256::sha256_hex;
 use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::env;
@@ -260,7 +260,7 @@ fn extract_binary_from_tar_gz_limited(
     binary_name: &str,
     max_stream_bytes: u64,
 ) -> Result<Vec<u8>> {
-    let mut gz = GzDecoder::new(Cursor::new(bytes)).take(max_stream_bytes.saturating_add(1));
+    let mut gz = MultiGzDecoder::new(Cursor::new(bytes)).take(max_stream_bytes.saturating_add(1));
     let mut header = [0u8; 512];
 
     loop {

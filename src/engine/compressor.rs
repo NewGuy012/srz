@@ -637,9 +637,9 @@ fn score_segments_centroid_bm25(segments: &[Segment<'_>]) -> Vec<f64> {
         return vec![0.0; n_docs];
     }
 
-    let mut ranked: Vec<(f64, TermEntry)> = vocab
-        .into_values()
-        .map(|e| {
+    let mut ranked: Vec<(f64, String, TermEntry)> = vocab
+        .into_iter()
+        .map(|(term, e)| {
             let idf = bm25_idf(n_docs, e.df);
             let spread = if n_docs >= 8 && e.df == 1 && !e.in_heading && !e.in_anchor {
                 0.35
@@ -647,18 +647,21 @@ fn score_segments_centroid_bm25(segments: &[Segment<'_>]) -> Vec<f64> {
                 1.0
             };
             let mult = if e.in_heading { 2.0 } else { 1.0 } * if e.in_anchor { 2.0 } else { 1.0 };
-            (e.weight.ln_1p() * idf * spread * mult, e)
+            (e.weight.ln_1p() * idf * spread * mult, term, e)
         })
         .collect();
 
     if ranked.len() > MAX_CENTROID_TERMS {
-        ranked.select_nth_unstable_by(MAX_CENTROID_TERMS, |a, b| b.0.total_cmp(&a.0));
+        ranked.select_nth_unstable_by(MAX_CENTROID_TERMS, |a, b| {
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        });
         ranked.truncate(MAX_CENTROID_TERMS);
     }
+    ranked.sort_by(|a, b| a.1.cmp(&b.1));
 
     let norm_lens = bm25_norm_lens(segments.iter().map(|s| s.tokens), total_tokens, n_docs);
     let mut scores = vec![0.0f64; n_docs];
-    for (_, entry) in ranked {
+    for (_, _, entry) in ranked {
         accumulate_bm25_postings(&mut scores, &norm_lens, n_docs, entry.df, &entry.postings);
     }
     for (idx, score) in scores.iter_mut().enumerate() {

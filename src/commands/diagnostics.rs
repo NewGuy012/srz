@@ -138,7 +138,7 @@ pub(super) async fn handle_doctor(
             "config": {
                 "path": config_path,
                 "active_profile": args.profile,
-                "profiles_configured": config.profiles.keys().collect::<Vec<_>>(),
+                "profiles_configured": crate::config::sorted_keys(&config.profiles),
             }
         });
         return print_json(&report);

@@ -194,7 +194,7 @@ pub(super) fn handle_find(
     let tag_badges = render::format_tags(tags);
     let criteria = match (clean_query, tags.is_empty()) {
         (Some(q), true) => format!("\"{}\"", sanitize_title(q)),
-        (None, false) => tag_badges.clone(),
+        (None, false) => tag_badges,
         (Some(q), false) => format!("\"{}\" [{tag_badges}]", sanitize_title(q)),
         (None, true) => String::new(),
     };
