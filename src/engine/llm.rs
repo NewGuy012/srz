@@ -854,16 +854,32 @@ impl LlmClient {
     ) -> (String, Option<usize>) {
         use std::fmt::Write as _;
 
+        let mut directives = format!("Style instructions: {}", opts.style.prompt);
+        if let Some(focus) = opts.focus.as_deref() {
+            let _ = write!(directives, "\nFocus instructions: {focus}");
+        }
+        if let Some(lang) = opts.lang.as_deref() {
+            let _ = write!(
+                directives,
+                "\nOutput language: Write the entire response in {lang}."
+            );
+        }
+
         let (body, doc_tokens) = match section {
             Some((tag, header, content)) => {
                 let threshold = self.budget().single_pass_threshold;
                 let tok_kind = self.tokenizer_kind();
+                let wrapper_tokens = tok_kind
+                    .count_tokens(prefix)
+                    .saturating_add(tok_kind.count_tokens(&directives))
+                    .saturating_add(tok_kind.count_tokens(suffix));
+                let section_budget = threshold.saturating_sub(wrapper_tokens);
                 let header_tokens = if header.is_empty() {
                     0
                 } else {
                     tok_kind.count_tokens(header)
                 };
-                let body_budget = threshold.saturating_sub(header_tokens);
+                let body_budget = section_budget.saturating_sub(header_tokens);
                 let doc_tokens = (!tok_kind.fits_within(content, body_budget))
                     .then(|| tok_kind.count_tokens(content));
                 let bounded = if doc_tokens.is_some() {
@@ -877,22 +893,12 @@ impl LlmClient {
                     Cow::Owned(format!("{header}{bounded}"))
                 };
                 (
-                    format_untrusted_section(tag, &combined, threshold, tok_kind),
+                    format_untrusted_section(tag, &combined, section_budget, tok_kind),
                     doc_tokens,
                 )
             }
             None => (String::new(), None),
         };
-        let mut directives = format!("Style instructions: {}", opts.style.prompt);
-        if let Some(focus) = opts.focus.as_deref() {
-            let _ = write!(directives, "\nFocus instructions: {focus}");
-        }
-        if let Some(lang) = opts.lang.as_deref() {
-            let _ = write!(
-                directives,
-                "\nOutput language: Write the entire response in {lang}."
-            );
-        }
         (
             format!("{prefix}{directives}\n\n{body}{suffix}"),
             doc_tokens,
@@ -1312,5 +1318,35 @@ mod tests {
             prompt[..open_pos].contains("Output language: Write the entire response in Spanish.")
         );
         assert!(prompt[open_pos..].contains("&lt;/source_document&gt;"));
+
+        // Long custom style + focus overhead reduces body_budget so prompt stays bounded.
+        let mut bounded_client = LlmClient::new("http://localhost:9931/v1", "m", "", 512).unwrap();
+        bounded_client.context_window_override = Some(2048);
+        let verbose_opts = PromptOptions {
+            style: crate::config::ResolvedStyle {
+                name: "verbose".into(),
+                prompt: "Analyze carefully. ".repeat(150),
+                default_max_tokens: 1024,
+                is_builtin: false,
+            },
+            lang: None,
+            focus: Some("security bounds and error paths".into()),
+        };
+        let huge_doc = "Sentence with varied words for compression budget testing.\n\n".repeat(120);
+        let (bounded_prompt, orig_toks) = bounded_client.prepare_prompt(
+            Some(("source_document", "Title: Bounded\n\n", &huge_doc)),
+            "",
+            &verbose_opts,
+            "",
+        );
+        assert!(orig_toks.is_some());
+        let total_toks = bounded_client
+            .tokenizer_kind()
+            .count_tokens(&bounded_prompt);
+        assert!(
+            total_toks <= bounded_client.budget().single_pass_threshold + 16,
+            "total_toks={total_toks} threshold={}",
+            bounded_client.budget().single_pass_threshold
+        );
     }
 }

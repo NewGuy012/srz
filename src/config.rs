@@ -81,6 +81,7 @@ impl SummaryStyle {
 const DEFAULT_CUSTOM_STYLE_MAX_TOKENS: u32 = 2048;
 const MAX_LANG_CHARS: usize = 64;
 const MAX_FOCUS_CHARS: usize = 512;
+const MAX_STYLE_PROMPT_CHARS: usize = 4096;
 
 #[derive(Clone, Default, Debug, Deserialize, PartialEq, Eq)]
 pub struct StyleConfig {
@@ -121,6 +122,11 @@ impl ResolvedStyle {
             {
                 anyhow::bail!(
                     "Custom style '{matched_name}' prompt contains unsupported control characters"
+                );
+            }
+            if prompt.chars().count() > MAX_STYLE_PROMPT_CHARS {
+                anyhow::bail!(
+                    "Custom style '{matched_name}' prompt exceeds maximum length of {MAX_STYLE_PROMPT_CHARS} characters"
                 );
             }
             if cfg.max_tokens == Some(0) {
@@ -1552,10 +1558,12 @@ mod tests {
             );
         }
 
-        let style_cfg: Config = toml::from_str(
+        let long_prompt = "x".repeat(MAX_STYLE_PROMPT_CHARS + 1);
+        let style_cfg: Config = toml::from_str(&format!(
             "[styles.eli5]\nprompt = \"Explain simply.\"\nmax_tokens = 777\n\
-             [styles.empty]\nprompt = \"   \"\n",
-        )
+             [styles.empty]\nprompt = \"   \"\n\
+             [styles.toolong]\nprompt = \"{long_prompt}\"\n"
+        ))
         .unwrap();
         let eli5 = apply(
             &["srz", "book", "Dune", "--style", "ELI5"],
@@ -1586,6 +1594,14 @@ mod tests {
         assert!(
             apply(
                 &["srz", "book", "Dune", "--style", "empty"],
+                &style_cfg,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            apply(
+                &["srz", "book", "Dune", "--style", "toolong"],
                 &style_cfg,
                 false
             )

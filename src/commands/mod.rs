@@ -11,7 +11,7 @@ use crate::ui::{Ui, sanitize_path};
 use anyhow::{Context, Result};
 use clap::CommandFactory;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::{BufRead as _, Read as _};
@@ -355,10 +355,12 @@ fn try_cached_summary(
     {
         if !probe.tags.is_empty()
             && let Some(db) = open_db_or_warn(cache)
-            && let Ok(merged) = db.add_tags_to_item(cached.id, probe.tags)
-            && !merged.is_empty()
         {
-            cached.tags = merged;
+            match db.add_tags_to_item(cached.id, probe.tags) {
+                Ok(merged) if !merged.is_empty() => cached.tags = merged,
+                Ok(_) => {}
+                Err(err) => Ui::warn(&format!("Failed to merge tags on cached summary: {err:#}")),
+            }
         }
         Ui::info(&format!(
             "Loaded {} from local cache (pass `--no-cache` to refresh).",
@@ -876,7 +878,7 @@ fn generate_completions_script(shell: Shell) -> String {
         .collect();
 
     let mut enum_flags = BTreeMap::new();
-    let mut file_flags = Vec::new();
+    let mut file_flags = BTreeSet::new();
     for arg in globals
         .iter()
         .copied()
@@ -907,10 +909,11 @@ fn generate_completions_script(shell: Shell) -> String {
                 .map(|(vals, flags)| format!("        {}) COMPREPLY=( $(compgen -W \"{vals}\" -- ${{cur}}) ); return 0 ;;\n", flags.join("|")))
                 .collect();
             if !file_flags.is_empty() {
+                let flags: Vec<&str> = file_flags.iter().map(String::as_str).collect();
                 let _ = writeln!(
                     prev_cases,
                     "        {}) COMPREPLY=( $(compgen -f -- ${{cur}}) ); return 0 ;;",
-                    file_flags.join("|")
+                    flags.join("|")
                 );
             }
             let sub_cases: String = sub_rows
@@ -1118,6 +1121,20 @@ mod tests {
                 assert!(script.contains(&exp), "{shell:?} missing '{exp}'");
             }
         }
+        let bash = generate_completions_script(Shell::Bash);
+        let compgen_f_line = bash
+            .lines()
+            .find(|l| l.contains("compgen -f --"))
+            .expect("bash completion file case");
+        let file_tokens: Vec<&str> = compgen_f_line
+            .trim()
+            .split(')')
+            .next()
+            .unwrap()
+            .split('|')
+            .collect();
+        assert_eq!(file_tokens.iter().filter(|&&f| f == "--output").count(), 1);
+        assert_eq!(file_tokens.iter().filter(|&&f| f == "-o").count(), 1);
         assert!(generate_completions_script(Shell::PowerShell).contains("$prevIndex -lt 1"));
         assert!(generate_completions_script(Shell::Elvish).contains(">= $num-words 3"));
     }
@@ -1185,6 +1202,27 @@ mod tests {
         assert!(try_cached_summary(&action, None, &args, &cache).unwrap());
         let updated = db.get_library_item_by_id(id).unwrap().unwrap();
         assert_eq!(updated.tags, vec!["initial", "rust"]);
+
+        // Exceeding MAX_TAGS_PER_ITEM warns cleanly while still returning the cached summary.
+        let overflow_tags: Vec<String> = (1..=crate::db::MAX_TAGS_PER_ITEM)
+            .map(|n| format!("--tag=extra{n}"))
+            .collect();
+        let mut overflow_argv = vec![
+            "srz".to_string(),
+            "web".to_string(),
+            url.to_string(),
+            "--output".to_string(),
+            out_file.display().to_string(),
+        ];
+        overflow_argv.extend(overflow_tags);
+        let mut overflow_args = Cli::parse_from(overflow_argv);
+        overflow_args.model = "gemma-4".into();
+        let overflow_action = overflow_args.resolve_action().unwrap();
+        assert!(try_cached_summary(&overflow_action, None, &overflow_args, &cache).unwrap());
+        assert_eq!(
+            db.get_library_item_by_id(id).unwrap().unwrap().tags,
+            vec!["initial", "rust"]
+        );
     }
 
     #[test]

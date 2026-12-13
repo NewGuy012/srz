@@ -476,7 +476,7 @@ pub(super) async fn handle_ask(
     } else {
         super::open_db_or_warn(cache)
     };
-    let mut chat_id = match source {
+    let chat_id = match source {
         AskSource::Resume(id) => Some(*id),
         _ => None,
     };
@@ -550,16 +550,7 @@ pub(super) async fn handle_ask(
         .map(|(q, a)| tokenizer.count_tokens(q) + tokenizer.count_tokens(a))
         .collect();
 
-    if chat_id.is_none()
-        && let Some(ref db_ref) = db
-    {
-        match db_ref.create_chat_session(&title, &target_type, target_url.as_deref(), llm.model()) {
-            Ok(id) => chat_id = Some(id),
-            Err(err) => Ui::warn(&format!("Failed to create chat session: {err:#}")),
-        }
-    }
-
-    let first_turn_context = history.first().map(|(first_q, _)| {
+    let mut first_turn_context = history.first().map(|(first_q, _)| {
         format_grounded_context(
             &title,
             &corpus,
@@ -573,9 +564,10 @@ pub(super) async fn handle_ask(
     let mut session_ctx = AskSessionContext {
         title: &title,
         safe_title: &safe_title,
+        target_type: &target_type,
+        target_url: target_url.as_deref(),
         corpus: &corpus,
         corpus_fits_fully,
-        first_turn_context,
         doc_budget: budget.ask_doc_budget,
         chat_id,
         db: db.as_ref(),
@@ -586,13 +578,14 @@ pub(super) async fn handle_ask(
     if !is_interactive && let Some(q) = question {
         record_and_ask_turn(
             &mut session_ctx,
+            &mut first_turn_context,
             &mut history,
             &mut history_turn_tokens,
             q,
             llm,
         )
         .await?;
-        if let Some(cid) = chat_id
+        if let Some(cid) = session_ctx.chat_id
             && !args.json
         {
             print_dim_line(
@@ -606,7 +599,7 @@ pub(super) async fn handle_ask(
     }
 
     let color = !args.plain && Ui::use_stdout_color();
-    let header = match (chat_id, is_resume) {
+    let header = match (session_ctx.chat_id, is_resume) {
         (Some(cid), true) => format!(
             "=== Resumed Q&A Session #{cid} ({} past turns): {safe_title} ===",
             history.len()
@@ -629,6 +622,7 @@ pub(super) async fn handle_ask(
         }
         record_and_ask_turn(
             &mut session_ctx,
+            &mut first_turn_context,
             &mut history,
             &mut history_turn_tokens,
             initial_q,
@@ -666,6 +660,7 @@ pub(super) async fn handle_ask(
 
                 if let Err(err) = record_and_ask_turn(
                     &mut session_ctx,
+                    &mut first_turn_context,
                     &mut history,
                     &mut history_turn_tokens,
                     trimmed,
@@ -683,7 +678,7 @@ pub(super) async fn handle_ask(
         }
     }
 
-    if let Some(cid) = chat_id
+    if let Some(cid) = session_ctx.chat_id
         && !args.json
     {
         print_dim_line(
@@ -786,7 +781,7 @@ fn effective_history_budget(
 }
 
 async fn ask_turn(
-    ctx: &AskSessionContext<'_>,
+    ctx: &mut AskSessionContext<'_>,
     initial_context: &str,
     turn_context: &str,
     history: &[(String, String)],
@@ -851,6 +846,9 @@ async fn ask_turn(
         .complete_chat(&messages, "Thinking...", "Answer ready", mode)
         .await?;
 
+    // Lazily create the DB chat session only once the first LLM turn succeeds, then persist immediately.
+    ctx.persist_chat_turn(question, &output.content, llm.model());
+
     if ctx.args.json && ctx.single_turn_paging.is_some() {
         let mut payload = serde_json::json!({
             "title": ctx.title,
@@ -903,9 +901,10 @@ async fn ask_turn(
 struct AskSessionContext<'a> {
     title: &'a str,
     safe_title: &'a str,
+    target_type: &'a str,
+    target_url: Option<&'a str>,
     corpus: &'a AskCorpus,
     corpus_fits_fully: bool,
-    first_turn_context: Option<String>,
     doc_budget: usize,
     chat_id: Option<i64>,
     db: Option<&'a Database>,
@@ -914,13 +913,30 @@ struct AskSessionContext<'a> {
 }
 
 impl AskSessionContext<'_> {
-    fn initial_context<'b>(&'b self, turn_context: &'b str) -> &'b str {
-        self.first_turn_context.as_deref().unwrap_or(turn_context)
+    fn persist_chat_turn(&mut self, question: &str, answer: &str, model: &str) {
+        let Some(db_ref) = self.db else {
+            return;
+        };
+        if self.chat_id.is_none() {
+            match db_ref.create_chat_session(self.title, self.target_type, self.target_url, model) {
+                Ok(id) => self.chat_id = Some(id),
+                Err(err) => {
+                    Ui::warn(&format!("Failed to create chat session: {err:#}"));
+                    return;
+                }
+            }
+        }
+        if let Some(cid) = self.chat_id
+            && let Err(err) = db_ref.add_chat_turn(cid, question, answer)
+        {
+            Ui::warn(&format!("Failed to save chat turn: {err:#}"));
+        }
     }
 }
 
 async fn record_and_ask_turn(
     ctx: &mut AskSessionContext<'_>,
+    first_turn_context: &mut Option<String>,
     history: &mut Vec<(String, String)>,
     history_turn_tokens: &mut Vec<usize>,
     query: &str,
@@ -928,7 +944,7 @@ async fn record_and_ask_turn(
 ) -> Result<()> {
     let budget = llm.budget();
     let tokenizer = llm.tokenizer_kind();
-    let turn_context: Cow<'_, str> = match ctx.first_turn_context.as_deref() {
+    let turn_context: Cow<'_, str> = match first_turn_context.as_deref() {
         Some(initial) if ctx.corpus_fits_fully => Cow::Borrowed(initial),
         Some(initial) => {
             let f_budget = followup_doc_budget(
@@ -957,7 +973,7 @@ async fn record_and_ask_turn(
             tokenizer,
         )),
     };
-    let initial_context = ctx.initial_context(&turn_context);
+    let initial_context = first_turn_context.as_deref().unwrap_or(&turn_context);
     let (ans, turn_toks) = ask_turn(
         ctx,
         initial_context,
@@ -968,14 +984,8 @@ async fn record_and_ask_turn(
         llm,
     )
     .await?;
-    if ctx.first_turn_context.is_none() {
-        let owned = turn_context.into_owned();
-        ctx.first_turn_context = Some(owned);
-    }
-    if let (Some(cid), Some(db_ref)) = (ctx.chat_id, ctx.db)
-        && let Err(err) = db_ref.add_chat_turn(cid, query, &ans)
-    {
-        Ui::warn(&format!("Failed to save chat turn: {err:#}"));
+    if first_turn_context.is_none() {
+        *first_turn_context = Some(turn_context.into_owned());
     }
     history.push((query.to_string(), ans));
     history_turn_tokens.push(turn_toks);
@@ -1065,26 +1075,10 @@ mod tests {
                 && diff_ctx[3].content.ends_with("Question: Q2")
         );
 
-        // Simulated `ask -i` (question=None): turn 1 initializes first_turn_context for turn 2.
-        let args = <Cli as clap::Parser>::parse_from(["srz", "stats"]);
-        let corpus = AskCorpus::Single("Body".into());
-        let mut ctx = AskSessionContext {
-            title: "Doc",
-            safe_title: "Doc",
-            corpus: &corpus,
-            corpus_fits_fully: true,
-            first_turn_context: None,
-            doc_budget: 1000,
-            chat_id: None,
-            db: None,
-            args: &args,
-            single_turn_paging: None,
-        };
-        assert_eq!(ctx.initial_context("Turn1Ctx"), "Turn1Ctx");
-        ctx.first_turn_context = Some("Turn1Ctx".into());
+        // Multi-turn KV prefix reuse check (Turn 1 vs Turn 2).
         let turn2 = build_chat_messages(
             ASK_SYSTEM_PROMPT,
-            ctx.initial_context("Turn2Ctx"),
+            "Turn1Ctx",
             "Turn2Ctx",
             &history,
             "Q2",
@@ -1361,6 +1355,73 @@ mod tests {
                 fallback("News: rust", "https://news.google.com/search?q=rust"),
                 "Rust 2024 news briefing summary."
             );
+
+            // Lazy chat session creation: failed LLM turn creates zero orphan DB sessions; success creates 1 with turn.
+            let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+                return Ok(());
+            };
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                for body in [
+                    "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"boom\"}}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"Lazy ok.\"}}]}",
+                ] {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.read(&mut [0u8; 1024]);
+                        let _ = stream.write_all(body.as_bytes());
+                    }
+                }
+            });
+            let llm = LlmClient::new(&format!("http://127.0.0.1:{port}/v1"), "m", "", 4096).unwrap();
+            let corpus = AskCorpus::Single("Grounded text.".into());
+            let silent_args = <Cli as clap::Parser>::parse_from(["srz", "-q", "stats"]);
+            let mut first_turn_context = None;
+            let mut lazy_ctx = AskSessionContext {
+                title: "Lazy Check",
+                safe_title: "Lazy Check",
+                target_type: "web",
+                target_url: Some("https://example.com/lazy"),
+                corpus: &corpus,
+                corpus_fits_fully: true,
+                doc_budget: 1000,
+                chat_id: None,
+                db: Some(&db),
+                args: &silent_args,
+                single_turn_paging: None,
+            };
+            let (mut hist, mut htoks) = (Vec::new(), Vec::new());
+            assert!(
+                record_and_ask_turn(
+                    &mut lazy_ctx,
+                    &mut first_turn_context,
+                    &mut hist,
+                    &mut htoks,
+                    "Fail Q",
+                    &llm
+                )
+                .await
+                .is_err()
+            );
+            assert!(first_turn_context.is_none());
+            assert!(lazy_ctx.chat_id.is_none());
+            assert!(db.get_chat_sessions(10).unwrap().is_empty());
+
+            record_and_ask_turn(
+                &mut lazy_ctx,
+                &mut first_turn_context,
+                &mut hist,
+                &mut htoks,
+                "Pass Q",
+                &llm,
+            )
+            .await
+            .unwrap();
+            assert!(first_turn_context.is_some());
+            let cid = lazy_ctx.chat_id.expect("chat session created on success");
+            let (_, saved_msgs) = db.get_chat_session(cid).unwrap().unwrap();
+            assert_eq!(saved_msgs.len(), 2);
+            let _ = server.join();
             Ok(())
         })
         .unwrap();

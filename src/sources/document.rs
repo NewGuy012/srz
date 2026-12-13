@@ -95,7 +95,16 @@ impl<'a> PdfWalker<'a> {
         }
     }
 
-    fn decode_operands(&mut self, font: (usize, &[u8]), ops: &[Object]) -> Result<()> {
+    fn decode_operands(
+        &mut self,
+        font: (usize, &[u8]),
+        ops: &[Object],
+        depth: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            depth <= 8,
+            "PDF text operand array nesting exceeded depth limit"
+        );
         for op in ops {
             match op {
                 Object::String(bytes, _) => {
@@ -109,7 +118,7 @@ impl<'a> PdfWalker<'a> {
                             .write_to_string(bytes, &mut self.out);
                     }
                 }
-                Object::Array(arr) => self.decode_operands(font, arr)?,
+                Object::Array(arr) => self.decode_operands(font, arr, depth + 1)?,
                 Object::Integer(i) if *i < -100 => self.push_sep(' '),
                 Object::Real(f) if *f < -100.0 => self.push_sep(' '),
                 _ => {}
@@ -178,7 +187,7 @@ impl<'a> PdfWalker<'a> {
                         } else {
                             &op.operands
                         };
-                        self.decode_operands((idx, &name), s)?;
+                        self.decode_operands((idx, &name), s, 0)?;
                     }
                 }
                 "T*" | "ET" => self.push_sep('\n'),
@@ -1479,12 +1488,27 @@ mod tests {
             res.content.contains("Hi") && res.content.contains("Hello nested Form XObject World")
         );
 
-        // Malformed content stream must return Err
+        // Malformed content stream and deeply nested operand arrays must return Err
         d.objects.insert(
             cid,
             Stream::new(Dictionary::new(), b"BT [(unclosed".to_vec()).into(),
         );
         assert!(PdfExtractor::extract_pdf_text_bounded(&d, 4096).is_err());
+
+        d.objects.insert(
+            cid,
+            Stream::new(
+                Dictionary::new(),
+                b"BT /F1 12 Tf [[[[[[[[[[(Deep)]]]]]]]]]] TJ ET".to_vec(),
+            )
+            .into(),
+        );
+        assert!(
+            PdfExtractor::extract_pdf_text_bounded(&d, 4096)
+                .unwrap_err()
+                .to_string()
+                .contains("operand array nesting")
+        );
 
         // Shared Cell budget across multiple ObjStm objects
         let z1500 = z_bytes(&vec![b' '; 1500]);

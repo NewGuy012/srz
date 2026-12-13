@@ -232,14 +232,28 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 static STDERR_IS_TERMINAL: LazyLock<bool> = LazyLock::new(|| io::stderr().is_terminal());
 static STDOUT_IS_TERMINAL: LazyLock<bool> = LazyLock::new(|| io::stdout().is_terminal());
 
-fn resolve_color(is_tty: bool) -> bool {
-    if env::var_os("CLICOLOR_FORCE").is_some_and(|v| v != "0") {
+fn resolve_color_with(
+    is_tty: bool,
+    clicolor_force: Option<&std::ffi::OsStr>,
+    no_color: Option<&std::ffi::OsStr>,
+    clicolor: Option<&std::ffi::OsStr>,
+) -> bool {
+    if clicolor_force.is_some_and(|v| !v.is_empty() && v != "0") {
         return true;
     }
-    if env::var_os("NO_COLOR").is_some() || env::var_os("CLICOLOR").is_some_and(|v| v == "0") {
+    if no_color.is_some_and(|v| !v.is_empty()) || clicolor.is_some_and(|v| v == "0") {
         return false;
     }
     is_tty
+}
+
+fn resolve_color(is_tty: bool) -> bool {
+    resolve_color_with(
+        is_tty,
+        env::var_os("CLICOLOR_FORCE").as_deref(),
+        env::var_os("NO_COLOR").as_deref(),
+        env::var_os("CLICOLOR").as_deref(),
+    )
 }
 
 static USE_STDERR_COLOR: LazyLock<bool> = LazyLock::new(|| resolve_color(*STDERR_IS_TERMINAL));
@@ -1100,6 +1114,22 @@ mod tests {
             build_summary_output("Answer: Doc", "Body", false, false, Some(80), None, None)
                 .contains("=== Answer: Doc ===")
         );
+
+        let os = std::ffi::OsStr::new;
+        assert!(resolve_color_with(true, Some(os("")), Some(os("")), None));
+        assert!(!resolve_color_with(
+            true,
+            Some(os("0")),
+            Some(os("1")),
+            None
+        ));
+        assert!(resolve_color_with(
+            false,
+            Some(os("1")),
+            Some(os("1")),
+            None
+        ));
+        assert!(!resolve_color_with(true, None, None, Some(os("0"))));
     }
 
     #[test]
