@@ -713,7 +713,6 @@ impl LlmClient {
         let body = ChatCompletionRequest {
             model: &self.model,
             messages,
-            temperature: 0.3,
             max_tokens: max_completion,
             stream: true,
             stream_options: Some(StreamOptions {

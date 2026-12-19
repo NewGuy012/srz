@@ -18,7 +18,6 @@ pub(crate) struct StreamOptions {
 pub(crate) struct ChatCompletionRequest<'a> {
     pub(crate) model: &'a str,
     pub(crate) messages: &'a [RequestMessage<'a>],
-    pub(crate) temperature: f32,
     pub(crate) max_tokens: u32,
     pub(crate) stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -657,6 +656,23 @@ fn compute_tokens_per_second(completion_tokens: Option<u32>, elapsed: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_chat_completion_request_omits_temperature() {
+        let msgs = [RequestMessage {
+            role: "user",
+            content: "hi",
+        }];
+        let req = ChatCompletionRequest {
+            model: "test-model",
+            messages: &msgs,
+            max_tokens: 128,
+            stream: true,
+            stream_options: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(json.get("temperature").is_none());
+    }
 
     #[test]
     fn test_sse_stream_lifecycle_leading_ws_think_error_and_ping_cap() {
