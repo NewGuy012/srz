@@ -53,11 +53,11 @@ flowchart LR
 ## ✨ Highlights
 
 - 🔒 **Local & private**: Runs on your device with zero telemetry and no required API keys.
-- 🌐 **Many sources**: Handles webpages, YouTube transcripts, PDF, EPUB, `.docx`, `.pptx`, HTML/Markdown/JSON/text files, books, RSS/Atom/OPML feeds, and `stdin`.
-- 💬 **Grounded Q&A**: Chat over a document, URL, topic bundle, or up to 10 tagged saved summaries with `[#ID]` citations.
-- 🎯 **Flexible output**: Built-in styles (`concise`, `bullets`, `detailed`), custom `[styles.*]` presets, `--focus`, and `--lang`.
-- ⚡ **Automatic context sizing**: Probes the server's `n_ctx` and trims long inputs to key sections so requests fit in memory.
-- 🖥️ **Searchable library**: Browse, filter (`f`), search, read, and export past summaries to Markdown or JSON.
+- 🌐 **Many sources**: Web, YouTube, PDF, EPUB, Office, text, books, feeds, and `stdin`.
+- 💬 **Grounded Q&A**: Chat over files, URLs, or saved summaries with `[#ID]` citations.
+- 🎯 **Flexible output**: Built-in and custom styles, plus `--focus` and `--lang`.
+- ⚡ **Automatic context sizing**: Detects `n_ctx` and trims long inputs to fit.
+- 🖥️ **Searchable library**: Browse, search, filter, and export to Markdown, JSON, or CSV.
 
 <p align="center">
   <img src="assets/usage-cli.png" alt="Summarizing a PDF and asking a follow-up question with srz" width="760">
@@ -101,7 +101,8 @@ cargo install --path .
 - **Linux**: Run `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp).
 - **Other backends**: Ollama, LM Studio, vLLM, or cloud APIs (OpenAI, Anthropic, Google Gemini, Groq, etc.).
 
-When `model` is omitted, `srz` auto-detects the active model from `/v1/models` (or prompts if multiple are available) and leaves sampling defaults such as `temperature` to your server.
+> [!NOTE]
+> When `model` is omitted, `srz` auto-detects the active model from `/v1/models` (or prompts if multiple are available) and leaves sampling defaults such as `temperature` to your server.
 
 ### 🛠️ Hardware-Tailored Config
 
@@ -133,7 +134,8 @@ srz news "Rust language updates"
 git diff | srz stdin
 ```
 
-Customize any summary with `--style` (`concise`, `bullets`, `detailed`), `--focus`, `--lang`, or `--tag`.
+> [!NOTE]
+> Customize any summary with `--style` (`concise`, `bullets`, `detailed`), `--focus`, `--lang`, or `--tag`.
 
 ### 💬 Ask & Chat
 
