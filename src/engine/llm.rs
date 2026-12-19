@@ -1,4 +1,4 @@
-use crate::chunker::TokenizerKind;
+use crate::chunker::{count_tokens, fits_within};
 use crate::config::{Cli, PromptOptions};
 use crate::engine::budget::{
     DynamicBudget, ModelInfo, ModelsListResponse, ServerCapabilities, clamp_context_window,
@@ -205,10 +205,6 @@ impl LlmClient {
 
     pub fn model(&self) -> &str {
         &self.model
-    }
-
-    pub fn tokenizer_kind(&self) -> TokenizerKind {
-        TokenizerKind::detect_from_model(&self.model)
     }
 
     fn strip_v1(base: &str) -> &str {
@@ -868,22 +864,20 @@ impl LlmClient {
         let (body, doc_tokens) = match section {
             Some((tag, header, content)) => {
                 let threshold = self.budget().single_pass_threshold;
-                let tok_kind = self.tokenizer_kind();
-                let wrapper_tokens = tok_kind
-                    .count_tokens(prefix)
-                    .saturating_add(tok_kind.count_tokens(&directives))
-                    .saturating_add(tok_kind.count_tokens(suffix));
+                let wrapper_tokens = count_tokens(prefix)
+                    .saturating_add(count_tokens(&directives))
+                    .saturating_add(count_tokens(suffix));
                 let section_budget = threshold.saturating_sub(wrapper_tokens);
                 let header_tokens = if header.is_empty() {
                     0
                 } else {
-                    tok_kind.count_tokens(header)
+                    count_tokens(header)
                 };
                 let body_budget = section_budget.saturating_sub(header_tokens);
-                let doc_tokens = (!tok_kind.fits_within(content, body_budget))
-                    .then(|| tok_kind.count_tokens(content));
+                let doc_tokens =
+                    (!fits_within(content, body_budget)).then(|| count_tokens(content));
                 let bounded = if doc_tokens.is_some() {
-                    compress_document_stratified(content, body_budget, tok_kind)
+                    compress_document_stratified(content, body_budget)
                 } else {
                     Cow::Borrowed(content)
                 };
@@ -893,7 +887,7 @@ impl LlmClient {
                     Cow::Owned(format!("{header}{bounded}"))
                 };
                 (
-                    format_untrusted_section(tag, &combined, section_budget, tok_kind),
+                    format_untrusted_section(tag, &combined, section_budget),
                     doc_tokens,
                 )
             }
@@ -1340,9 +1334,7 @@ mod tests {
             "",
         );
         assert!(orig_toks.is_some());
-        let total_toks = bounded_client
-            .tokenizer_kind()
-            .count_tokens(&bounded_prompt);
+        let total_toks = count_tokens(&bounded_prompt);
         assert!(
             total_toks <= bounded_client.budget().single_pass_threshold + 16,
             "total_toks={total_toks} threshold={}",

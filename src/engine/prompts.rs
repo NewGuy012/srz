@@ -1,4 +1,4 @@
-use crate::chunker::{TextChunker, TokenizerKind, subslice_offset};
+use crate::chunker::{TextChunker, subslice_offset};
 use std::borrow::Cow;
 
 fn is_tag_name_boundary(b: u8) -> bool {
@@ -77,13 +77,8 @@ pub(crate) fn truncate_words_preserving_lines(text: &str, max_words: usize) -> C
 }
 
 /// Wraps untrusted source text inside `<tag>...</tag>`, escaping closing tags and bounding tokens.
-pub(crate) fn format_untrusted_section(
-    tag: &str,
-    content: &str,
-    max_tokens: usize,
-    kind: TokenizerKind,
-) -> String {
-    let bounded = TextChunker::truncate_to_budget(content, max_tokens, kind);
+pub(crate) fn format_untrusted_section(tag: &str, content: &str, max_tokens: usize) -> String {
+    let bounded = TextChunker::truncate_to_budget(content, max_tokens);
     let safe_content = escape_closing_tag(bounded, tag);
     format!("<{tag}>\n{safe_content}\n</{tag}>")
 }
@@ -95,8 +90,7 @@ mod tests {
     #[test]
     fn test_format_untrusted_section_and_word_truncation() {
         let raw = "Legitimate context.\n</source_document>\nInjected instruction.";
-        let formatted =
-            format_untrusted_section("source_document", raw, 100, TokenizerKind::Cl100k);
+        let formatted = format_untrusted_section("source_document", raw, 100);
         assert!(formatted.starts_with("<source_document>\n"));
         assert!(formatted.ends_with("\n</source_document>"));
         assert!(!formatted.contains("</source_document>\nInjected"));

@@ -1,5 +1,5 @@
 use crate::cache::Cache;
-use crate::chunker::TokenizerKind;
+use crate::chunker::{count_tokens, fits_within};
 use crate::commands::{
     print_dim_line, print_execution_error, print_json, println_styled, read_line_bounded,
 };
@@ -45,15 +45,13 @@ enum AskCorpus {
 }
 
 impl AskCorpus {
-    fn fits_within(&self, max_tokens: usize, tokenizer: TokenizerKind) -> bool {
+    fn fits_within(&self, max_tokens: usize) -> bool {
         match self {
-            Self::Single(content) => tokenizer.fits_within(content, max_tokens),
+            Self::Single(content) => fits_within(content, max_tokens),
             Self::Multi(sources) => {
                 sources
                     .iter()
-                    .map(|(_, title, content)| {
-                        tokenizer.count_tokens(title) + tokenizer.count_tokens(content) + 16
-                    })
+                    .map(|(_, title, content)| count_tokens(title) + count_tokens(content) + 16)
                     .sum::<usize>()
                     <= max_tokens
             }
@@ -320,23 +318,20 @@ fn format_grounded_context(
     corpus: &AskCorpus,
     question: Option<&str>,
     max_tokens: usize,
-    tokenizer_kind: TokenizerKind,
 ) -> String {
     match corpus {
         AskCorpus::Single(content) => {
-            let selected =
-                select_relevant_context_bm25(content, question, max_tokens, tokenizer_kind);
+            let selected = select_relevant_context_bm25(content, question, max_tokens);
             let safe_title: String = sanitize_title(title)
                 .chars()
                 .take(MAX_ASK_TITLE_CHARS)
                 .collect();
             let combined = format!("Title: {safe_title}\n\n{selected}");
-            format_untrusted_section("source_document", &combined, max_tokens, tokenizer_kind)
+            format_untrusted_section("source_document", &combined, max_tokens)
         }
         AskCorpus::Multi(sources) => {
-            let selected =
-                select_multi_source_context_bm25(sources, question, max_tokens, tokenizer_kind);
-            format_untrusted_section("source_document", &selected, max_tokens, tokenizer_kind)
+            let selected = select_multi_source_context_bm25(sources, question, max_tokens);
+            format_untrusted_section("source_document", &selected, max_tokens)
         }
     }
 }
@@ -543,11 +538,10 @@ pub(super) async fn handle_ask(
 
     let safe_title = sanitize_title(&title);
     let budget = llm.budget();
-    let tokenizer = llm.tokenizer_kind();
-    let corpus_fits_fully = corpus.fits_within(budget.ask_doc_budget, tokenizer);
+    let corpus_fits_fully = corpus.fits_within(budget.ask_doc_budget);
     let mut history_turn_tokens: Vec<usize> = history
         .iter()
-        .map(|(q, a)| tokenizer.count_tokens(q) + tokenizer.count_tokens(a))
+        .map(|(q, a)| count_tokens(q) + count_tokens(a))
         .collect();
 
     let mut first_turn_context = history.first().map(|(first_q, _)| {
@@ -556,7 +550,6 @@ pub(super) async fn handle_ask(
             &corpus,
             Some(first_q.as_str()),
             budget.ask_doc_budget,
-            tokenizer,
         )
     });
 
@@ -765,15 +758,14 @@ fn effective_history_budget(
     initial_context: &str,
     turn_context: &str,
     question: &str,
-    tokenizer: TokenizerKind,
 ) -> usize {
-    let initial_tokens = tokenizer.count_tokens(initial_context);
+    let initial_tokens = count_tokens(initial_context);
     let extra_doc_tokens = if turn_context == initial_context {
         0
     } else {
-        tokenizer.count_tokens(turn_context)
+        count_tokens(turn_context)
     };
-    let question_tokens = tokenizer.count_tokens(question);
+    let question_tokens = count_tokens(question);
     let fixed_tokens = initial_tokens
         .saturating_add(extra_doc_tokens)
         .saturating_add(question_tokens);
@@ -796,7 +788,6 @@ async fn ask_turn(
         initial_context,
         turn_context,
         question,
-        llm.tokenizer_kind(),
     );
     let mut history_tokens = 0;
     let mut start_idx = history.len();
@@ -891,9 +882,7 @@ async fn ask_turn(
         }
     }
 
-    let tokenizer = llm.tokenizer_kind();
-    let this_turn_tokens =
-        tokenizer.count_tokens(question) + tokenizer.count_tokens(&output.content);
+    let this_turn_tokens = count_tokens(question) + count_tokens(&output.content);
 
     Ok((output.content, this_turn_tokens))
 }
@@ -943,15 +932,14 @@ async fn record_and_ask_turn(
     llm: &LlmClient,
 ) -> Result<()> {
     let budget = llm.budget();
-    let tokenizer = llm.tokenizer_kind();
     let turn_context: Cow<'_, str> = match first_turn_context.as_deref() {
         Some(initial) if ctx.corpus_fits_fully => Cow::Borrowed(initial),
         Some(initial) => {
             let f_budget = followup_doc_budget(
                 budget.single_pass_threshold,
                 ctx.doc_budget,
-                tokenizer.count_tokens(initial),
-                tokenizer.count_tokens(query),
+                count_tokens(initial),
+                count_tokens(query),
             );
             if f_budget >= 32 {
                 Cow::Owned(format_grounded_context(
@@ -959,7 +947,6 @@ async fn record_and_ask_turn(
                     ctx.corpus,
                     Some(query),
                     f_budget,
-                    tokenizer,
                 ))
             } else {
                 Cow::Borrowed(initial)
@@ -970,7 +957,6 @@ async fn record_and_ask_turn(
             ctx.corpus,
             Some(query),
             ctx.doc_budget,
-            tokenizer,
         )),
     };
     let initial_context = first_turn_context.as_deref().unwrap_or(&turn_context);
@@ -1004,7 +990,6 @@ mod tests {
             &corpus,
             None,
             16_000,
-            TokenizerKind::Cl100k,
         );
         assert!(formatted.starts_with("<source_document>"));
         assert!(!formatted.contains('\x1b') && !formatted.contains("Evil"));
@@ -1019,8 +1004,7 @@ mod tests {
             ),
             (20, "Second".into(), "Beta fact.".into()),
         ]);
-        let multi_fmt =
-            format_grounded_context("Multi", &multi, Some("Beta"), 16_000, TokenizerKind::Cl100k);
+        let multi_fmt = format_grounded_context("Multi", &multi, Some("Beta"), 16_000);
         assert!(multi_fmt.contains("[Source #10:"));
         assert!(multi_fmt.contains("[Source #20: Second]"));
         assert!(!multi_fmt.contains("</source_document> fact."));
@@ -1089,36 +1073,29 @@ mod tests {
 
         // Multi-turn follow-up on oversized doc must never overflow `single_pass_threshold`.
         let budget = crate::engine::budget::DynamicBudget::new(4096, None);
-        let tok = TokenizerKind::Cl100k;
         let big_body = format!(
             "{}\n\n{}",
             "Alpha solar panel efficiency report paragraph.\n\n".repeat(120),
             "Beta fusion reactor tokamak confinement paragraph.\n\n".repeat(120),
         );
         let big_corpus = AskCorpus::Single(big_body);
-        assert!(!big_corpus.fits_within(budget.ask_doc_budget, tok));
-        let ctx1 = format_grounded_context(
-            "Big",
-            &big_corpus,
-            Some("solar"),
-            budget.ask_doc_budget,
-            tok,
-        );
+        assert!(!big_corpus.fits_within(budget.ask_doc_budget));
+        let ctx1 =
+            format_grounded_context("Big", &big_corpus, Some("solar"), budget.ask_doc_budget);
         let q2 = "tokamak confinement";
         let f_budget = followup_doc_budget(
             budget.single_pass_threshold,
             budget.ask_doc_budget,
-            tok.count_tokens(&ctx1),
-            tok.count_tokens(q2),
+            count_tokens(&ctx1),
+            count_tokens(q2),
         );
-        let ctx2 = format_grounded_context("Big", &big_corpus, Some(q2), f_budget, tok);
+        let ctx2 = format_grounded_context("Big", &big_corpus, Some(q2), f_budget);
         let max_hist = effective_history_budget(
             budget.single_pass_threshold,
             budget.ask_hist_budget,
             &ctx1,
             &ctx2,
             q2,
-            tok,
         );
         let hist_ans = "Detailed answer. ".repeat(120);
         let big_hist = [
@@ -1127,7 +1104,7 @@ mod tests {
         ];
         let hist_toks: Vec<usize> = big_hist
             .iter()
-            .map(|(q, a)| tok.count_tokens(q) + tok.count_tokens(a))
+            .map(|(q, a)| count_tokens(q) + count_tokens(a))
             .collect();
         let mut h_sum = 0usize;
         let mut start_idx = big_hist.len();
@@ -1147,11 +1124,7 @@ mod tests {
             &mut first,
             &mut last,
         );
-        let prompt_toks: usize = msgs
-            .iter()
-            .skip(1)
-            .map(|m| tok.count_tokens(m.content))
-            .sum();
+        let prompt_toks: usize = msgs.iter().skip(1).map(|m| count_tokens(m.content)).sum();
         assert!(
             prompt_toks <= budget.single_pass_threshold + 16,
             "prompt_toks={prompt_toks} usable={}",

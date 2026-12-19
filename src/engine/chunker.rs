@@ -21,62 +21,32 @@ fn estimate_tokens(text: &str) -> usize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TokenizerKind {
-    #[default]
-    Cl100k,
-    Llama3,
-    Gemma,
+const TOKEN_ESTIMATE_SCALE: usize = 118;
+
+#[inline]
+pub fn count_tokens(text: &str) -> usize {
+    estimate_tokens(text)
+        .saturating_mul(TOKEN_ESTIMATE_SCALE)
+        .div_ceil(100)
 }
 
-impl TokenizerKind {
-    pub fn detect_from_model(model: &str) -> Self {
-        let lower = model.to_ascii_lowercase();
-        if lower.contains("gemma") {
-            Self::Gemma
-        } else if lower.contains("llama") {
-            Self::Llama3
-        } else {
-            Self::Cl100k
-        }
-    }
-
-    const fn scale(self) -> usize {
-        match self {
-            Self::Cl100k => 100,
-            Self::Llama3 => 112,
-            Self::Gemma => 118,
-        }
-    }
-
-    pub fn count_tokens(&self, text: &str) -> usize {
-        let base = estimate_tokens(text);
-        let s = self.scale();
-        if s == 100 {
-            base
-        } else {
-            base.saturating_mul(s).div_ceil(100)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn fits_within(self, text: &str, max_tokens: usize) -> bool {
-        text.len().saturating_mul(3) <= max_tokens || self.count_tokens(text) <= max_tokens
-    }
+#[inline]
+pub(crate) fn fits_within(text: &str, max_tokens: usize) -> bool {
+    text.len().saturating_mul(3) <= max_tokens || count_tokens(text) <= max_tokens
 }
 
 pub(crate) struct TextChunker;
 
 impl TextChunker {
-    /// Truncates `text` to at most `max_tokens` under `kind`, splitting mid-word only if the first word exceeds it.
-    pub(crate) fn truncate_to_budget(text: &str, max_tokens: usize, kind: TokenizerKind) -> &str {
+    /// Truncates `text` to at most `max_tokens`, splitting mid-word only if the first word exceeds it.
+    pub(crate) fn truncate_to_budget(text: &str, max_tokens: usize) -> &str {
         if max_tokens == 0 {
             return "";
         }
-        if kind.fits_within(text, max_tokens) {
+        if fits_within(text, max_tokens) {
             return text;
         }
-        let base_budget = max_tokens.saturating_mul(100) / kind.scale();
+        let base_budget = max_tokens.saturating_mul(100) / TOKEN_ESTIMATE_SCALE;
         let max_words = base_budget.saturating_mul(3) / 4;
         if max_words == 0 {
             return "";
@@ -96,7 +66,7 @@ impl TextChunker {
             end = text.floor_char_boundary(max_bytes);
         }
         end = text[..end].trim_end().len();
-        while end > 0 && kind.count_tokens(&text[..end]) > max_tokens {
+        while end > 0 && count_tokens(&text[..end]) > max_tokens {
             end = match text[..end].rfind(char::is_whitespace) {
                 Some(w) => text[..w].trim_end().len(),
                 None => text.floor_char_boundary(end - 1),
@@ -105,14 +75,13 @@ impl TextChunker {
         text[..end].trim_end()
     }
 
-    pub(crate) fn chunk_by_tokens_with_counts_and_kind<'a>(
+    pub(crate) fn chunk_by_tokens_with_counts<'a>(
         text: &'a str,
         max_tokens: usize,
         overlap_tokens: usize,
-        kind: TokenizerKind,
     ) -> Vec<(Cow<'a, str>, usize)> {
-        if kind.fits_within(text, max_tokens) {
-            return vec![(Cow::Borrowed(text), kind.count_tokens(text))];
+        if fits_within(text, max_tokens) {
+            return vec![(Cow::Borrowed(text), count_tokens(text))];
         }
         let mut raw_paragraphs: Vec<(&'a str, usize)> = Vec::new();
         let mut total_count = 0usize;
@@ -120,7 +89,7 @@ impl TextChunker {
         for p in text.split("\n\n") {
             let trimmed = p.trim();
             if !trimmed.is_empty() {
-                let count = kind.count_tokens(trimmed);
+                let count = count_tokens(trimmed);
                 total_count = total_count.saturating_add(count);
                 raw_paragraphs.push((trimmed, count));
             }
@@ -146,11 +115,11 @@ impl TextChunker {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let lcount = kind.count_tokens(trimmed);
+                    let lcount = count_tokens(trimmed);
                     if lcount <= max_tokens {
                         segments.push((trimmed, lcount));
                     } else {
-                        Self::decompose_line(trimmed, max_tokens, kind, &mut segments);
+                        Self::decompose_line(trimmed, max_tokens, &mut segments);
                     }
                 }
             }
@@ -194,17 +163,16 @@ impl TextChunker {
     pub(crate) fn decompose_line<'a>(
         mut remaining: &'a str,
         max_limit: usize,
-        kind: TokenizerKind,
         out: &mut Vec<(&'a str, usize)>,
     ) {
         while !remaining.is_empty() {
-            let r_count = kind.count_tokens(remaining);
+            let r_count = count_tokens(remaining);
             if r_count <= max_limit {
                 out.push((remaining, r_count));
                 break;
             }
 
-            let window = Self::truncate_to_budget(remaining, max_limit, kind);
+            let window = Self::truncate_to_budget(remaining, max_limit);
             let split_at = if window.is_empty() {
                 remaining
                     .chars()
@@ -227,7 +195,7 @@ impl TextChunker {
             let (head, tail) = remaining.split_at(split_at);
             let head_trimmed = head.trim();
             if !head_trimmed.is_empty() {
-                out.push((head_trimmed, kind.count_tokens(head_trimmed)));
+                out.push((head_trimmed, count_tokens(head_trimmed)));
             }
             remaining = tail.trim_start();
         }
@@ -248,57 +216,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tokenizer_kind_detection_cjk_and_truncation() {
-        assert_eq!(
-            TokenizerKind::detect_from_model("google/gemma-4-27b-it"),
-            TokenizerKind::Gemma
-        );
-        assert_eq!(
-            TokenizerKind::detect_from_model("meta-llama/Llama-3.1-8B"),
-            TokenizerKind::Llama3
-        );
-        assert_eq!(
-            TokenizerKind::detect_from_model("demo1"),
-            TokenizerKind::Cl100k
-        );
-
+    fn test_conservative_token_estimation_cjk_and_truncation() {
         let sample =
             "This is a sample document for token estimation across distinct architectures.";
-        let cl = TokenizerKind::Cl100k.count_tokens(sample);
-        assert!((6..=20).contains(&cl));
-        assert!(TokenizerKind::Gemma.count_tokens(sample) >= cl);
-        assert!(TokenizerKind::Llama3.count_tokens(sample) >= cl);
+        let base = estimate_tokens(sample);
+        let est = count_tokens(sample);
+        assert!((6..=25).contains(&est));
+        assert!(est >= base);
 
         // CJK spaced text must reflect byte density instead of just word count
         let cjk = "你好世界测试 ".repeat(20);
-        assert!(TokenizerKind::Cl100k.count_tokens(&cjk) >= 100);
+        assert!(count_tokens(&cjk) >= 100);
 
         let unbroken = "A".repeat(1000);
-        assert!(
-            TokenizerKind::Gemma.count_tokens(TextChunker::truncate_to_budget(
-                &unbroken,
-                20,
-                TokenizerKind::Gemma
-            )) <= 20
-        );
+        assert!(count_tokens(TextChunker::truncate_to_budget(&unbroken, 20)) <= 20);
 
         let ws_gap = format!("word1{}word2", " ".repeat(5_000));
-        assert!(
-            TokenizerKind::Cl100k.count_tokens(TextChunker::truncate_to_budget(
-                &ws_gap,
-                2,
-                TokenizerKind::Cl100k
-            )) <= 2
-        );
+        assert!(count_tokens(TextChunker::truncate_to_budget(&ws_gap, 2)) <= 2);
     }
 
     #[test]
     fn test_chunk_splitting_modes_and_unbroken_text() {
-        let under = TextChunker::chunk_by_tokens_with_counts_and_kind(
+        let under = TextChunker::chunk_by_tokens_with_counts(
             "First paragraph.\n\nSecond paragraph.",
             100,
             10,
-            TokenizerKind::Cl100k,
         );
         assert_eq!(under.len(), 1);
         assert!(matches!(under[0].0, Cow::Borrowed(_)));
@@ -306,33 +248,19 @@ mod tests {
         let p1 = "Paragraph one repeated words here. ".repeat(20);
         let p2 = "Paragraph two repeated words here. ".repeat(20);
         let two_para = format!("{}\n\n{}", p1.trim(), p2.trim());
-        let split = TextChunker::chunk_by_tokens_with_counts_and_kind(
-            &two_para,
-            120,
-            20,
-            TokenizerKind::Cl100k,
-        );
+        let split = TextChunker::chunk_by_tokens_with_counts(&two_para, 120, 20);
         assert_eq!(split.len(), 2);
         for (c, cnt) in &split {
-            assert_eq!(*cnt, TokenizerKind::Cl100k.count_tokens(c));
+            assert_eq!(*cnt, count_tokens(c));
         }
 
         let monolithic =
             "Detailed system architecture analysis sentence without blank lines. ".repeat(40);
-        let mono_chunks = TextChunker::chunk_by_tokens_with_counts_and_kind(
-            &monolithic,
-            100,
-            15,
-            TokenizerKind::Cl100k,
-        );
+        let mono_chunks = TextChunker::chunk_by_tokens_with_counts(&monolithic, 100, 15);
         assert!(mono_chunks.len() >= 4);
         assert!(mono_chunks.iter().all(|(_, c)| *c <= 125));
 
         let giant = "A".repeat(1000);
-        assert!(
-            TextChunker::chunk_by_tokens_with_counts_and_kind(&giant, 50, 5, TokenizerKind::Cl100k)
-                .len()
-                >= 2
-        );
+        assert!(TextChunker::chunk_by_tokens_with_counts(&giant, 50, 5).len() >= 2);
     }
 }

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::chunker::{TextChunker, TokenizerKind};
+use crate::chunker::{TextChunker, count_tokens, fits_within};
 use crate::system::text_util::is_stop_word;
 
 const BM25_K1: f64 = 1.2;
@@ -65,19 +65,16 @@ fn fit_assembled_to_budget<'a>(
     token_estimate: impl Fn(usize) -> usize,
     assemble: impl Fn(&[bool]) -> String,
     max_tokens: usize,
-    tok_kind: TokenizerKind,
 ) -> Cow<'a, str> {
     let mut out = assemble(selected);
     let mut selected_count = selected.iter().filter(|&&s| s).count();
     loop {
-        let cur_tokens = tok_kind.count_tokens(&out);
+        let cur_tokens = count_tokens(&out);
         if cur_tokens <= max_tokens {
             return Cow::Owned(out);
         }
         if selected_count <= 1 || evictable.is_empty() {
-            return Cow::Owned(
-                TextChunker::truncate_to_budget(&out, max_tokens, tok_kind).to_string(),
-            );
+            return Cow::Owned(TextChunker::truncate_to_budget(&out, max_tokens).to_string());
         }
         let target_shed = cur_tokens.saturating_sub(max_tokens);
         let mut shed = 0usize;
@@ -157,35 +154,26 @@ pub(crate) fn select_relevant_context_bm25<'a>(
     content: &'a str,
     question: Option<&str>,
     max_tokens: usize,
-    tokenizer_kind: TokenizerKind,
 ) -> Cow<'a, str> {
     if max_tokens == 0 {
         return Cow::Borrowed("");
     }
-    if tokenizer_kind.fits_within(content, max_tokens) {
+    if fits_within(content, max_tokens) {
         return Cow::Borrowed(content);
     }
 
     let Some(term_index) = question.and_then(build_query_terms) else {
-        return compress_document_stratified(content, max_tokens, tokenizer_kind);
+        return compress_document_stratified(content, max_tokens);
     };
 
     let max_chunk_cap = (max_tokens / 2).clamp(16, 2000);
     let chunk_size = (max_tokens / 8).clamp(64, 2000).min(max_chunk_cap);
     let chunk_overlap = (chunk_size / 12).clamp(8, 150).min(chunk_size / 3);
-    let chunks_with_counts = TextChunker::chunk_by_tokens_with_counts_and_kind(
-        content,
-        chunk_size,
-        chunk_overlap,
-        tokenizer_kind,
-    );
+    let chunks_with_counts =
+        TextChunker::chunk_by_tokens_with_counts(content, chunk_size, chunk_overlap);
     let total_tokens: usize = chunks_with_counts.iter().map(|(_, t)| *t).sum();
     if chunks_with_counts.len() <= 1 || total_tokens <= max_tokens {
-        return Cow::Borrowed(TextChunker::truncate_to_budget(
-            content,
-            max_tokens,
-            tokenizer_kind,
-        ));
+        return Cow::Borrowed(TextChunker::truncate_to_budget(content, max_tokens));
     }
 
     let n_docs = chunks_with_counts.len();
@@ -203,7 +191,7 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let sep_tokens = tokenizer_kind.count_tokens("...");
+    let sep_tokens = count_tokens("...");
     let mut selected_indices = Vec::new();
     let mut selected = vec![false; n_docs];
     let mut token_sum = 0usize;
@@ -224,12 +212,8 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         && let Some(&(best_idx, _, _)) = scored.first()
     {
         return Cow::Owned(
-            TextChunker::truncate_to_budget(
-                chunks_with_counts[best_idx].0.as_ref(),
-                max_tokens,
-                tokenizer_kind,
-            )
-            .to_string(),
+            TextChunker::truncate_to_budget(chunks_with_counts[best_idx].0.as_ref(), max_tokens)
+                .to_string(),
         );
     }
 
@@ -251,7 +235,6 @@ pub(crate) fn select_relevant_context_bm25<'a>(
             out
         },
         max_tokens,
-        tokenizer_kind,
     )
 }
 
@@ -260,7 +243,6 @@ pub(crate) fn select_multi_source_context_bm25(
     sources: &[(i64, String, String)],
     question: Option<&str>,
     max_tokens: usize,
-    tokenizer_kind: TokenizerKind,
 ) -> String {
     use std::fmt::Write as _;
 
@@ -272,16 +254,13 @@ pub(crate) fn select_multi_source_context_bm25(
         .iter()
         .map(|(id, title, _)| format!("[Source #{id}: {title}]"))
         .collect();
-    let header_tokens: Vec<usize> = headers
-        .iter()
-        .map(|h| tokenizer_kind.count_tokens(h) + 2)
-        .collect();
+    let header_tokens: Vec<usize> = headers.iter().map(|h| count_tokens(h) + 2).collect();
 
     // Fast path: emit all sources intact when total fits comfortably within budget.
     let raw_total: usize = sources
         .iter()
         .enumerate()
-        .map(|(i, (_, _, content))| header_tokens[i] + tokenizer_kind.count_tokens(content) + 2)
+        .map(|(i, (_, _, content))| header_tokens[i] + count_tokens(content) + 2)
         .sum();
     if raw_total <= max_tokens {
         let mut full = String::new();
@@ -291,7 +270,7 @@ pub(crate) fn select_multi_source_context_bm25(
             }
             let _ = write!(full, "{}\n{}", headers[i], content.trim());
         }
-        if tokenizer_kind.fits_within(&full, max_tokens) {
+        if fits_within(&full, max_tokens) {
             return full;
         }
     }
@@ -303,12 +282,7 @@ pub(crate) fn select_multi_source_context_bm25(
     let mut all_chunks: Vec<(usize, usize, Cow<'_, str>, usize)> = Vec::new();
     let mut total_tokens = 0usize;
     for (src_idx, (_, _, content)) in sources.iter().enumerate() {
-        let pieces = TextChunker::chunk_by_tokens_with_counts_and_kind(
-            content,
-            chunk_size,
-            chunk_overlap,
-            tokenizer_kind,
-        );
+        let pieces = TextChunker::chunk_by_tokens_with_counts(content, chunk_size, chunk_overlap);
         for (local_idx, (chunk, tok_cnt)) in pieces.into_iter().enumerate() {
             total_tokens = total_tokens.saturating_add(tok_cnt);
             all_chunks.push((src_idx, local_idx, chunk, tok_cnt));
@@ -369,7 +343,7 @@ pub(crate) fn select_multi_source_context_bm25(
         }
     }
 
-    let sep_tokens = tokenizer_kind.count_tokens("...");
+    let sep_tokens = count_tokens("...");
     let mut selected = vec![false; n_docs];
     let mut src_selected = vec![false; sources.len()];
     let mut selected_order = Vec::with_capacity(n_docs);
@@ -402,7 +376,7 @@ pub(crate) fn select_multi_source_context_bm25(
     {
         let src_idx = all_chunks[best_idx].0;
         let single = format!("{}\n{}", headers[src_idx], all_chunks[best_idx].2.as_ref());
-        return TextChunker::truncate_to_budget(&single, max_tokens, tokenizer_kind).to_owned();
+        return TextChunker::truncate_to_budget(&single, max_tokens).to_owned();
     }
 
     fit_assembled_to_budget(
@@ -431,7 +405,6 @@ pub(crate) fn select_multi_source_context_bm25(
             out
         },
         max_tokens,
-        tokenizer_kind,
     )
     .into_owned()
 }
@@ -469,7 +442,6 @@ fn parse_heading_level(raw_line: &str) -> Option<u8> {
 fn push_body_segment<'a>(
     block: &'a str,
     max_seg_tokens: usize,
-    tok_kind: TokenizerKind,
     after_heading: &mut bool,
     segments: &mut Vec<Segment<'a>>,
 ) {
@@ -477,7 +449,7 @@ fn push_body_segment<'a>(
     if text.is_empty() {
         return;
     }
-    let tokens = tok_kind.count_tokens(text);
+    let tokens = count_tokens(text);
     if tokens <= max_seg_tokens {
         segments.push(Segment {
             text,
@@ -490,7 +462,7 @@ fn push_body_segment<'a>(
     }
 
     let mut split_chunks = Vec::new();
-    TextChunker::decompose_line(text, max_seg_tokens, tok_kind, &mut split_chunks);
+    TextChunker::decompose_line(text, max_seg_tokens, &mut split_chunks);
     for (i, (piece, piece_tokens)) in split_chunks.into_iter().enumerate() {
         segments.push(Segment {
             text: piece,
@@ -502,11 +474,7 @@ fn push_body_segment<'a>(
     *after_heading = false;
 }
 
-fn parse_document_segments<'a>(
-    content: &'a str,
-    max_seg_tokens: usize,
-    tok_kind: TokenizerKind,
-) -> Vec<Segment<'a>> {
+fn parse_document_segments<'a>(content: &'a str, max_seg_tokens: usize) -> Vec<Segment<'a>> {
     let mut segments = Vec::new();
     let mut body: Option<(usize, usize, usize)> = None;
     let mut fence: Option<(u8, usize)> = None;
@@ -517,7 +485,7 @@ fn parse_document_segments<'a>(
                       after_h: &mut bool,
                       segs: &mut Vec<Segment<'a>>| {
         if let Some((s, e, _)) = body.take() {
-            push_body_segment(&content[s..e], max_seg_tokens, tok_kind, after_h, segs);
+            push_body_segment(&content[s..e], max_seg_tokens, after_h, segs);
         }
     };
 
@@ -546,7 +514,7 @@ fn parse_document_segments<'a>(
             flush_body(&mut body, &mut after_heading, &mut segments);
             segments.push(Segment {
                 text: trimmed,
-                tokens: tok_kind.count_tokens(trimmed),
+                tokens: count_tokens(trimmed),
                 heading_level: Some(level),
                 after_heading: false,
             });
@@ -556,7 +524,7 @@ fn parse_document_segments<'a>(
 
         let cs = line_start + (line.len() - line.trim_start().len());
         let ce = line_start + line.trim_end().len();
-        let lt = tok_kind.count_tokens(trimmed);
+        let lt = count_tokens(trimmed);
         if body.is_some_and(|(_, _, bt)| bt.saturating_add(lt) > max_seg_tokens) {
             flush_body(&mut body, &mut after_heading, &mut segments);
         }
@@ -700,27 +668,24 @@ fn assemble_segments(segments: &[Segment<'_>], selected: &[bool]) -> String {
 pub(crate) fn compress_document_stratified<'a>(
     content: &'a str,
     max_tokens: usize,
-    tok_kind: TokenizerKind,
 ) -> Cow<'a, str> {
     if max_tokens == 0 {
         return Cow::Borrowed("");
     }
-    if tok_kind.fits_within(content, max_tokens) {
+    if fits_within(content, max_tokens) {
         return Cow::Borrowed(content);
     }
 
-    let segments = parse_document_segments(content, (max_tokens / 5).clamp(16, 512), tok_kind);
+    let segments = parse_document_segments(content, (max_tokens / 5).clamp(16, 512));
     if segments.is_empty() {
         return Cow::Borrowed("");
     }
     if segments.len() <= 1 {
-        return Cow::Borrowed(TextChunker::truncate_to_budget(
-            content, max_tokens, tok_kind,
-        ));
+        return Cow::Borrowed(TextChunker::truncate_to_budget(content, max_tokens));
     }
 
     let n = segments.len();
-    let ellipsis_tokens = tok_kind.count_tokens("...");
+    let ellipsis_tokens = count_tokens("...");
     let lead_cap = max_tokens.saturating_mul(25) / 100;
     let tail_cap = max_tokens.saturating_mul(15) / 100;
     let heading_cap = max_tokens.saturating_mul(30) / 100;
@@ -825,9 +790,7 @@ pub(crate) fn compress_document_stratified<'a>(
     }
 
     if !selected.iter().any(|&s| s) {
-        return Cow::Borrowed(TextChunker::truncate_to_budget(
-            content, max_tokens, tok_kind,
-        ));
+        return Cow::Borrowed(TextChunker::truncate_to_budget(content, max_tokens));
     }
 
     let evictable: Vec<usize> = inner_lead_tail
@@ -842,7 +805,6 @@ pub(crate) fn compress_document_stratified<'a>(
         |i| segments[i].tokens,
         |sel| assemble_segments(&segments, sel),
         max_tokens,
-        tok_kind,
     )
 }
 
@@ -859,7 +821,7 @@ mod tests {
         assert_eq!(parse_heading_level("[1] ## Footnote"), None);
 
         let doc = "# Real H1\n\n```py\n# fake comment\n```\n\n    ```bash\n\n## Real H2 After Indented Backticks";
-        let headings: Vec<&str> = parse_document_segments(doc, 256, TokenizerKind::Cl100k)
+        let headings: Vec<&str> = parse_document_segments(doc, 256)
             .into_iter()
             .filter(|s| s.heading_level.is_some())
             .map(|s| s.text)
@@ -892,8 +854,8 @@ mod tests {
         parts.push("In conclusion, distributed database replication met latency targets.".into());
 
         let doc = parts.join("\n\n");
-        let compressed = compress_document_stratified(&doc, 110, TokenizerKind::Cl100k);
-        assert!(TokenizerKind::Cl100k.count_tokens(&compressed) <= 110);
+        let compressed = compress_document_stratified(&doc, 110);
+        assert!(count_tokens(&compressed) <= 110);
         for expected in [
             "# Systems Report",
             "[00:00] ## Architecture",
@@ -916,15 +878,9 @@ mod tests {
         }
         let giant = "A".repeat(2_000);
 
-        for tok in [TokenizerKind::Cl100k, TokenizerKind::Gemma] {
-            for budget in [0usize, 1, 5, 25, 100] {
-                assert!(
-                    tok.count_tokens(&compress_document_stratified(&doc, budget, tok)) <= budget
-                );
-                assert!(
-                    tok.count_tokens(&compress_document_stratified(&giant, budget, tok)) <= budget
-                );
-            }
+        for budget in [0usize, 1, 5, 25, 100] {
+            assert!(count_tokens(&compress_document_stratified(&doc, budget)) <= budget);
+            assert!(count_tokens(&compress_document_stratified(&giant, budget)) <= budget);
         }
     }
 
@@ -937,23 +893,20 @@ mod tests {
             "Photosynthesis converts solar light into sugars.".repeat(20),
         );
 
-        for kind in [TokenizerKind::Cl100k, TokenizerKind::Llama3] {
-            let selected =
-                select_relevant_context_bm25(&combined, Some("quantum cryptography"), 300, kind);
-            assert!(selected.contains("quantum cryptography"));
-            assert!(kind.count_tokens(&selected) <= 300);
+        let selected = select_relevant_context_bm25(&combined, Some("quantum cryptography"), 300);
+        assert!(selected.contains("quantum cryptography"));
+        assert!(count_tokens(&selected) <= 300);
 
-            let hyphen = select_relevant_context_bm25(&combined, Some("work-stealing"), 300, kind);
-            assert!(hyphen.contains("Work-stealing"));
+        let hyphen = select_relevant_context_bm25(&combined, Some("work-stealing"), 300);
+        assert!(hyphen.contains("Work-stealing"));
 
-            let cafe = select_relevant_context_bm25(&combined, Some("Café"), 200, kind);
-            assert!(cafe.contains("café history"));
-            let punct = select_relevant_context_bm25(&combined, Some("!!!"), 120, kind);
-            assert!(kind.count_tokens(&punct) <= 120);
-        }
+        let cafe = select_relevant_context_bm25(&combined, Some("Café"), 200);
+        assert!(cafe.contains("café history"));
+        let punct = select_relevant_context_bm25(&combined, Some("!!!"), 120);
+        assert!(count_tokens(&punct) <= 120);
 
-        let no_q = select_relevant_context_bm25(&combined, None, 100, TokenizerKind::Cl100k);
-        assert!(TokenizerKind::Cl100k.count_tokens(&no_q) <= 100);
+        let no_q = select_relevant_context_bm25(&combined, None, 100);
+        assert!(count_tokens(&no_q) <= 100);
     }
 
     #[test]
@@ -980,13 +933,9 @@ mod tests {
             ),
         ];
 
-        let out = select_multi_source_context_bm25(
-            &sources,
-            Some("self-referential cancellation"),
-            260,
-            TokenizerKind::Cl100k,
-        );
-        assert!(TokenizerKind::Cl100k.count_tokens(&out) <= 260);
+        let out =
+            select_multi_source_context_bm25(&sources, Some("self-referential cancellation"), 260);
+        assert!(count_tokens(&out) <= 260);
         assert!(out.contains("[Source #12: Async Pinning Notes]"));
         assert!(out.contains("[Source #18: Tokio Cancellation]"));
         assert!(out.contains("self-referential"));
