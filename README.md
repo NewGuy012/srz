@@ -18,16 +18,6 @@
 
 A fast, local-first Rust CLI that summarizes webpages, YouTube videos, documents, books, news feeds, and piped text—and lets you ask grounded follow-up questions—using any OpenAI-compatible LLM server.
 
-<p align="center">
-  <img src="assets/usage-cli.png" alt="Summarizing a PDF and asking a follow-up question with srz" width="760">
-</p>
-
-<p align="center">
-  <img src="assets/usage-browse.png" alt="Interactive srz browse terminal dashboard" width="760">
-</p>
-
-## ✨ Highlights
-
 ```mermaid
 %%{init: {"flowchart": {"htmlLabels": true, "minNodeWidth": 210, "minNodeHeight": 54, "wrappingWidth": 400}}}%%
 flowchart LR
@@ -60,12 +50,22 @@ flowchart LR
     C --> H4
 ```
 
+## ✨ Highlights
+
 - 🔒 **Local & private**: Runs on your device with zero telemetry and no required API keys.
 - 🌐 **Many sources**: Handles webpages, YouTube transcripts, PDF, EPUB, `.docx`, `.pptx`, HTML/Markdown/JSON/text files, books, RSS/Atom/OPML feeds, and `stdin`.
 - 💬 **Grounded Q&A**: Chat over a document, URL, topic bundle, or up to 10 tagged saved summaries with `[#ID]` citations.
 - 🎯 **Flexible output**: Built-in styles (`concise`, `bullets`, `detailed`), custom `[styles.*]` presets, `--focus`, and `--lang`.
 - ⚡ **Automatic context sizing**: Probes the server's `n_ctx` and trims long inputs to key sections so requests fit in memory.
 - 🖥️ **Searchable library**: Browse, filter (`f`), search, read, and export past summaries to Markdown or JSON.
+
+<p align="center">
+  <img src="assets/usage-cli.png" alt="Summarizing a PDF and asking a follow-up question with srz" width="760">
+</p>
+
+<p align="center">
+  <img src="assets/usage-browse.png" alt="Interactive srz browse terminal dashboard" width="760">
+</p>
 
 ## 📦 Install
 
