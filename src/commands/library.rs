@@ -76,8 +76,9 @@ pub(super) fn handle_show(db: &Database, id: i64, args: &Cli, cache: &Cache) -> 
     let item = db
         .get_library_item_by_id(id)?
         .with_context(|| format!("Library entry #{id} not found"))?;
+    let model = item.model.clone();
     let outcome = super::summarize::SummaryOutcome::from_library_item(item);
-    super::summarize::present_summary_outcome(outcome, args, cache)
+    super::summarize::present_summary_outcome(outcome, args, cache, &model)
 }
 
 pub(super) fn handle_stats(db: &Database, as_json: bool) -> Result<()> {

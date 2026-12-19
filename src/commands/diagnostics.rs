@@ -35,8 +35,14 @@ pub(super) async fn handle_models(args: &Cli, as_json: bool) -> Result<()> {
                 models.len()
             ));
             for m in &models {
-                let active_badge = if m.matches_model_id(&args.model) {
+                let badge = if args
+                    .model
+                    .as_deref()
+                    .is_some_and(|target| m.matches_model_id(target))
+                {
                     " [ACTIVE]"
+                } else if m.is_loaded() {
+                    " [LOADED]"
                 } else {
                     ""
                 };
@@ -45,7 +51,7 @@ pub(super) async fn handle_models(args: &Cli, as_json: bool) -> Result<()> {
                     .as_deref()
                     .map(|o| format!(" ({})", sanitize_title(o)))
                     .unwrap_or_default();
-                println!("  • {}{}{}", sanitize_title(&m.id), owner, active_badge);
+                println!("  • {}{}{}", sanitize_title(&m.id), owner, badge);
             }
             println!();
             Ok(())
@@ -67,12 +73,13 @@ pub(super) async fn handle_doctor(
     let mut endpoint_ok = false;
     let mut latency_ms = None;
     let mut model_found = false;
+    let mut resolved_model: Option<String> = None;
     let mut available_models = Vec::new();
     let mut endpoint_err = None;
     let mut server_caps = None;
 
     match LlmClient::from_cli(args) {
-        Ok(llm) => {
+        Ok(mut llm) => {
             let start = std::time::Instant::now();
             match llm.list_models().await {
                 Ok(models) => {
@@ -80,9 +87,25 @@ pub(super) async fn handle_doctor(
                     latency_ms =
                         Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
                     available_models = models.iter().map(|m| m.id.clone()).collect();
-                    model_found = models.iter().any(|m| m.matches_model_id(&args.model));
+                    match args.model.as_deref() {
+                        Some(target) => {
+                            model_found = models.iter().any(|m| m.matches_model_id(target));
+                            if model_found {
+                                resolved_model = Some(target.to_string());
+                            }
+                        }
+                        None => {
+                            if let crate::engine::budget::ModelSelection::Selected(m) =
+                                crate::engine::budget::select_auto_model(&models)
+                            {
+                                model_found = true;
+                                resolved_model = Some(m.id.clone());
+                                llm.set_model(m.id.clone());
+                            }
+                        }
+                    }
                     let caps = llm.probe_server_capabilities().await;
-                    if cache.dir().is_dir() {
+                    if cache.dir().is_dir() && !caps.model_id.is_empty() {
                         cache.set_server_capabilities(&caps);
                     }
                     server_caps = Some(caps);
@@ -110,6 +133,7 @@ pub(super) async fn handle_doctor(
                 "reachable": endpoint_ok,
                 "latency_ms": latency_ms,
                 "configured_model": args.model,
+                "resolved_model": resolved_model,
                 "model_available": model_found,
                 "available_models": available_models,
                 "capabilities": server_caps,
@@ -155,7 +179,6 @@ pub(super) async fn handle_doctor(
 
     println!("LLM Backend:");
     let safe_base_url = sanitize_terminal_text(&args.base_url);
-    let safe_model = sanitize_title(&args.model);
     if endpoint_ok {
         let latency = latency_ms.unwrap_or(0);
         let backend_info = if let Some(caps) = &server_caps {
@@ -168,24 +191,31 @@ pub(super) async fn handle_doctor(
         };
         println!("  ✓ Reachable: {safe_base_url} ({backend_info})");
 
-        if model_found {
-            println!("  ✓ Model: \"{safe_model}\" loaded and ready");
-        } else {
-            println!("  ! Model: \"{safe_model}\" not detected on backend");
-            if !available_models.is_empty() {
-                let safe_models: Vec<String> = available_models
-                    .iter()
-                    .take(5)
-                    .map(|m| sanitize_title(m))
-                    .collect();
-                let suffix = if available_models.len() > 5 {
-                    format!(" (+{} more)", available_models.len() - 5)
-                } else {
-                    String::new()
-                };
-                println!("    Available: {}{}", safe_models.join(", "), suffix);
-            } else {
-                println!("    No models are currently loaded on this backend.");
+        match (args.model.as_deref(), resolved_model.as_deref()) {
+            (Some(target), Some(_)) => {
+                println!("  ✓ Model: \"{}\" loaded and ready", sanitize_title(target));
+            }
+            (None, Some(resolved)) => {
+                println!(
+                    "  ✓ Model: auto (resolved: \"{}\")",
+                    sanitize_title(resolved)
+                );
+            }
+            (Some(target), None) => {
+                println!(
+                    "  ! Model: \"{}\" not detected on backend",
+                    sanitize_title(target)
+                );
+                print_available_models_preview(&available_models);
+            }
+            (None, None) if available_models.is_empty() => {
+                println!("  ! Model: auto (no models are currently loaded on this backend)");
+            }
+            (None, None) => {
+                println!(
+                    "  ! Model: auto (multiple models available; select interactively on run or set --model)"
+                );
+                print_available_models_preview(&available_models);
             }
         }
 
@@ -256,6 +286,24 @@ pub(super) async fn handle_doctor(
     println!();
 
     Ok(())
+}
+
+fn print_available_models_preview(available_models: &[String]) {
+    if available_models.is_empty() {
+        println!("    No models are currently loaded on this backend.");
+        return;
+    }
+    let safe_models: Vec<String> = available_models
+        .iter()
+        .take(5)
+        .map(|m| sanitize_title(m))
+        .collect();
+    let suffix = if available_models.len() > 5 {
+        format!(" (+{} more)", available_models.len() - 5)
+    } else {
+        String::new()
+    };
+    println!("    Available: {}{}", safe_models.join(", "), suffix);
 }
 
 fn diagnose_database(cache: &Cache) -> (std::path::PathBuf, bool, i64, Option<String>) {

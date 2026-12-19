@@ -57,12 +57,20 @@ struct ModelInfoMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModelStatus {
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ModelInfo {
     pub id: String,
     #[serde(default)]
     pub owned_by: Option<String>,
     #[serde(default)]
     aliases: Vec<String>,
+    #[serde(default)]
+    status: Option<ModelStatus>,
     #[serde(default)]
     meta: Option<ModelInfoMeta>,
     #[serde(default)]
@@ -82,8 +90,35 @@ impl ModelInfo {
             .or(self.max_model_len.filter(|&c| c > 0))
     }
 
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.status
+            .as_ref()
+            .and_then(|s| s.value.as_deref())
+            .is_some_and(|v| v.eq_ignore_ascii_case("loaded"))
+    }
+
     pub(crate) fn matches_model_id(&self, target: &str) -> bool {
         self.id == target || self.aliases.iter().any(|a| a == target)
+    }
+}
+
+pub(crate) enum ModelSelection<'a> {
+    Selected(&'a ModelInfo),
+    Ambiguous(Vec<&'a ModelInfo>),
+    Empty,
+}
+
+/// Selects a model automatically: uniquely `loaded` model first, else sole returned model.
+pub(crate) fn select_auto_model(models: &[ModelInfo]) -> ModelSelection<'_> {
+    if models.is_empty() {
+        return ModelSelection::Empty;
+    }
+    let loaded: Vec<&ModelInfo> = models.iter().filter(|m| m.is_loaded()).collect();
+    match loaded.as_slice() {
+        [single] => ModelSelection::Selected(single),
+        [_, _, ..] => ModelSelection::Ambiguous(loaded),
+        [] if models.len() == 1 => ModelSelection::Selected(&models[0]),
+        [] => ModelSelection::Ambiguous(models.iter().collect()),
     }
 }
 
@@ -111,6 +146,33 @@ mod tests {
 
         let minimal: ModelInfo = serde_json::from_str(r#"{"id":"generic"}"#).unwrap();
         assert_eq!(minimal.context_window(), None);
+        assert!(!minimal.is_loaded());
+
+        let loaded: ModelInfo =
+            serde_json::from_str(r#"{"id":"m-loaded","status":{"value":"loaded"}}"#).unwrap();
+        let unloaded: ModelInfo =
+            serde_json::from_str(r#"{"id":"m-unloaded","status":{"value":"unloaded"}}"#).unwrap();
+        let loading: ModelInfo =
+            serde_json::from_str(r#"{"id":"m-loading","status":{"value":"loading"}}"#).unwrap();
+        assert!(loaded.is_loaded() && !unloaded.is_loaded() && !loading.is_loaded());
+
+        assert!(matches!(select_auto_model(&[]), ModelSelection::Empty));
+        assert!(matches!(
+            select_auto_model(std::slice::from_ref(&minimal)),
+            ModelSelection::Selected(m) if m.id == "generic"
+        ));
+        assert!(matches!(
+            select_auto_model(&[unloaded.clone(), loaded.clone(), loading]),
+            ModelSelection::Selected(m) if m.id == "m-loaded"
+        ));
+        assert!(matches!(
+            select_auto_model(&[loaded.clone(), loaded]),
+            ModelSelection::Ambiguous(list) if list.len() == 2
+        ));
+        assert!(matches!(
+            select_auto_model(&[minimal, unloaded]),
+            ModelSelection::Ambiguous(list) if list.len() == 2
+        ));
     }
 
     #[test]

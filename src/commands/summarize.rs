@@ -900,6 +900,7 @@ pub(super) fn present_summary_outcome(
     outcome: SummaryOutcome,
     args: &Cli,
     cache: &Cache,
+    model: &str,
 ) -> Result<()> {
     // Persist before rendering/--output so a failing write or broken pipe never loses an LLM summary.
     if !outcome.cached
@@ -913,7 +914,7 @@ pub(super) fn present_summary_outcome(
             author: outcome.author.as_deref(),
             url: outcome.url.as_deref(),
             style: &prompt_opts.style.name,
-            model: &args.model,
+            model,
             word_count: outcome.word_count,
             prompt_tokens: outcome.prompt_tokens,
             completion_tokens: outcome.completion_tokens,
@@ -1027,7 +1028,7 @@ mod tests {
         let cache = Cache::with_dir(tmp.path().to_path_buf(), true);
         let mut args =
             Cli::try_parse_from(["srz", "--json", "web", "https://example.com"]).unwrap();
-        args.model = "gemma-4".to_string();
+        args.model = Some("gemma-4".to_string());
 
         let outcome = SummaryOutcome {
             target_type: "web".to_string(),
@@ -1048,7 +1049,7 @@ mod tests {
             cache_key: Some("https://example.com".to_string()),
         };
 
-        present_summary_outcome(outcome, &args, &cache).unwrap();
+        present_summary_outcome(outcome, &args, &cache, "gemma-4").unwrap();
 
         let cached = cache
             .get_summary(
@@ -1075,7 +1076,7 @@ mod tests {
             "https://example.org",
         ])
         .unwrap();
-        fail_args.model = "gemma-4".to_string();
+        fail_args.model = Some("gemma-4".to_string());
         let outcome2 = SummaryOutcome {
             target_type: "web".to_string(),
             title: "Persisted On Write Error".to_string(),
@@ -1094,7 +1095,7 @@ mod tests {
             cached: false,
             cache_key: Some("https://example.org".to_string()),
         };
-        assert!(present_summary_outcome(outcome2, &fail_args, &cache).is_err());
+        assert!(present_summary_outcome(outcome2, &fail_args, &cache, "gemma-4").is_err());
         assert_eq!(
             cache
                 .open_database()

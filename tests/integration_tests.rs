@@ -236,7 +236,7 @@ fn test_config_toml_deserialization_and_cli_merge() {
     let mut args = Cli::from_arg_matches(&m).unwrap();
     args.apply_config(&config, Some(&m)).unwrap();
     assert_eq!(args.base_url, "http://cli/v1");
-    assert_eq!(args.model, "deepseek-r1:14b");
+    assert_eq!(args.model.as_deref(), Some("deepseek-r1:14b"));
     assert_eq!(args.style, "detailed");
     assert_eq!(args.lang.as_deref(), Some("English"));
     assert_eq!(args.context_window, Some(65536));

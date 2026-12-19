@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io::{BufRead as _, Read as _};
+use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use ask::{handle_ask, handle_ask_management};
@@ -50,6 +50,80 @@ pub(super) fn print_dim_line(plain: bool, msg: &str) {
 
 pub(super) fn init_llm(args: &Cli) -> Result<crate::llm::LlmClient> {
     crate::llm::LlmClient::from_cli(args).context("Failed to initialize LLM client")
+}
+
+fn format_candidate_models(candidates: &[&crate::engine::budget::ModelInfo]) -> String {
+    const MAX_DISPLAY: usize = 20;
+    let list: Vec<String> = candidates
+        .iter()
+        .take(MAX_DISPLAY)
+        .map(|m| crate::ui::sanitize_title(&m.id))
+        .collect();
+    let suffix = if candidates.len() > MAX_DISPLAY {
+        format!(" (+{} more)", candidates.len() - MAX_DISPLAY)
+    } else {
+        String::new()
+    };
+    format!("{}{suffix}", list.join(", "))
+}
+
+fn pick_model_interactive(
+    candidates: &[&crate::engine::budget::ModelInfo],
+    base_url: &str,
+    args: &Cli,
+) -> Result<String> {
+    let safe_base = crate::ui::sanitize_title(base_url);
+    if args.quiet
+        || args.json
+        || !std::io::stdin().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        anyhow::bail!(
+            "Multiple models are available at '{safe_base}' and none is uniquely loaded: {}. \
+             Pass --model <ID> or set model = \"<ID>\" in config.toml.",
+            format_candidate_models(candidates)
+        );
+    }
+
+    const MAX_DISPLAY: usize = 20;
+    let shown = candidates.len().min(MAX_DISPLAY);
+    eprintln!("Multiple models available at {safe_base}:");
+    for (i, m) in candidates[..shown].iter().enumerate() {
+        let badge = if m.is_loaded() { " [loaded]" } else { "" };
+        eprintln!("  [{}] {}{badge}", i + 1, crate::ui::sanitize_title(&m.id));
+    }
+    if candidates.len() > MAX_DISPLAY {
+        eprintln!(
+            "  (+{} more — pass --model <ID> to select one directly)",
+            candidates.len() - MAX_DISPLAY
+        );
+    }
+    eprint!("\nSelect model [1-{shown}]: ");
+    let _ = std::io::stderr().flush();
+
+    let mut stdin_lock = std::io::stdin().lock();
+    let input = read_line_bounded(&mut stdin_lock, 256)
+        .context("Failed to read model selection from terminal")?;
+    let choice = input
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| (1..=shown).contains(&n))
+        .with_context(|| {
+            format!("Model selection cancelled (expected a number between 1 and {shown})")
+        })?;
+    let selected = candidates[choice - 1].id.clone();
+    eprintln!(
+        "Tip: Set model = \"{}\" in config.toml (or pass --model) to skip this prompt.\n",
+        crate::ui::sanitize_title(&selected)
+    );
+    Ok(selected)
+}
+
+pub(super) async fn resolve_llm_model(llm: &mut crate::llm::LlmClient, args: &Cli) -> Result<()> {
+    let base_url = llm.base_url().to_string();
+    llm.resolve_model(|candidates| pick_model_interactive(candidates, &base_url, args))
+        .await
 }
 
 pub(super) fn read_line_bounded(
@@ -216,7 +290,10 @@ fn handle_config(
         ConfigSubcommand::Show => {
             println!("# Active srz Configuration");
             println!("base_url = {:?}", args.base_url);
-            println!("model = {:?}", args.model);
+            println!(
+                "model = {:?}",
+                args.model.as_deref().unwrap_or("auto (detect from server)")
+            );
             println!("style = {:?}", args.style);
             if let Some(lang) = args.prompt_options().lang {
                 println!("lang = {:?}", lang);
@@ -291,6 +368,7 @@ fn try_cached_summary(
     resolved_news: Option<&ResolvedNewsTarget>,
     args: &Cli,
     cache: &Cache,
+    model: &str,
 ) -> Result<bool> {
     if args.no_cache {
         return Ok(false);
@@ -344,12 +422,8 @@ fn try_cached_summary(
     };
 
     if let Some(probe) = cache_probe
-        && let Some(mut cached) = cache.get_summary(
-            probe.target_type,
-            &probe.id,
-            &args.prompt_options(),
-            &args.model,
-        )
+        && let Some(mut cached) =
+            cache.get_summary(probe.target_type, &probe.id, &args.prompt_options(), model)
     {
         if !probe.tags.is_empty()
             && let Some(db) = open_db_or_warn(cache)
@@ -368,6 +442,7 @@ fn try_cached_summary(
             SummaryOutcome::from_cached(probe.target_type, cached, probe.fallback_url),
             args,
             cache,
+            model,
         )?;
         return Ok(true);
     }
@@ -385,8 +460,9 @@ fn run_browse(args: &Cli, cache: &Cache) -> Result<()> {
             crate::ui::TuiAction::Exit => return Ok(()),
             crate::ui::TuiAction::Ask { id } => {
                 let scraper = crate::scraper::WebScraper::new()?;
-                if let Err(err) = init_llm(args).and_then(|llm| {
+                if let Err(err) = init_llm(args).and_then(|mut llm| {
                     block_on(async {
+                        resolve_llm_model(&mut llm, args).await?;
                         let llm = llm.init_with_capabilities(Some(cache)).await;
                         handle_ask(
                             &AskSource::LibraryId(id),
@@ -422,10 +498,16 @@ async fn execute_async_action(
     cache: &Cache,
 ) -> Result<()> {
     let scraper = crate::scraper::WebScraper::new()?;
-    let llm = init_llm(args)?;
+    let mut llm = init_llm(args)?;
     if args.no_cache {
         Ui::info("Cache bypassed (`--no-cache`). Forcing fresh fetch and generation.");
     }
+    resolve_llm_model(&mut llm, args).await?;
+    if args.model.is_none() && try_cached_summary(action, resolved_news, args, cache, llm.model())?
+    {
+        return Ok(());
+    }
+    let resolved_model = llm.model().to_string();
 
     let (summary_result, action_tags) = match action {
         ResolvedAction::Web { url, tags } => {
@@ -504,7 +586,7 @@ async fn execute_async_action(
 
     let mut outcome = summary_result.map_err(|e| e.context("Summarization failed"))?;
     outcome.tags = action_tags.to_vec();
-    present_summary_outcome(outcome, args, cache)
+    present_summary_outcome(outcome, args, cache, &resolved_model)
 }
 
 pub fn execute(args: Cli, config: Config, config_path: Option<PathBuf>) -> Result<()> {
@@ -583,7 +665,9 @@ pub fn execute(args: Cli, config: Config, config_path: Option<PathBuf>) -> Resul
                 } => Some(ResolvedNewsTarget::resolve(target, *timeframe)?),
                 _ => None,
             };
-            if try_cached_summary(&action, resolved_news.as_ref(), &args, &cache)? {
+            if let Some(model) = args.model.as_deref()
+                && try_cached_summary(&action, resolved_news.as_ref(), &args, &cache, model)?
+            {
                 return Ok(());
             }
             block_on(execute_async_action(
@@ -1195,9 +1279,9 @@ mod tests {
             "--output",
             &out_file.display().to_string(),
         ]);
-        args.model = "gemma-4".into();
+        args.model = Some("gemma-4".into());
         let action = args.resolve_action().unwrap();
-        assert!(try_cached_summary(&action, None, &args, &cache).unwrap());
+        assert!(try_cached_summary(&action, None, &args, &cache, "gemma-4").unwrap());
         let updated = db.get_library_item_by_id(id).unwrap().unwrap();
         assert_eq!(updated.tags, vec!["initial", "rust"]);
 
@@ -1214,9 +1298,11 @@ mod tests {
         ];
         overflow_argv.extend(overflow_tags);
         let mut overflow_args = Cli::parse_from(overflow_argv);
-        overflow_args.model = "gemma-4".into();
+        overflow_args.model = Some("gemma-4".into());
         let overflow_action = overflow_args.resolve_action().unwrap();
-        assert!(try_cached_summary(&overflow_action, None, &overflow_args, &cache).unwrap());
+        assert!(
+            try_cached_summary(&overflow_action, None, &overflow_args, &cache, "gemma-4").unwrap()
+        );
         assert_eq!(
             db.get_library_item_by_id(id).unwrap().unwrap().tags,
             vec!["initial", "rust"]

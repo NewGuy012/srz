@@ -283,13 +283,9 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "http://localhost:9931/v1")]
     pub base_url: String,
 
-    /// Model ID matching your backend (e.g. llama-server or Ollama)
-    #[arg(
-        long,
-        global = true,
-        default_value = "ggml-org/gemma-4-E4B-it-GGUF:Q8_0"
-    )]
-    pub model: String,
+    /// Model ID matching your backend (auto-detected from `/v1/models` when omitted)
+    #[arg(long, global = true)]
+    pub model: Option<String>,
 
     /// OpenAI API key (prefer OPENAI_API_KEY env var or config.toml to avoid shell history exposure)
     #[arg(long, global = true, default_value = "")]
@@ -779,7 +775,9 @@ impl Cli {
 
     pub fn resolve_action(&self) -> Result<ResolvedAction<'_>> {
         validate_non_empty("--base-url", &self.base_url)?;
-        validate_non_empty("--model", &self.model)?;
+        if let Some(ref model) = self.model {
+            validate_non_empty("--model", model)?;
+        }
         if self.resolved_style.is_none() {
             ResolvedStyle::resolve(&self.style, &HashMap::new())?;
         }
@@ -1055,6 +1053,20 @@ impl Cli {
                     }
                 }
             };
+            (opt_env $field:ident, env: $env_key:literal) => {
+                if !was_provided(stringify!($field)) {
+                    if let Some(val) = profile.and_then(|p| p.$field.as_deref()) {
+                        self.$field = Some(val.to_string());
+                    } else if let Some(val) = env_get($env_key)
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                    {
+                        self.$field = Some(val);
+                    } else if let Some(val) = config.settings.$field.as_deref() {
+                        self.$field = Some(val.to_string());
+                    }
+                }
+            };
             ($field:ident) => {
                 if !was_provided(stringify!($field))
                     && let Some(val) = profile
@@ -1076,7 +1088,7 @@ impl Cli {
         }
 
         apply_cfg!(base_url, env: "OPENAI_BASE_URL");
-        apply_cfg!(model, env: "OPENAI_MODEL");
+        apply_cfg!(opt_env model, env: "OPENAI_MODEL");
         apply_cfg!(api_key, env: "OPENAI_API_KEY");
         apply_cfg!(style);
         apply_cfg!(opt lang);
@@ -1090,7 +1102,9 @@ impl Cli {
         apply_cfg!(opt context_window);
 
         self.base_url = validate_non_empty("base_url", &self.base_url)?.to_string();
-        self.model = validate_non_empty("model", &self.model)?.to_string();
+        if let Some(model) = self.model.as_deref() {
+            self.model = Some(validate_non_empty("model", model)?.to_string());
+        }
         if let Some(lang) = self.lang.as_deref() {
             self.lang = Some(validate_inline_option("--lang", lang, MAX_LANG_CHARS)?.to_string());
         }
@@ -1485,18 +1499,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (&*cli.model, &*cli.api_key, &*cli.base_url),
-            ("cli-model", "sk-env-secret", "http://cfg/v1")
+            (cli.model.as_deref(), &*cli.api_key, &*cli.base_url),
+            (Some("cli-model"), "sk-env-secret", "http://cfg/v1")
         );
 
         // Explicit --profile beats ambient env vars (including api_key = ""); unset profile field falls back to env.
         let pcli = apply(&["srz", "book", "Dune", "--profile", "local"], &cfg, true).unwrap();
         assert_eq!(
-            (&*pcli.base_url, &*pcli.model, &*pcli.api_key),
-            ("http://localhost:11434/v1", "local-model", "")
+            (&*pcli.base_url, pcli.model.as_deref(), &*pcli.api_key),
+            ("http://localhost:11434/v1", Some("local-model"), "")
         );
         let cloud = apply(&["srz", "book", "Dune", "--profile", "cloud"], &cfg, false).unwrap();
         assert_eq!(cloud.api_key, "sk-env-secret");
+        assert_eq!(cloud.model.as_deref(), Some("env-model"));
+        let mut bare = Cli::parse_from(["srz", "book", "Dune"]);
+        bare.apply_config_with(&Config::default(), None, |_| None)
+            .unwrap();
+        assert_eq!(bare.model, None);
         let bad_cfg: Config = toml::from_str("[profiles.bad]\nmodel = \"   \"\n").unwrap();
         assert!(
             apply(

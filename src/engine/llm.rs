@@ -182,7 +182,7 @@ impl LlmClient {
     pub fn from_cli(args: &Cli) -> Result<Self> {
         let mut client = Self::new(
             &args.base_url,
-            &args.model,
+            args.model.as_deref().unwrap_or_default(),
             &args.api_key,
             args.effective_max_tokens(),
         )?;
@@ -205,6 +205,37 @@ impl LlmClient {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub(crate) fn set_model(&mut self, model: String) {
+        self.model = model;
+    }
+
+    /// Resolves `self.model` from `/v1/models` when unset, delegating ambiguous choices to `pick_interactively`.
+    pub(crate) async fn resolve_model(
+        &mut self,
+        pick_interactively: impl FnOnce(&[&ModelInfo]) -> Result<String>,
+    ) -> Result<()> {
+        if !self.model.trim().is_empty() {
+            return Ok(());
+        }
+        let models = self.list_models().await?;
+        let selected = match crate::engine::budget::select_auto_model(&models) {
+            crate::engine::budget::ModelSelection::Selected(m) => m.id.clone(),
+            crate::engine::budget::ModelSelection::Ambiguous(candidates) => {
+                pick_interactively(&candidates)?
+            }
+            crate::engine::budget::ModelSelection::Empty => {
+                let safe_base = crate::ui::sanitize_title(&self.base_url);
+                anyhow::bail!(
+                    "No models are currently loaded on LLM backend at '{safe_base}'. Load a model and try again."
+                );
+            }
+        };
+        let clean = selected.trim();
+        anyhow::ensure!(!clean.is_empty(), "Selected model ID must not be empty");
+        self.model = clean.to_string();
+        Ok(())
     }
 
     fn strip_v1(base: &str) -> &str {
@@ -702,6 +733,10 @@ impl LlmClient {
         done_label: &str,
         mode: StreamMode<'_>,
     ) -> Result<LlmOutput> {
+        anyhow::ensure!(
+            !self.model.trim().is_empty(),
+            "No LLM model configured or resolved"
+        );
         let start_time = std::time::Instant::now();
         let pb = if spinner_label.trim().is_empty() {
             crate::ui::ProgressBar::hidden()
@@ -1274,6 +1309,67 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(out.content, "ok");
+            let _ = server.join();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_resolve_model_autodetects_skips_when_explicit_and_guards_empty() {
+        crate::commands::block_on(async {
+            use std::io::{Read, Write};
+            let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+                return Ok(());
+            };
+            let port = listener.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let models_json = r#"{"data":[{"id":"unloaded-m","status":{"value":"unloaded"}},{"id":"active-m","status":{"value":"loaded"}}]}"#;
+                let chat_json = r#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}"#;
+                for (i, body) in [models_json, chat_json].into_iter().enumerate() {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if i == 1 {
+                            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}/v1");
+            let mut explicit = LlmClient::new(&base, "pinned", "", 128).unwrap();
+            explicit
+                .resolve_model(|_| anyhow::bail!("should not prompt"))
+                .await
+                .unwrap();
+            assert_eq!(explicit.model(), "pinned");
+
+            let mut auto = LlmClient::new(&base, "", "", 128).unwrap();
+            assert!(
+                auto.complete_streaming("", "hi", "", "", StreamMode::Buffered)
+                    .await
+                    .is_err()
+            );
+            auto.resolve_model(|_| anyhow::bail!("should not prompt"))
+                .await
+                .unwrap();
+            assert_eq!(auto.model(), "active-m");
+
+            let out = auto
+                .complete_streaming("", "hi", "", "", StreamMode::Buffered)
+                .await
+                .unwrap();
+            assert_eq!(out.content, "done");
+            let raw_req = rx.recv().unwrap();
+            assert!(raw_req.contains(r#""model":"active-m""#), "{raw_req}");
+            assert!(!raw_req.contains("temperature"), "{raw_req}");
             let _ = server.join();
             Ok(())
         })
