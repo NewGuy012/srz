@@ -28,6 +28,38 @@ A fast, local-first Rust CLI that summarizes webpages, YouTube videos, documents
 
 ## ✨ Highlights
 
+```mermaid
+%%{init: {"flowchart": {"minNodeWidth": 210, "minNodeHeight": 54}}}%%
+flowchart LR
+    subgraph Sources["     Input Sources"]
+        S1["🌐 Web & YouTube URLs"]
+        S2["📄 PDFs & Documents"]
+        S3["📚 Book Synopses"]
+        S4["📰 Live News Feeds"]
+    end
+
+    subgraph Core["    srz Core (100% Private)"]
+        C["⚡ Ingest & Chunking Pipeline\n🔒 100% Local LLM Inference\n📝 Summary Presets & Synthesis"]
+    end
+
+    subgraph Highlights["     Key Highlights"]
+        H1["⚡ Rich Terminal Paging"]
+        H2["💬 Grounded Q&A Chat"]
+        H3["🖥️ TUI Dashboard View"]
+        H4["📖 Clean Reader Views"]
+    end
+
+    S1 --> C
+    S2 --> C
+    S3 --> C
+    S4 --> C
+
+    C --> H1
+    C --> H2
+    C --> H3
+    C --> H4
+```
+
 - 🔒 **Local & private**: Runs on your device with zero telemetry and no required API keys.
 - 🌐 **Many sources**: Handles webpages, YouTube transcripts, PDF, EPUB, `.docx`, `.pptx`, HTML/Markdown/JSON/text files, books, RSS/Atom/OPML feeds, and `stdin`.
 - 💬 **Grounded Q&A**: Chat over a document, URL, topic bundle, or up to 10 tagged saved summaries with `[#ID]` citations.
