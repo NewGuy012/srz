@@ -105,73 +105,50 @@ When `model` is omitted, `srz` auto-detects the active model from `/v1/models` (
 
 ### 🛠️ Hardware-Tailored Config
 
-Generate `~/.config/srz/config.toml` based on your machine's RAM and CPU:
+Generate `~/.config/srz/config.toml` sized to your machine's RAM and CPU:
 
 ```bash
 srz config init
 ```
 
-```toml
-base_url = "http://localhost:9931/v1"
-# model = "<model-id>"  # Auto-detected from /v1/models when omitted
-context_window = 32768
-
-# Optional cloud profile:
-# [profiles.cloud]
-# base_url = "https://api.openai.com/v1"
-# model = "<model-id>"
-# api_key = "sk-..."    # Prefer OPENAI_API_KEY env var or 0600 permissions
-```
-
-Switch profiles per command with `--profile` (for example, `srz book "The Rust Programming Language" --profile cloud`), or configure a cloud provider directly with environment variables:
-
-```bash
-export OPENAI_BASE_URL="https://api.openai.com/v1" OPENAI_MODEL="gpt-4o-mini" OPENAI_API_KEY="sk-..."
-```
+See the [Configuration reference](https://newguy012.github.io/srz/reference.html#configuration) for `config.toml` options, named `--profile` presets, and environment variables (`OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY`).
 
 ## 🚀 Usage
+
+| Media type | Command | Supported inputs |
+| :--- | :--- | :--- |
+| 🌐 **Web & Video** | `srz web <url>` | Webpages, YouTube transcripts, remote PDFs |
+| 📄 **Documents** | `srz document <path>` | PDF, EPUB, `.docx`, `.pptx`, HTML, Markdown, JSON, plain text |
+| 📚 **Books** | `srz book <title>` | Synopses & metadata (optional `--author`) |
+| 📰 **News & Feeds** | `srz news <target>` | Search topics, RSS/Atom/JSON feeds, `@bundle` presets, `--opml` |
+| ⌨️ **Text Streams** | `srz stdin` | Piped text, logs, or diffs |
 
 ### 📝 Summarize
 
 ```bash
-srz web "https://en.wikipedia.org/wiki/Rust_(programming_language)" --tag rust
-srz web "https://youtu.be/5C_HPTJg5ek"                  # YouTube transcript
-srz document assets/document.pdf                        # PDF, EPUB, DOCX, PPTX, HTML, MD, JSON, TXT
-srz book "The Rust Programming Language"                # Book synopsis & metadata
-srz news "Rust language updates"                        # Live news digest
-srz news @morning                                       # Named [feeds.morning] bundle
-srz news --opml subscriptions.opml                      # Digest from an OPML export
-git diff | srz stdin --focus "security risks" --lang English
+srz web "https://youtu.be/5C_HPTJg5ek"
+srz document assets/document.pdf
+srz book "The Rust Programming Language"
+srz news "Rust language updates"
+git diff | srz stdin
 ```
+
+Customize any summary with `--style` (`concise`, `bullets`, `detailed`), `--focus`, `--lang`, or `--tag`.
 
 ### 💬 Ask & Chat
 
 ```bash
-srz ask "What are the main findings?"                      # Ask the latest summary
-srz ask --document assets/document.pdf "Summary"           # Ask a local document
-srz ask --web "https://youtu.be/5C_HPTJg5ek" "Key points?" # Ask a web URL, YouTube video, or PDF
-srz ask --tag rust --sources 5 "Compare memory models"     # Cross-document Q&A over saved summaries
-srz ask -i                                                 # Interactive chat
+srz ask "What are the key takeaways?"  # Latest summary (or --web, --document, --book, --tag)
+srz ask -i                             # Interactive chat
 ```
 
-### 📚 Library & Export
+### 📚 Library & Utilities
 
 ```bash
-srz browse                                      # Terminal dashboard ('a' chat, 'f' cycle type filter)
-srz find "keyword" --tag rust                   # Search summaries (query optional with --tag)
-srz history --tag rust                          # Recent reads filtered by tag
-srz show 42                                     # Show a saved summary by ID
-srz stats                                       # Library and LLM telemetry
-srz export --format markdown -o ~/Notes/Vault/  # Export for Obsidian / Logseq
-srz export --format json -o library.json        # Export as JSON
-```
-
-### 🩺 Diagnostics & Cache
-
-```bash
-srz recommend    # Suggest context window and launch flags for your hardware
-srz doctor       # Check backend connectivity
-srz cache clean  # Clear cached files
+srz browse                             # Interactive TUI dashboard
+srz find "rust"                        # Search saved summaries (also: history, show, stats)
+srz export -o notes/                   # Export to Markdown, JSON, or CSV (--format)
+srz doctor                             # Check setup (also: recommend, cache clean)
 ```
 
 Run `srz --help` for all commands and flags.
