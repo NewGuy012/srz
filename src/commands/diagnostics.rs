@@ -149,12 +149,8 @@ pub(super) async fn handle_doctor(
     println!("Hardware:");
     print_host_device_info(hw);
     println!(
-        "  • Recommended: {} [{} {}] · {} ({})\n",
-        hw.recommended_model,
-        hw.recommended_size,
-        hw.recommended_quant,
-        hw.recommended_context_display,
-        hw.ram_footprint
+        "  • Recommended context: {}\n",
+        hw.recommended_context_display
     );
 
     println!("LLM Backend:");
@@ -290,19 +286,16 @@ pub(super) fn handle_recommend(as_json: bool) -> Result<()> {
         return print_json(&hw.to_recommend_report_json());
     }
 
-    Ui::header("srz Recommended Model & Context Length");
+    Ui::header("srz Recommended Context Length");
 
     println!("Host Machine:");
     print_host_device_info(hw);
     println!();
 
-    println!("Recommended Local LLM Setup (Llama GUI / llama.cpp):");
-    println!("  • Model:         {}", hw.concise_model);
-    println!("  • Size:          {}", hw.recommended_size);
-    println!("  • Quant:         {}", hw.recommended_quant);
-    println!("  • Disk Size:     {}", hw.disk_size);
-    println!("  • Context:       {}", hw.recommended_context_display);
-    println!("  • Estimated RAM: {}", hw.ram_footprint);
+    println!("Recommended Context Window:");
+    println!("  • Context:      {}", hw.recommended_context_display);
+    println!("  • llama-server: {}", hw.recommended_launch_command);
+    println!("  • Ollama:       {}", hw.ollama_launch_command);
     println!();
 
     Ok(())

@@ -1303,17 +1303,16 @@ impl Config {
     /// Generates a starter `config.toml` template tailored for the detected hardware.
     pub fn template_for_hardware(hw: &crate::system::hardware::HardwareProfile) -> String {
         let chip = sanitize_toml_scalar(&hw.chip_name);
-        let model = sanitize_toml_scalar(hw.recommended_model);
-        let launch_hint = sanitize_toml_scalar(&hw.llama_gui_selection());
+        let launch_hint = sanitize_toml_scalar(&hw.recommended_launch_command);
         format!(
             r#"# srz (Summarize) configuration file
 # Default path: ~/.config/srz/config.toml
 # Tailored for host: {chip} ({:.1} GB RAM / {})
-# Recommended local setup: {launch_hint}
+# Suggested launch: {launch_hint}
 
 # Default local LLM endpoint (Llama-macOS, Llama-Windows, llama.cpp, Ollama)
 base_url = "http://localhost:9931/v1"
-model = "{model}"
+# model = "<model-id>"  # Auto-detected from /v1/models when omitted
 context_window = {}
 api_key = ""
 
@@ -1344,28 +1343,28 @@ summaries_ttl_days = 90   # Generated LLM outputs TTL
 views_ttl_days = 14       # Rendered HTML/MD reader views TTL
 auto_prune = true         # Opportunistic background cleanup
 
-# Cloud profile (set OPENAI_API_KEY env var or uncomment api_key below)
-[profiles.openai]
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
+# Example cloud profile (set OPENAI_API_KEY env var or uncomment api_key below)
+# [profiles.cloud]
+# base_url = "https://api.openai.com/v1"
+# model = "<model-id>"
 # api_key = "sk-..."
 
-# Quick mode: Fast concise summaries for news and short articles
-[profiles.fast]
-base_url = "http://localhost:9931/v1"
-model = "{model}"
-api_key = ""
-style = "concise"
-context_window = 8192
+# Example quick profile: Fast concise summaries for news and short articles
+# [profiles.fast]
+# base_url = "http://localhost:9931/v1"
+# model = "<model-id>"
+# api_key = ""
+# style = "concise"
+# context_window = 8192
 
-# Deep research / book mode: Full synthesis with maximum context window
-[profiles.deep]
-base_url = "http://localhost:9931/v1"
-model = "{model}"
-api_key = ""
-style = "detailed"
-context_window = {}
-max_tokens = 8192
+# Example deep profile: Full synthesis with maximum context window
+# [profiles.deep]
+# base_url = "http://localhost:9931/v1"
+# model = "<model-id>"
+# api_key = ""
+# style = "detailed"
+# context_window = {}
+# max_tokens = 8192
 
 # Optional custom prompt styles (invoke with `--style <name>`)
 # [styles.pr-review]
@@ -1400,17 +1399,10 @@ mod tests {
             cfg.settings.base_url.as_deref(),
             Some("http://localhost:9931/v1")
         );
-        assert!(cfg.settings.model.is_some());
+        assert_eq!(cfg.settings.model, None);
         assert_eq!(cfg.settings.style.as_deref(), Some("concise"));
         assert_eq!(cfg.settings.max_tokens, None);
-        assert!(
-            cfg.profiles
-                .get("openai")
-                .is_some_and(|p| p.api_key.is_none())
-        );
-        for key in ["openai", "fast", "deep"] {
-            assert!(cfg.profiles.contains_key(key));
-        }
+        assert!(cfg.profiles.is_empty());
 
         let mut cli = Cli::parse_from(["srz", "book", "Dune"]);
         cli.api_key = "sk-top-secret".into();

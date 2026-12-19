@@ -261,7 +261,7 @@ fn handle_config(
             if !crate::fs_util::write_private_file_exclusive(&default_path, template.as_bytes())? {
                 Ui::info(&format!("Config file already exists at {safe_path}"));
                 Ui::info(
-                    "Tip: Run `srz recommend` to view the optimal model and context for your machine.",
+                    "Tip: Run `srz recommend` to view the recommended context window for your machine.",
                 );
             } else {
                 Ui::success(&format!(
@@ -269,9 +269,7 @@ fn handle_config(
                     hw.total_memory_gb, hw.recommended_context_display
                 ));
                 Ui::info(&format!(
-                    "Llama GUI: select {} ({}) | CLI: {}",
-                    hw.recommended_model,
-                    hw.recommended_context_display,
+                    "Model is auto-detected from your server. Example launch: {}",
                     hw.recommended_launch_command
                 ));
             }

@@ -39,16 +39,10 @@ pub struct HardwareProfile {
     pub total_memory_gb: f64,
     pub chip_name: String,
     pub tier: HardwareTier,
-    pub recommended_model: &'static str,
-    pub concise_model: &'static str,
-    pub recommended_size: &'static str,
-    pub recommended_quant: &'static str,
-    pub disk_size: &'static str,
     pub recommended_context: usize,
     pub recommended_context_display: String,
     pub recommended_launch_command: String,
     pub ollama_launch_command: String,
-    pub ram_footprint: &'static str,
 }
 
 static DETECTED_PROFILE: std::sync::LazyLock<HardwareProfile> = std::sync::LazyLock::new(|| {
@@ -70,69 +64,29 @@ impl HardwareProfile {
         let total_memory_gb = total_memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let tier = HardwareTier::from_bytes(total_memory_bytes);
 
-        let (recommended_model, recommended_size, disk_size, model_file, ollama_model) =
-            if matches!(tier, HardwareTier::Tier64GBPlus) {
-                (
-                    "ggml-org/gemma-4-26B-A4B-it-GGUF:Q8_0",
-                    "26B-A4B",
-                    "~28.0 GB",
-                    "gemma-4-26B-A4B-it-Q8_0.gguf",
-                    "gemma4:26b",
-                )
-            } else {
-                (
-                    "ggml-org/gemma-4-E4B-it-GGUF:Q8_0",
-                    "E4B",
-                    "~8.6 GB",
-                    "gemma-4-E4B-it-Q8_0.gguf",
-                    "gemma4:e4b",
-                )
-            };
-        let concise_model = "gemma-4";
-        let recommended_quant = "Q8_0";
-        let (recommended_context, ram_footprint) = match tier {
-            HardwareTier::Tier8GB => (8_192, "~8.9 GB"),
-            HardwareTier::Tier16GB => (32_768, "~9.4 GB"),
-            HardwareTier::Tier32GB => (65_536, "~10 GB"),
-            HardwareTier::Tier64GBPlus => (131_072, "~30–32 GB"),
+        let recommended_context = match tier {
+            HardwareTier::Tier8GB => 8_192,
+            HardwareTier::Tier16GB => 32_768,
+            HardwareTier::Tier32GB => 65_536,
+            HardwareTier::Tier64GBPlus => 131_072,
         };
         let recommended_context_display = format_context_tokens(recommended_context);
 
-        let recommended_launch_command = format!(
-            "llama-server -m {} --alias {} -c {} --port 9931",
-            model_file, recommended_model, recommended_context
-        );
-        let ollama_launch_command = format!(
-            "OLLAMA_CONTEXT_LENGTH={} ollama run {}",
-            recommended_context, ollama_model
-        );
+        let recommended_launch_command =
+            format!("llama-server -m <model.gguf> -c {recommended_context} --port 9931");
+        let ollama_launch_command =
+            format!("OLLAMA_CONTEXT_LENGTH={recommended_context} ollama run <model>");
 
         Self {
             total_memory_bytes,
             total_memory_gb,
             chip_name,
             tier,
-            recommended_model,
-            concise_model,
-            recommended_size,
-            recommended_quant,
-            disk_size,
             recommended_context,
             recommended_context_display,
             recommended_launch_command,
             ollama_launch_command,
-            ram_footprint,
         }
-    }
-
-    pub fn llama_gui_selection(&self) -> String {
-        format!(
-            "{}  |  {}  |  {}  |  {}",
-            self.concise_model,
-            self.recommended_size,
-            self.recommended_quant,
-            self.recommended_context_display
-        )
     }
 
     pub(crate) fn one_pass_token_ceiling(&self) -> usize {
@@ -154,19 +108,11 @@ impl HardwareProfile {
             _ => serde_json::Map::new(),
         };
         if let serde_json::Value::Object(extra) = serde_json::json!({
-            "recommended_family": "Gemma 4",
-            "recommended_model": self.recommended_model,
-            "concise_model": self.concise_model,
-            "recommended_size": self.recommended_size,
-            "recommended_quant": self.recommended_quant,
-            "disk_size": self.disk_size,
             "recommended_context": self.recommended_context,
             "recommended_context_display": self.recommended_context_display,
             "recommended_launch_command": self.recommended_launch_command,
             "ollama_launch_command": self.ollama_launch_command,
-            "ram_footprint": self.ram_footprint,
             "one_pass_token_ceiling": self.one_pass_token_ceiling(),
-            "llama_gui_selection": self.llama_gui_selection(),
         }) {
             obj.extend(extra);
         }
@@ -177,19 +123,11 @@ impl HardwareProfile {
         serde_json::json!({
             "hardware": self.host_json(),
             "recommendations": {
-                "family": "Google Gemma 4",
-                "model": self.concise_model,
-                "model_id": self.recommended_model,
-                "size": self.recommended_size,
-                "quantization": self.recommended_quant,
-                "disk_size": self.disk_size,
                 "context_window": self.recommended_context,
                 "context_display": self.recommended_context_display,
-                "ram_footprint": self.ram_footprint,
                 "one_pass_token_ceiling": self.one_pass_token_ceiling(),
             },
             "launch_commands": {
-                "llama_gui": format!("In Llama GUI, select: {}", self.llama_gui_selection()),
                 "llama_server": self.recommended_launch_command,
                 "ollama": self.ollama_launch_command,
             }
@@ -316,49 +254,20 @@ mod tests {
 
     #[test]
     fn test_profile_from_specs_and_formatting() {
-        for (gb, tier, size, ctx, ctx_disp, ollama_model) in [
-            (
-                8,
-                HardwareTier::Tier8GB,
-                "E4B",
-                8_192,
-                "8k ctx",
-                "gemma4:e4b",
-            ),
-            (
-                16,
-                HardwareTier::Tier16GB,
-                "E4B",
-                32_768,
-                "32k ctx",
-                "gemma4:e4b",
-            ),
-            (
-                32,
-                HardwareTier::Tier32GB,
-                "E4B",
-                65_536,
-                "64k ctx",
-                "gemma4:e4b",
-            ),
-            (
-                64,
-                HardwareTier::Tier64GBPlus,
-                "26B-A4B",
-                131_072,
-                "128k ctx",
-                "gemma4:26b",
-            ),
+        for (gb, tier, ctx, ctx_disp) in [
+            (8, HardwareTier::Tier8GB, 8_192, "8k ctx"),
+            (16, HardwareTier::Tier16GB, 32_768, "32k ctx"),
+            (32, HardwareTier::Tier32GB, 65_536, "64k ctx"),
+            (64, HardwareTier::Tier64GBPlus, 131_072, "128k ctx"),
         ] {
             let p = HardwareProfile::from_specs(gb * 1024 * 1024 * 1024, "Test CPU".to_string());
-            assert_eq!(
-                (p.tier, p.recommended_size, p.recommended_context),
-                (tier, size, ctx)
-            );
+            assert_eq!((p.tier, p.recommended_context), (tier, ctx));
             assert_eq!(p.recommended_context_display, ctx_disp);
             assert!(p.recommended_launch_command.contains(&format!("-c {ctx}")));
-            assert!(p.ollama_launch_command.ends_with(ollama_model));
+            assert!(p.ollama_launch_command.contains(&format!("={ctx} ")));
             assert_eq!(p.one_pass_token_ceiling(), ctx * 7 / 10);
+            let json = p.to_recommend_report_json();
+            assert!(json["recommendations"].get("model_id").is_none());
         }
         assert_eq!(format_context_tokens(4000), "4k ctx");
         assert_eq!(format_context_tokens(512), "512 ctx");
