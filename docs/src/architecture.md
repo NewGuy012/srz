@@ -180,7 +180,7 @@ flowchart TD
 
 ### Hardware Awareness & Token Budgeting
 
-`srz` reads host RAM and CPU info safely via native OS interfaces (`sysctl` on macOS, `/proc/meminfo` on Linux, PowerShell/WMI on Windows) to power `srz recommend` and `srz config init`. Both commands are model-agnostic: they recommend a context window (`8k` / `32k` / `64k` / `128k`) for your RAM tier (see the [Hardware Tier Reference Matrix](quickstart.md#hardware-tier-reference-matrix)).
+`srz` reads host RAM and CPU info safely via native OS interfaces (`sysctl` on macOS, `/proc/meminfo` on Linux, PowerShell/WMI on Windows) to power `srz recommend` and `srz config init`. Both commands are model-agnostic: they recommend a context window (`8k` / `32k` / `64k` / `128k`) for your RAM tier (see the [Hardware Tier Reference Matrix](index.md#hardware-tier-reference-matrix)).
 
 At runtime, when `model` is unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` queries the AI server for its context window (`n_ctx`, clamped between `2,048` and `2,097,152`; if a multi-model router reports `n_ctx: 0`, `srz` issues a per-model lookup) and computes usable prompt room:
 
@@ -202,7 +202,7 @@ If a document fits within `usable`, it goes straight to the model untouched. If 
 2. Preserves the opening intro (**up to 25%**), closing conclusion (**up to 15%**), and heading outline (**up to 30%**).
 3. Fills the remaining budget with the highest-scoring middle paragraphs matching the document's core topics (centroid BM25), joined by `...` in reading order.
 
-For output, zero-copy SSE parsing reads chunks directly from the socket, `--stream` buffers complete lines across code fences so terminal Markdown styles never tear mid-word, HTTP requests enable `gzip` compression, and `stdout` remains isolated from `stderr` progress and file links.
+For output, zero-copy SSE parsing reads chunks directly from the socket, `--stream` buffers complete lines across code fences so terminal Markdown styles never tear mid-word, HTTP requests request `gzip` compression with bounded decompression, and `stdout` remains isolated from `stderr` progress and file links.
 
 ---
 
@@ -243,20 +243,18 @@ ACID transactions keep writes crash-safe while allowing concurrent readers witho
 
 ## 6. Security & Privacy
 
-`srz` layers compile-time safety, local isolation, and network defenses (see the [Security Audit](security_audit.md) for the full threat analysis):
+`srz` layers compile-time safety, local isolation, and network defenses:
 
-- **100% Safe Rust**: `#![forbid(unsafe_code)]` bans `unsafe` blocks across the entire crate.
-- **Private Storage & Safe I/O**: Zero telemetry, `0700`/`0600` owner-only permissions, `api_key` redaction in debug logs, symlink checks, exclusive `config init`, atomic temp-file swaps (`sync_all` + rename), and ZIP entry/path-traversal bounds.
-- **Prompt & Display Isolation**: Wraps untrusted text and titles in `<source_document>` boundaries (escaping look-alike closing tags), applies `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;` CSP to HTML views, and strips unsafe ANSI/CSI/OSC/BiDi escapes from terminal output.
-- **Network & Update Hardening**: Validates public URLs and resolved DNS sockets on every web/feed/PDF/search request (blocking private, loopback, link-local, CGNAT, metadata, dotless, and IPv6 transition targets) with strict byte caps (10 MB web/stdin, 20 MB files/PDFs, 50 MB decompressed ZIPs and update archives). LLM clients forbid URL credentials, redirects, and sending an `api_key` over cleartext non-loopback HTTP; `srz upgrade` enforces HTTPS-only public redirects and SHA-256 verification with automatic rollback.
+- **100% Safe Rust**: `#![forbid(unsafe_code)]`, zero non-test `.unwrap()`/`.expect()`, and `deny.toml` supply-chain checks.
+- **Private Storage & Safe I/O**: Zero telemetry, `0700`/`0600` owner-only permissions, `api_key` `Debug` redaction and Unix permission warnings, symlink rejection, FD-based TOCTOU checks on document loads, exclusive `config init`, atomic temp-file swaps (`sync_all` + rename), and YAML/CSV formula-injection neutralization on export.
+- **Prompt, Terminal & Display Isolation**: Wraps untrusted text and titles in `<source_document>` boundaries (escaping look-alike closing tags), applies `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;` CSP to HTML views, strips unsafe ANSI/CSI/OSC/ESC-smuggling/BiDi escapes from terminal output, pins macOS helpers (`/usr/bin/open`, `/usr/bin/pbcopy`), reaps child processes, and restores TUI state via RAII.
+- **Network, Parser & Update Hardening**: Pins TLS `>= 1.2` and validates public URLs plus resolved DNS sockets (`PublicDnsResolver`, blocking private, loopback, link-local, CGNAT, metadata, dotless, ULA, site-local, and IPv6 transition targets). Rejects encrypted PDFs upfront (`/Encrypt` pre-flight + post-load guard) and bounds reads and decompression (`10 MB` web/stdin, `20 MB` files/PDFs, `50 MB` decompressed ZIPs and extracted PDF text, `120 MiB` `tar.gz` stream, `16,384` archive entries, bounded `flate2` gzip). LLM clients forbid URL credentials, redirects, and sending an `api_key` over cleartext non-loopback HTTP; `srz upgrade` enforces HTTPS-only public redirects, SHA-256 verification, SLSA Build Level 3 provenance, and automatic rollback.
 
 ---
 
 ## 7. Related Guides
 
-- [Quick Start](quickstart.md) — Connect a local LLM and run your first summaries.
-- [Command Reference](commands.md) — Subcommands, flags, formats, and TUI controls.
-- [Configuration](configuration.md) — `config.toml` profiles, custom styles, and cache tuning.
+- [Getting Started](index.md) — Install `srz`, connect an LLM, and run your first summaries.
+- [Reference](reference.md) — Subcommands, flags, TUI keybindings, and `config.toml`.
 - [Rust Learning Guide](rust_learning_guide.md) — Deep dive into `srz`'s Rust idioms and internals.
-- [Security Audit](security_audit.md) — Threat model, SSRF controls, and audit ledger.
-- [Changelog](changelog.md) — Release history and architectural changes.
+- [Changelog](changelog.md) — Release history and breaking changes.
