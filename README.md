@@ -29,7 +29,7 @@ A fast, local-first Rust CLI that summarizes webpages, YouTube videos, documents
 ## ✨ Highlights
 
 ```mermaid
-%%{init: {"flowchart": {"minNodeWidth": 210, "minNodeHeight": 54}}}%%
+%%{init: {"flowchart": {"htmlLabels": true, "minNodeWidth": 210, "minNodeHeight": 54, "wrappingWidth": 400}}}%%
 flowchart LR
     subgraph Sources["     Input Sources"]
         S1["🌐 Web & YouTube URLs"]
@@ -39,7 +39,7 @@ flowchart LR
     end
 
     subgraph Core["    srz Core (100% Private)"]
-        C["⚡ Ingest & Chunking Pipeline\n🔒 100% Local LLM Inference\n📝 Summary Presets & Synthesis"]
+        C["⚡ Ingest & Chunking Pipeline<br/>🔒 100% Local LLM Inference<br/>📝 Summary Presets & Synthesis"]
     end
 
     subgraph Highlights["     Key Highlights"]
