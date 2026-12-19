@@ -26,16 +26,16 @@ A fast, local-first Rust CLI that summarizes webpages, YouTube videos, documents
   <img src="assets/usage-browse.png" alt="Interactive srz browse terminal dashboard" width="760">
 </p>
 
-## Highlights
+## ✨ Highlights
 
-- **Local & private**: Runs on your device with zero telemetry and no required API keys.
-- **Many sources**: Handles webpages, YouTube transcripts, PDF, EPUB, `.docx`, `.pptx`, HTML/Markdown/JSON/text files, books, RSS/Atom/OPML feeds, and `stdin`.
-- **Grounded Q&A**: Chat over a document, URL, topic bundle, or up to 10 tagged saved summaries with `[#ID]` citations.
-- **Flexible output**: Built-in styles (`concise`, `bullets`, `detailed`), custom `[styles.*]` presets, `--focus`, and `--lang`.
-- **Automatic context sizing**: Probes the server's `n_ctx` and trims long inputs to key sections so requests fit in memory.
-- **Searchable library**: Browse, filter (`f`), search, read, and export past summaries to Markdown or JSON.
+- 🔒 **Local & private**: Runs on your device with zero telemetry and no required API keys.
+- 🌐 **Many sources**: Handles webpages, YouTube transcripts, PDF, EPUB, `.docx`, `.pptx`, HTML/Markdown/JSON/text files, books, RSS/Atom/OPML feeds, and `stdin`.
+- 💬 **Grounded Q&A**: Chat over a document, URL, topic bundle, or up to 10 tagged saved summaries with `[#ID]` citations.
+- 🎯 **Flexible output**: Built-in styles (`concise`, `bullets`, `detailed`), custom `[styles.*]` presets, `--focus`, and `--lang`.
+- ⚡ **Automatic context sizing**: Probes the server's `n_ctx` and trims long inputs to key sections so requests fit in memory.
+- 🖥️ **Searchable library**: Browse, filter (`f`), search, read, and export past summaries to Markdown or JSON.
 
-## Install
+## 📦 Install
 
 **macOS & Linux**:
 
@@ -61,7 +61,7 @@ brew install NewGuy012/tap/srz
 cargo install --path .
 ```
 
-## Configure an LLM Backend
+## ⚙️ Configure an LLM Backend
 
 `srz` works with any OpenAI-compatible API. Local models are recommended for privacy, offline use, and zero cost.
 
@@ -71,7 +71,7 @@ cargo install --path .
 
 When `model` is omitted, `srz` auto-detects the active model from `/v1/models` (or prompts if multiple are available) and leaves sampling defaults such as `temperature` to your server.
 
-### Hardware-Tailored Config
+### 🛠️ Hardware-Tailored Config
 
 Generate `~/.config/srz/config.toml` based on your machine's RAM and CPU:
 
@@ -97,9 +97,9 @@ Switch profiles per command with `--profile` (for example, `srz book "The Rust P
 export OPENAI_BASE_URL="https://api.openai.com/v1" OPENAI_MODEL="gpt-4o-mini" OPENAI_API_KEY="sk-..."
 ```
 
-## Usage
+## 🚀 Usage
 
-### Summarize
+### 📝 Summarize
 
 ```bash
 srz web "https://en.wikipedia.org/wiki/Rust_(programming_language)" --tag rust
@@ -112,7 +112,7 @@ srz news --opml subscriptions.opml                      # Digest from an OPML ex
 git diff | srz stdin --focus "security risks" --lang English
 ```
 
-### Ask & Chat
+### 💬 Ask & Chat
 
 ```bash
 srz ask "What are the main findings?"                      # Ask the latest summary
@@ -122,7 +122,7 @@ srz ask --tag rust --sources 5 "Compare memory models"     # Cross-document Q&A 
 srz ask -i                                                 # Interactive chat
 ```
 
-### Library & Export
+### 📚 Library & Export
 
 ```bash
 srz browse                                      # Terminal dashboard ('a' chat, 'f' cycle type filter)
@@ -134,7 +134,7 @@ srz export --format markdown -o ~/Notes/Vault/  # Export for Obsidian / Logseq
 srz export --format json -o library.json        # Export as JSON
 ```
 
-### Diagnostics & Cache
+### 🩺 Diagnostics & Cache
 
 ```bash
 srz recommend    # Suggest context window and launch flags for your hardware
@@ -144,6 +144,6 @@ srz cache clean  # Clear cached files
 
 Run `srz --help` for all commands and flags.
 
-## Documentation
+## 📖 Documentation
 
 Full guides, configuration details, architecture notes, and command references are available at [**newguy012.github.io/srz**](https://newguy012.github.io/srz/).
