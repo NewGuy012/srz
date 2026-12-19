@@ -8,7 +8,7 @@ You can generate a starter configuration file tailored to your machine's hardwar
 srz config init
 ```
 
-> 💡 **Tip**: When run, `srz config init` automatically detects your physical RAM and chip architecture, setting the recommended `model` and `context_window` out of the box. You can also run `srz recommend` at any time to inspect your hardware specs and launch commands.
+> 💡 **Tip**: When run, `srz config init` detects your physical RAM and chip architecture and sets a recommended `context_window` while leaving `model` unset so `srz` auto-detects the active model from `/v1/models`. Run `srz recommend` at any time to inspect your hardware tier and generic launch flags.
 
 ---
 
@@ -19,10 +19,9 @@ srz config init
 # Default path: ~/.config/srz/config.toml
 # Tailored for host: Apple M-Series (24.0 GB RAM / 24–36 GB Tier)
 
-# Default local LLM endpoint (e.g. Llama-macOS, Llama-Windows, llama.cpp, Ollama)
-# Connects automatically with Llama GUI running on localhost:9931
+# Default local LLM endpoint (Llama-macOS, Llama-Windows, llama.cpp, Ollama)
 base_url = "http://localhost:9931/v1"
-model = "ggml-org/gemma-4-E4B-it-GGUF:Q8_0"
+# model = "<model-id>"  # Auto-detected from /v1/models when omitted
 context_window = 65536
 api_key = ""
 
@@ -54,26 +53,28 @@ views_ttl_days = 14       # Rendered HTML/MD reader views TTL
 auto_prune = true         # Opportunistic background cleanup
 # news_ttl_hours = 2      # Optional override for news/RSS TTL (default: 2 hours)
 
-# Cloud profile (e.g. OpenAI or Anthropic)
-[profiles.openai]
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-# api_key = "sk-..." # Prefer OPENAI_API_KEY env var or ensure 0600 permissions
+# Example cloud profile (set OPENAI_API_KEY env var or uncomment api_key below)
+# [profiles.cloud]
+# base_url = "https://api.openai.com/v1"
+# model = "<model-id>"
+# api_key = "sk-..."
 
-# Quick mode: Fast concise summaries for news and short articles
-[profiles.fast]
-base_url = "http://localhost:9931/v1"
-model = "ggml-org/gemma-4-E4B-it-GGUF:Q8_0"
-style = "concise"
-context_window = 8192
+# Example quick profile: Fast concise summaries for news and short articles
+# [profiles.fast]
+# base_url = "http://localhost:9931/v1"
+# model = "<model-id>"
+# api_key = ""
+# style = "concise"
+# context_window = 8192
 
-# Deep research / book mode: Full synthesis with maximum context window
-[profiles.deep]
-base_url = "http://localhost:9931/v1"
-model = "ggml-org/gemma-4-E4B-it-GGUF:Q8_0"
-style = "detailed"
-context_window = 65536
-max_tokens = 8192
+# Example deep profile: Full synthesis with maximum context window
+# [profiles.deep]
+# base_url = "http://localhost:9931/v1"
+# model = "<model-id>"
+# api_key = ""
+# style = "detailed"
+# context_window = 65536
+# max_tokens = 8192
 
 # Optional custom scripting profile (user-defined example, not emitted by `srz config init`)
 [profiles.quiet]
@@ -120,7 +121,7 @@ Runtime configuration follows a predictable layered resolution model (`Cli::appl
 2. **Profile settings** selected via `--profile <NAME>` in `config.toml` (including optional `style` and `lang`).
 3. **Environment variables** (`OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY`).
 4. **Root settings** defined in `config.toml` (including optional `style` and `lang`).
-5. **Style-aware & hardcoded defaults** (`http://localhost:9931/v1`, `concise`, style-based `max_tokens`, 500 MB cache).
+5. **Defaults & auto-detection** (`http://localhost:9931/v1`, model auto-detected from `/v1/models`, `concise`, style-based `max_tokens`, 500 MB cache, server-default sampling without hardcoded `temperature`).
 
 ---
 

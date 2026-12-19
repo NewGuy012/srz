@@ -41,7 +41,7 @@
 | | `srz config <init\|show\|path>` | Manages and inspects the local configuration file. |
 | | `srz cache <dir\|size\|clean\|prune>` | Cache inspection, TTL/LRU pruning (`--older-than`, `--max-size`), and safe clean (`--reset-db`). |
 | | `srz models` | Lists available models reported by the local LLM backend. |
-| | `srz recommend` | Recommends optimal model and context window for host hardware. |
+| | `srz recommend` | Recommends context window and launch flags for host hardware. |
 | | `srz doctor` | Tests backend reachability, latency, cache health, and database integrity. |
 | | `srz upgrade [--check\|--force]` | Safe, in-place binary self-updater with SHA-256 integrity verification. |
 | | `srz completions <SHELL>` | Generates autocomplete scripts for bash, zsh, fish, powershell, and elvish. |
@@ -284,7 +284,7 @@ srz config <SUBCOMMAND>
 ## 10. Diagnostics & Recommendations (`srz recommend`, `srz doctor`, `srz models`)
 
 ```bash
-# Instant hardware & model recommendation card
+# Instant hardware & context window recommendation
 srz recommend
 srz recommend --json
 
@@ -297,11 +297,9 @@ srz models
 
 ### Hardware Profiling & Diagnostic Advisories
 
-Running `srz recommend` or `srz doctor` profiles your physical machine without invasive C FFI bindings. By inspecting host system characteristics via native kernel and procfs hardware profiling, `srz` classifies your system into hardware tiers and suggests optimal model configurations:
+Running `srz recommend` or `srz doctor` profiles your physical machine without invasive C FFI bindings. By inspecting host system characteristics via native kernel and procfs hardware profiling, `srz` classifies your system into RAM tiers and recommends a model-agnostic context window (`8k`, `32k`, `64k`, or `128k`) along with generic `llama-server` and Ollama launch commands. It estimates an advisory single-pass token ceiling (`70%` of the recommended context window), while at runtime `DynamicBudget` calculates the exact threshold after reserving completion tokens, a 500-token system margin, and a 5% cushion—beyond which CPU heading-skeleton and centroid BM25 salience compression activates.
 
-The advisor recommends high-fidelity Google Gemma 4 models tailored to your physical RAM, matching the exact selection cards shown in Llama GUI (such as `gemma-4` with size `E4B` or `26B-A4B` at `Q8_0` quantization) while configuring the full model ID (`ggml-org/gemma-4-E4B-it-GGUF:Q8_0`) for seamless backend API communication. It estimates an advisory single-pass token ceiling (`70%` of the recommended context window), while at runtime `DynamicBudget` calculates the exact threshold after reserving completion tokens, a 500-token system margin, and a 5% cushion—beyond which CPU heading-skeleton and centroid BM25 salience compression activates.
-
-When running `srz doctor`, the engine performs an active end-to-end audit: it pings the local LLM endpoint, probes operational context lengths (`n_ctx`), and verifies the integrity of local storage and cache directories. If the connected runner is constrained by sub-optimal context sizing (under 8k tokens), `srz doctor` provides concrete terminal guidance to unlock maximum throughput.
+When running `srz doctor`, the engine performs an active end-to-end audit: it pings the local LLM endpoint, reports configured or auto-resolved model status (without prompting interactively), probes operational context lengths (`n_ctx`), and verifies the integrity of local storage and cache directories. If the connected runner is constrained by sub-optimal context sizing (below the tier recommendation), `srz doctor` provides concrete terminal guidance.
 
 For the complete tier-by-tier hardware breakdown, refer to the canonical [Hardware Tier Reference Matrix](quickstart.md#hardware-tier-reference-matrix).
 

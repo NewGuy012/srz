@@ -126,7 +126,7 @@ cargo install --path .
 ## Usage
 
 ### Hardware Recommendation
-Run `srz recommend` to inspect your system's RAM/CPU and get the optimal model and context window:
+Run `srz recommend` to inspect your system's RAM/CPU and get the recommended context window and launch flags:
 ```bash
 srz recommend
 ```
@@ -178,11 +178,7 @@ Run `srz --help` to see all available subcommands and flags.
 
 ### Local LLMs (Preferred)
 
-- **macOS & Windows (Default)**: Install [Llama-macOS](https://github.com/ggml-org/Llama-macOS) (macOS) or [Llama-Windows](https://github.com/ggml-org/Llama-Windows) (Windows). Launch the app and load the model—`srz` connects automatically to `http://localhost:9931/v1` with zero setup (default model: `ggml-org/gemma-4-E4B-it-GGUF:Q8_0`).
-  - In Llama GUI, simply select the simplified model card shown by `srz recommend`:
-    - Model: `gemma-4`
-    - Badges: `E4B` `Q8_0` (or `26B-A4B` `Q8_0` for 64GB+ workstations)
-    - Context: `32k ctx` (or `64k ctx` / `128k ctx`)
+- **macOS & Windows (Default)**: Install [Llama-macOS](https://github.com/ggml-org/Llama-macOS) (macOS) or [Llama-Windows](https://github.com/ggml-org/Llama-Windows) (Windows). Launch the app and load any model—`srz` connects to `http://localhost:9931/v1` and auto-detects the active model from `/v1/models` (preferring a uniquely `loaded` model, or prompting interactively in the terminal when multiple models are available). Sampling defaults (such as `temperature`) are left to your backend/model unless configured server-side.
 
 ### Cloud Providers (Optional)
 
@@ -198,19 +194,20 @@ Run `srz config init` to auto-generate a `~/.config/srz/config.toml` tailored to
 
 ```toml
 base_url = "http://localhost:9931/v1"
-model = "ggml-org/gemma-4-E4B-it-GGUF:Q8_0"
+# model = "<model-id>"  # Auto-detected from /v1/models when omitted
 context_window = 32768
 
-[profiles.openai]
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
+# Example cloud profile:
+# [profiles.cloud]
+# base_url = "https://api.openai.com/v1"
+# model = "<model-id>"
 # api_key = "sk-..." # Prefer OPENAI_API_KEY env var or ensure 0600 permissions
 ```
 
 Switch profiles on the fly with `--profile`:
 
 ```bash
-srz book "The Rust Programming Language" --profile openai
+srz book "The Rust Programming Language" --profile cloud
 ```
 
 

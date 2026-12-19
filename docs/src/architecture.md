@@ -180,9 +180,9 @@ flowchart TD
 
 ### Hardware Awareness & Token Budgeting
 
-`srz` reads host RAM and CPU info safely via native OS interfaces (`sysctl` on macOS, `/proc/meminfo` on Linux, PowerShell/WMI on Windows) to power `srz recommend` and `srz config init`. Everyday laptops and desktops default to **Google Gemma 4 (`Q8_0`)**, preserving long-context accuracy over smaller 4-bit builds (see the [Hardware Tier Reference Matrix](quickstart.md#hardware-tier-reference-matrix)).
+`srz` reads host RAM and CPU info safely via native OS interfaces (`sysctl` on macOS, `/proc/meminfo` on Linux, PowerShell/WMI on Windows) to power `srz recommend` and `srz config init`. Both commands are model-agnostic: they recommend a context window (`8k` / `32k` / `64k` / `128k`) for your RAM tier (see the [Hardware Tier Reference Matrix](quickstart.md#hardware-tier-reference-matrix)).
 
-At runtime, `DynamicBudget` queries the AI server for its context window (`n_ctx`, clamped between `2,048` and `2,097,152`; if a multi-model router reports `n_ctx: 0`, `srz` issues a per-model lookup) and computes usable prompt room:
+At runtime, when `model` is unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` queries the AI server for its context window (`n_ctx`, clamped between `2,048` and `2,097,152`; if a multi-model router reports `n_ctx: 0`, `srz` issues a per-model lookup) and computes usable prompt room:
 
 ```text
 usable = n_ctx - (max_completion + system_margin + cushion)
@@ -192,7 +192,7 @@ usable = n_ctx - (max_completion + system_margin + cushion)
 - **`system_margin` & `cushion`**: Reserves `500` tokens for instructions/tags plus a 5% buffer (`200`–`1,600` tokens) so minor tokenizer variance never overflows the server.
 - **`srz ask` split**: Reserves 50% of `usable` for retrieved passages and 40% for recent conversation turns.
 
-Token counts are checked locally in memory using lightweight model-aware profiles (`Gemma`, `Llama3`, `Cl100k`) without extra server roundtrips.
+Token counts are checked locally in memory using a single conservative model-agnostic estimator (`118%` safety margin) without extra server roundtrips.
 
 ### Single-Pass Stratified Compression & Streaming
 

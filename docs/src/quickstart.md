@@ -45,7 +45,7 @@
 Get an instant recommendation for your hardware and test connection health:
 
 ```bash
-# Instant model and context window recommendation
+# Instant context window recommendation
 srz recommend
 
 # Full connectivity, cache health, and database diagnostics
@@ -57,49 +57,41 @@ srz models
 
 ---
 
-## 2. Recommended Models & Context Length by Hardware
+## 2. Recommended Context Length by Hardware
 
-Before running your first summary, you can easily determine which model and context window to select based on your computer's RAM.
+`srz` works with any OpenAI-compatible model and auto-detects the active model from `/v1/models` (preferring a uniquely `loaded` model in llama.cpp router mode, or the sole model returned). When multiple models are available and none is uniquely loaded, interactive terminal runs let you choose from a numbered list for that run; piped, `--quiet`, and `--json` runs ask you to pass `--model` or set `model` in `config.toml`.
 
 ### 1-Command Auto-Advisor: `srz recommend`
 
-Run `srz recommend` to inspect your host hardware and receive customized model and context length recommendations:
+Run `srz recommend` to inspect your host hardware and receive a recommended context length and generic launch commands:
 
 ```bash
 srz recommend
 ```
 
 ```text
-=== srz Recommended Model & Context Length ===
+=== srz Recommended Context Length ===
 
 Host Machine:
   • Device: Apple M5 Pro
   • Memory: 24.0 GB RAM (24–36 GB Tier (High-End Pro / Max Laptop))
 
-Recommended Local LLM Setup (Llama GUI / llama.cpp):
-  • Model:         gemma-4
-  • Size:          E4B
-  • Quant:         Q8_0
-  • Disk Size:     ~8.6 GB
-  • Context:       64k ctx
-  • Estimated RAM: ~10 GB
+Recommended Context Window:
+  • Context:      64k ctx
+  • llama-server: llama-server -m <model.gguf> -c 65536 --port 9931
+  • Ollama:       OLLAMA_CONTEXT_LENGTH=65536 ollama run <model>
 ```
 
 ### Hardware Tier Reference Matrix
 
-<div class="wide-table" style="overflow-x: auto; width: 100%;">
+| Host Memory | Typical Devices | Recommended Context |
+| :--- | :--- | :--- |
+| **8 GB RAM** | MacBook Air 8GB, Thin-and-light Laptops | **`8k ctx`** (`8192`) |
+| **16 GB RAM** | MacBook Pro/Air 16GB, Standard PC Laptops | **`32k ctx`** (`32768`) |
+| **24–36 GB RAM** | MacBook Pro M Pro / Max, 32GB PCs | **`64k ctx`** (`65536`) |
+| **64+ GB RAM** | MacBook Pro M Max, Mac Studio, Workstations | **`128k ctx`** (`131072`) |
 
-| Host Memory | Typical Devices | Backend Model ID (Default) | Parameters | Quantization | Disk Size | Context Window & RAM | Total RAM Usage (Total = Disk Size + Context Window) | Llama GUI Selection |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **8 GB RAM** | MacBook Air 8GB, Thin-and-light Laptops | `ggml-org/gemma-4-E4B-it-GGUF:Q8_0` | **~4B** (Effective) | **`Q8_0`** | **~8.6 GB** | **`8k ctx`** (~0.3 GB) | **~8.9 GB** | `gemma-4 \| E4B \| Q8_0 \| 8k ctx` |
-| **16 GB RAM** | MacBook Pro/Air 16GB, Standard PC Laptops | `ggml-org/gemma-4-E4B-it-GGUF:Q8_0` | **~4B** (Effective) | **`Q8_0`** | **~8.6 GB** | **`32k ctx`** (~0.8 GB) | **~9.4 GB** | `gemma-4 \| E4B \| Q8_0 \| 32k ctx` |
-| **24–36 GB RAM** | MacBook Pro M Pro / Max, 32GB PCs | `ggml-org/gemma-4-E4B-it-GGUF:Q8_0` | **~4B** (Effective) | **`Q8_0`** | **~8.6 GB** | **`64k ctx`** (~1.4 GB) | **~10.0 GB** | `gemma-4 \| E4B \| Q8_0 \| 64k ctx` |
-| **64+ GB RAM** | MacBook Pro M Max, Mac Studio, Workstations | `ggml-org/gemma-4-26B-A4B-it-GGUF:Q8_0` | **26B Total / ~4B Active** (MoE) | **`Q8_0`** | **~28.0 GB** | **`128k ctx`** (~2.0–4.0 GB) | **~30–32 GB** | `gemma-4 \| 26B-A4B \| Q8_0 \| 128k ctx` |
-
-</div>
-
-> 💡 **Total RAM Calculation**:  
-> `Total RAM Usage` = **Disk Size** (base model weights loaded into memory) + **Context RAM** (KV cache memory allocated for the active context window `n_ctx`). This reflects the actual physical memory footprint when running summaries in local LLM runners (Llama GUI / llama.cpp).
+> 💡 **Model & Quantization Choice**: Choose any model and quantization whose weights plus KV cache for the target context window fit comfortably in RAM/VRAM. `srz` omits `temperature` from `/chat/completions` so each backend uses its own model sampling defaults.
 
 ### Single-Pass & CPU Stratified Salience Compression
 
@@ -109,11 +101,9 @@ When a document fits inside `single_pass_threshold` (roughly 70% of the context 
 
 When a document exceeds that threshold—such as a long book, transcript, or multi-chapter research report—`srz` automatically applies **CPU Stratified Salience Compression** (`compress_document_stratified`). Rather than running slow, multi-pass Map-Reduce loops that tie up local GPU memory, `srz` anchors the opening premise and closing conclusion, preserves a Markdown heading outline (`#`, `##`, `###`, plus timestamped YouTube chapters), and fills remaining budget with the highest-salience middle paragraphs ranked via centroid BM25 on the CPU—generating the final summary in one fast streaming pass.
 
-### Why Google Gemma 4 (`Q8_0`) on Laptops
+### Model-Agnostic Token Budgeting
 
-Selecting the appropriate local model requires balancing comprehension quality with battery efficiency and RAM usage. For everyday reading on laptops and workstations, `srz` recommends Google's Gemma 4 series with 8-bit quantization (`Q8_0`).
-
-Gemma 4 models offer exceptional reasoning density and instruction adherence per parameter, outperforming earlier-generation 7B and 8B models while drawing less electrical power. While 4-bit quantizations (`Q4_K_M`) reduce download sizes, they often degrade nuanced arguments and introduce hallucinations during long-form synthesis. In contrast, 8-bit `Q8_0` preserves near-lossless precision, fits comfortably in unified memory, and scales natively to 128k context windows without degradation. In addition, in-process model-aware tokenizer profiles (`TokenizerKind` covering `Gemma`, `Llama3`, and `Cl100k`) estimate context budgets locally with zero network roundtrips.
+Context budgets are estimated locally in memory using a single conservative token estimator (`118%` safety margin) with zero network roundtrips, and `srz` handles both `reasoning_content` and inline `<think>...</think>` blocks automatically across reasoning models. Note that thinking tokens count against `max_tokens`; if a reasoning model truncates before finishing a `concise` (`1536`) or `bullets` (`2048`) summary, set `max_tokens = 8192` in `config.toml` or pass `--max-tokens 8192`.
 
 ---
 
