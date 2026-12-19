@@ -22,6 +22,19 @@ All notable changes to `srz` are documented in this file.
 
 ---
 
+## v0.8.2
+
+### Summary
+
+> Removes hardcoded model names and model-specific branches in favor of automatic `/v1/models` detection with interactive terminal selection, defers sampling defaults to the backend, makes hardware recommendations and `config.toml` templates model-agnostic, streamlines architecture docs, and refreshes transitive dependencies.
+
+### Changes
+- **Automatic Model Detection & Interactive Picker**: Made `--model` / `Cli::model` optional (removing the Gemma 4 default); when unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompts interactively on `stderr` when multiple candidates exist in a TTY (valid for that run with a `config.toml` tip), and fails cleanly with the candidate list in piped, `--quiet`, or `--json` runs. `srz models` now marks loaded models `[LOADED]`, `srz doctor` reports non-interactive auto-resolution (`resolved_model` in `--json`), and cache/DB entries record the resolved model ID.
+- **Model-Agnostic Defaults, Hardware Advisor & Token Budgeting**: Removed `temperature: 0.3` from `/chat/completions` so backends use their own sampling defaults; replaced `TokenizerKind` model-name checks (`Gemma` / `Llama3` / `Cl100k`) with a single conservative estimator (`118%` margin); made `srz recommend`, `srz doctor`, and `srz config init` model-agnostic (RAM-tier context windows and generic launch commands only, omitting `model` and commenting out example profiles in generated `config.toml`). Note: `srz recommend --json` drops hardcoded model fields and `srz doctor --json` sets `llm.configured_model` to `null` when unset.
+- **Documentation & Dependency Updates**: Updated `README.md`, `quickstart.md`, `configuration.md`, `commands.md`, and streamlined `architecture.md` for readability; refreshed transitive crates in `Cargo.lock` (`hyper-rustls`, `jni`, `jni-macros`, `jobserver`, `rustc-hash`, `tracing`, `zlib-rs`, `block-buffer`, `cc`, `android_system_properties`, `windows-link`), dropped obsolete `combine`, `same-file`, `walkdir`, and `winapi-util`, and synced `deny.toml`.
+
+---
+
 ## v0.8.1
 
 ### Summary
