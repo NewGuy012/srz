@@ -40,7 +40,6 @@ Accepted by ingestion and compatible commands:
 | `--style <NAME>` | | `concise` (default), `bullets`, `detailed`, or custom `[styles.<name>]`. |
 | `--lang <LANG>` | | Output language for summaries and answers (e.g. `English`, `Japanese`). |
 | `--focus <TEXT>` | | Extra directive for the summary (kept outside `<source_document>` tags). |
-| `--tag <TAG>` | | Attach normalized lowercase tags on save, or filter `find`/`history`/`ask` (repeatable or comma-separated). |
 | `--model <MODEL>` | | Override configured LLM model name. |
 | `--base-url <URL>` | | OpenAI-compatible API base URL (default: `http://localhost:9931/v1`). |
 | `--api-key <KEY>` | | API key (prefer `OPENAI_API_KEY` or `config.toml`; CLI flag warns about shell history). |
@@ -49,15 +48,17 @@ Accepted by ingestion and compatible commands:
 | `--context-window <N>` | | Override server `n_ctx` (`> 0`, clamped to `2,048`–`2,097,152`). |
 | `--max-tokens <N>` | | Max completion tokens (`> 0`; defaults: `concise` `1536`, `bullets` `2048`, `detailed` `8192`, custom `2048`). |
 | `--open` | `-b` | Open the rendered HTML reader view in your default browser. |
-| `--output <FILE>` | `-o` | Write rendered output to an `.html` or `.md` file. |
+| `--output <FILE>` | `-o` | Write output to a file (`.html`/`.htm` renders HTML for summaries; other extensions write raw Markdown, and single-turn `ask -o` writes raw answer text). |
 | `--plain` | | Raw Markdown without ANSI colors or paging. |
 | `--paging <MODE>` | | Pager mode: `auto` (default), `always`, or `never`. |
 | `--stream` | | Stream tokens live to `stdout`. |
-| `--show-thinking` | `--thinking` | Stream raw reasoning trace to `stderr` (default: compact `💭 Thought for X.Xs` timer). |
+| `--show-thinking` (alias `--thinking`) | | Stream raw reasoning trace to `stderr` (default: compact `💭 Thought for X.Xs` timer). |
 | `--json` | | Emit machine-readable JSON on `stdout`. |
 | `--no-cache` | | Bypass cache for this run. |
 | `--quiet` | `-q` | Suppress spinners and non-essential progress lines. |
 | `--verbose` | `-v` | Show diagnostic timings and network logs. |
+
+> **Subcommand flag `--tag <TAG>`**: Available (repeatable or comma-separated) on `web`, `document`, `book`, `stdin`, `news`, `ask`, `find`, and `history`. Attaches normalized lowercase tags on save, or filters saved entries when querying.
 
 ---
 
@@ -67,7 +68,7 @@ Format detection stays scoped to `web` and `document`:
 
 - **`srz web <URL>`**: Accepts `http://` or `https://` URLs. Routes `youtube.com`/`youtu.be` to timed-text captions and chapters, `.pdf` URLs to the PDF extractor, and other pages through Mozilla Readability (`dom_smoothie`).
 - **`srz document <PATH>`**: Expands leading `~`, capped at **20 MB**. Detects PDF (`%PDF-`), EPUB (ZIP + container metadata), `.docx` (metadata + `Heading1`–`Heading6`), `.pptx` (slides + speaker notes), HTML, Markdown, JSON, and plain text by extension and magic bytes.
-- **`srz book "<TITLE>" [--author <A>]`**: Queries Open Library, Wikipedia, and DuckDuckGo concurrently; falls back to Open Library descriptions or model knowledge when needed.
+- **`srz book "<TITLE>" [--author <A>]`**: Queries Open Library and Wikipedia concurrently, falling back to DuckDuckGo if no strong match is found (and to Open Library descriptions or model knowledge when needed).
 - **`srz news [<TOPIC|URL|@BUNDLE> | --opml <PATH>]`**:
   - `-t, --timeframe <all|day|week|month>`: Recency filter (default `all` unless set by a `[feeds.*]` bundle).
   - `-l, --limit <N>`: Max articles (default `5` unless set by a bundle, max `50`).
@@ -93,7 +94,7 @@ Aliases: `srz tui`, `srz library`. Full-screen `crossterm` dashboard over saved 
 | `a` | Launch grounded `srz ask` chat on the selected item |
 | `y` / `c` | Copy summary Markdown to clipboard |
 | `d` | Delete selected summary |
-| `Ctrl+U` | Clear active search query |
+| `Ctrl+U` | Clear active search query (while in `/` search input) |
 | `Esc` / `q` | `Esc` exits search, clears filters, or quits; `q` quits immediately |
 | `Ctrl+C` / `Ctrl+D` / `Ctrl+Q` | Exit immediately |
 
@@ -113,7 +114,7 @@ srz ask -i                                                      # Interactive RE
 ```
 
 - **Source selectors** (mutually exclusive; `--author` requires `--book`): `--web <URL>`, `--document <PATH>`, `--book <TITLE>`, `--library <QUERY>`. `--tag <TAG>` works standalone or alongside `--library`; `--sources <1..=10>` caps matched entries (default `5`), using cached page text when available and saved summaries offline.
-- **Session management** (mutually exclusive): `--chats` (list), `--resume <ID>` (continue with original single or `srz://library?ids=...` context), `--show-chat <ID>` (print transcript), `--delete-chat <ID>`.
+- **Session management** (mutually exclusive with each other and with source flags): `--chats` (list), `--resume <ID>` (continue with original single or `srz://library?ids=...` context; accepts an optional `[QUESTION]` and enters interactive mode afterward), `--show-chat <ID>` (print transcript), `--delete-chat <ID>`.
 - Also honors `--json` and `-o` / `--output`.
 
 ---
@@ -128,7 +129,7 @@ srz stats                               # Streaks, time saved, top domains, P50/
 srz index [--open]                      # Build/open standalone HTML library dashboard
 ```
 
-`srz find` runs completely offline: strips stop words, matches all `--tag` filters (exact lowercase), uses an ASCII fast path with UTF-8 fallback, and scores `10×` title/author + `5×` tags + `1×` body/URL (newest ID breaks ties).
+`srz find` runs completely offline: strips stop words and single-character ASCII terms, matches all `--tag` filters (exact lowercase), uses an ASCII fast path with UTF-8 fallback, and scores `10×` title/author + `5×` tags (case-insensitive substring) + `1×` body/URL (newest ID breaks ties).
 
 ```bash
 srz export --format markdown -o ~/Obsidian/Vault/Summaries/  # YAML frontmatter per note (Obsidian/Logseq)
@@ -145,12 +146,12 @@ Markdown frontmatter includes `title`, `target_type`, `model`, `style`, `word_co
 ### Cache (`srz cache`)
 
 ```bash
-srz cache dir                     # Print cache path (~/.cache/srz)
+srz cache dir                     # Print cache path ($SRZ_CACHE_DIR / $XDG_CACHE_HOME / ~/.cache/srz)
 srz cache size                    # Disk usage by pages, search, summaries, and views
 srz cache prune                   # Enforce configured max_size_mb cap
 srz cache prune --older-than 14d  # Evict entries older than 14 days
 srz cache prune --max-size 500MB  # Evict down to explicit budget
-srz cache clean                   # Clear caches & views (aliases: clear, purge, wipe)
+srz cache clean                   # Clear cache tables (incl. caps) & views (aliases: clear, purge, wipe)
 srz cache clean --reset-db        # Delete and recreate srz.db (removes history & chats)
 ```
 
@@ -200,7 +201,7 @@ srz config init   # Create a hardware-tailored config.toml (0600, refuses to ove
 
 ## Configuration
 
-`srz` resolves its config file from `$SRZ_CONFIG`, then `$SRZ_CONFIG_PATH`, then `$XDG_CONFIG_HOME/srz/config.toml`, falling back to `~/.config/srz/config.toml` (or Windows equivalents).
+`srz` resolves its config file from `$SRZ_CONFIG`, then `$SRZ_CONFIG_PATH`, then `$XDG_CONFIG_HOME/srz/config.toml`, falling back to `~/.config/srz/config.toml` (or Windows `%APPDATA%\srz\config.toml` / `%USERPROFILE%\.config\srz\config.toml`), and finally `<temp_dir>/srz/config.toml` if no home directory is set.
 
 ### Example `config.toml`
 
@@ -265,7 +266,7 @@ auto_prune = true
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `max_size_mb` | integer | `500` | Disk budget across `srz.db` and `views/`; triggers LRU eviction. |
+| `max_size_mb` | integer | `500` | Disk budget across cached `srz.db` entries (`cache_pages`, `cache_search`, `cache_caps`, `cache_key_to_id`) and `views/` (excludes `history` and `chat_sessions`); triggers LRU eviction. |
 | `pages_ttl_days` | integer | `7` | Retention for cached webpages, transcripts, and PDF text. |
 | `news_ttl_hours` | integer | `2` | Short TTL for news/feeds (`0` disables news caching). |
 | `search_ttl_days` | integer | `14` | Retention for Open Library metadata and candidates. |
@@ -273,4 +274,4 @@ auto_prune = true
 | `views_ttl_days` | integer | `14` | Retention for opt-in `.html`/`.md` files in `views/`. |
 | `auto_prune` | boolean | `true` | Opportunistic cleanup (throttled to once per 24h via `.last_prune`). |
 
-> **Privacy**: Directories use `0700` and files use `0600`. `srz config init` uses exclusive creation and refuses to overwrite; loading rejects symlinks and warns on Unix if a config containing an `api_key` is group/world-readable (`mode & 0o077 != 0`). Views are only written when requested via `--open` or `-o`.
+> **Privacy**: Directories use `0700` and files use `0600`. `srz config init` uses exclusive creation and refuses to overwrite; loading rejects symlinks and warns on Unix if a config containing an `api_key` is accessible to group or other users (`mode & 0o077 != 0`). Views are only written when requested via `--open` or `-o`.

@@ -135,7 +135,7 @@ sequenceDiagram
 Every summarization request follows four steps:
 
 1. **Instant cache check**: `srz` computes a key from the target, active model, and summary style (plus an options hash when custom styles, `--lang`, or `--focus` are active). If found in `srz.db`, it returns the saved summary and reasoning immediately without network or AI calls and merges any new `--tag` values.
-2. **Bounded extraction & prompt fencing**: Size-capped readers strip ads, navigation, and boilerplate, cache the extracted text, and place external content inside `<source_document>` tags (escaping any look-alike closing tags) so untrusted text cannot act as instructions.
+2. **Bounded extraction & prompt fencing**: Size-capped readers strip boilerplate and ads, cache the extracted text, and place external content inside `<source_document>` tags (or `<reference_context>` / `<news_articles>` for books and news digests), escaping any look-alike closing tags so untrusted text cannot act as instructions.
 3. **One-pass streaming**: After sizing the prompt to the server's context window, `srz` streams tokens over SSE. While the model reasons, `stderr` displays a live status line (e.g., `💭 Thinking: ...` → `💭 Thought for 5.2s`), or the full trace with `--show-thinking`. Passing `--stream` prints line-buffered Markdown live; otherwise `stdout` stays clean for piping (`--plain`, `--json`) or opens in `$PAGER` (`less -RFX`) on an interactive terminal.
 4. **Atomic persistence**: Summaries, word counts, and reasoning notes commit together in one `redb` transaction. Standalone `.html` and `.md` files in `views/` are created only when requested via `--open` or `-o`.
 
@@ -166,8 +166,8 @@ flowchart TD
     DocSniff -- "HTML / MD / TXT / JSON" --> TextDoc["HTML Normalizer / Text"]
 ```
 
-- **Web & YouTube (`srz web`)**: Strips `<script>`, `<style>`, `<svg>`, and `<noscript>` blocks up front, extracts articles with Mozilla Readability (`dom_smoothie`), downloads `.pdf` URLs (up to 20 MB) into the PDF extractor, and pulls YouTube timed-text captions and description chapters (with English auto-translation fallback) without downloading video.
-- **Documents & Stdin (`srz document`, `srz stdin`)**: Reads local files up to 20 MB (`stdin` up to 10 MB) and identifies PDFs (`%PDF-`), Office/ebook archives (`PK\x03\x04` single-open ZIP inspection capped at 50 MB decompressed for EPUB, `.docx`, `.pptx`), HTML, Markdown, JSON, and plain text. PDF extraction cleans broken line breaks and trailing citation lists; `srz document` and `srz ask --document` share the same canonical `file://` cache entry.
+- **Web & YouTube (`srz web`)**: Extracts articles with Mozilla Readability (`dom_smoothie`, truncating Wikipedia HTML before reference sections first), skips `<script>`, `<style>`, `<svg>`, and `<noscript>` blocks during streaming HTML-to-Markdown conversion (`XmlScanner`), downloads `.pdf` URLs (up to 20 MB) into the PDF extractor, and pulls YouTube timed-text captions and description chapters (with English auto-translation fallback) without downloading video.
+- **Documents & Stdin (`srz document`, `srz stdin`)**: Reads local files up to 20 MB (`stdin` up to 10 MB) and identifies PDFs (`%PDF-`), Office/ebook archives (`PK\x03\x04` single-open ZIP inspection capped at 50 MB decompressed for EPUB, `.docx`, `.pptx`), HTML, Markdown, JSON, and plain text. PDF extraction cleans broken line breaks and trailing citation lists; `srz document` and `srz ask --document` share the same cache entry keyed by canonical path, byte length, and mtime (`{canonical_path}:{len}:{mtime_ms}`).
 - **Books (`srz book`)**: Probes your AI server while querying Open Library and Wikipedia concurrently (falling back to DuckDuckGo only if needed). It cuts reference/bibliography sections early, focuses on plot/synopsis (fiction) or overview/themes (non-fiction), and falls back to Open Library's editorial description before relying on model memory.
 - **News (`srz news`)**: Aggregates Google News RSS queries, RSS/Atom/JSON feeds, `@bundle` groups (`[feeds.*]`), or `--opml` files with round-robin interleaving. Google News `CBMi` links decode offline without extra HTTP redirect hops, articles scrape concurrently, and paywalled sites fall back to feed snippets.
 - **Grounded Q&A & Library Search (`srz ask`, `srz find`)**:
@@ -182,13 +182,13 @@ flowchart TD
 
 `srz` reads host RAM and CPU info safely via native OS interfaces (`sysctl` on macOS, `/proc/meminfo` on Linux, PowerShell/WMI on Windows) to power `srz recommend` and `srz config init`. Both commands are model-agnostic: they recommend a context window (`8k` / `32k` / `64k` / `128k`) for your RAM tier (see the [Hardware Tier Reference Matrix](index.md#hardware-tier-reference-matrix)).
 
-At runtime, when `model` is unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` queries the AI server for its context window (`n_ctx`, clamped between `2,048` and `2,097,152`; if a multi-model router reports `n_ctx: 0`, `srz` issues a per-model lookup) and computes usable prompt room:
+At runtime, when `model` is unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` queries the AI server for its context window (`/props?model=...` then `/props`, `/api/show` for Ollama, or `/v1/models` if `n_ctx` is missing or `0`), clamping `n_ctx` between `2,048` and `2,097,152`, and computes usable prompt room:
 
 ```text
 usable = n_ctx - (max_completion + system_margin + cushion)
 ```
 
-- **`max_completion`**: Uses `--max-tokens` or your active style preset (`1,536` for `concise`, `2,048` for `bullets` or custom styles, `8,192` for `detailed`; falling back to `(n_ctx / 4).clamp(1024, 8192)` if unset/zero), capped at `n_ctx / 3`.
+- **`max_completion`**: Uses `--max-tokens` or your active style preset (`1,536` for `concise`, `2,048` for `bullets` or custom styles, `8,192` for `detailed`; direct callers passing unset/zero fall back to `(n_ctx / 4).clamp(1024, 8192)`), capped at `n_ctx / 3`.
 - **`system_margin` & `cushion`**: Reserves `500` tokens for instructions/tags plus a 5% buffer (`200`–`1,600` tokens) so minor tokenizer variance never overflows the server.
 - **`srz ask` split**: Reserves 50% of `usable` for retrieved passages and 40% for recent conversation turns.
 
@@ -202,7 +202,7 @@ If a document fits within `usable`, it goes straight to the model untouched. If 
 2. Preserves the opening intro (**up to 25%**), closing conclusion (**up to 15%**), and heading outline (**up to 30%**).
 3. Fills the remaining budget with the highest-scoring middle paragraphs matching the document's core topics (centroid BM25), joined by `...` in reading order.
 
-For output, zero-copy SSE parsing reads chunks directly from the socket, `--stream` buffers complete lines across code fences so terminal Markdown styles never tear mid-word, HTTP requests request `gzip` compression with bounded decompression, and `stdout` remains isolated from `stderr` progress and file links.
+For output, zero-copy SSE parsing reads chunks directly from the socket, `--stream` buffers complete lines across code fences so terminal Markdown styles never tear mid-word, web/feed fetches request `gzip` compression with bounded decompression (while SSE LLM requests send `Accept-Encoding: identity`), and `stdout` remains isolated from `stderr` progress and file links.
 
 ---
 
@@ -237,7 +237,7 @@ graph TD
 | **`cache_caps`** | **7 days** | TTL / Model change | Probed server `n_ctx` and capabilities. |
 | **`views/`** | **14 days** | TTL / Disk LRU | Opt-in HTML/Markdown views with collision-safe `{slug}-{hash8}` names. |
 
-ACID transactions keep writes crash-safe while allowing concurrent readers without a background database daemon. When temporary caches exceed the **500 MB** budget (configurable in `config.toml`), an opportunistic 24-hour auto-prune evicts the oldest cache records by timestamp without touching `history` or `chat_sessions`.
+ACID transactions keep writes crash-safe while allowing concurrent readers without a background database daemon. `srz cache clean` clears temporary cache tables (`cache_key_to_id`, `cache_pages`, `cache_search`, `cache_caps`) and `views/` without touching `history` or `chat_sessions`. When temporary caches exceed the **500 MB** budget (configurable in `config.toml`), an opportunistic 24-hour auto-prune evicts the oldest cache records by timestamp without touching `history` or `chat_sessions`.
 
 ---
 
@@ -246,9 +246,9 @@ ACID transactions keep writes crash-safe while allowing concurrent readers witho
 `srz` layers compile-time safety, local isolation, and network defenses:
 
 - **100% Safe Rust**: `#![forbid(unsafe_code)]`, zero non-test `.unwrap()`/`.expect()`, and `deny.toml` supply-chain checks.
-- **Private Storage & Safe I/O**: Zero telemetry, `0700`/`0600` owner-only permissions, `api_key` `Debug` redaction and Unix permission warnings, symlink rejection, FD-based TOCTOU checks on document loads, exclusive `config init`, atomic temp-file swaps (`sync_all` + rename), and YAML/CSV formula-injection neutralization on export.
-- **Prompt, Terminal & Display Isolation**: Wraps untrusted text and titles in `<source_document>` boundaries (escaping look-alike closing tags), applies `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;` CSP to HTML views, strips unsafe ANSI/CSI/OSC/ESC-smuggling/BiDi escapes from terminal output, pins macOS helpers (`/usr/bin/open`, `/usr/bin/pbcopy`), reaps child processes, and restores TUI state via RAII.
-- **Network, Parser & Update Hardening**: Pins TLS `>= 1.2` and validates public URLs plus resolved DNS sockets (`PublicDnsResolver`, blocking private, loopback, link-local, CGNAT, metadata, dotless, ULA, site-local, and IPv6 transition targets). Rejects encrypted PDFs upfront (`/Encrypt` pre-flight + post-load guard) and bounds reads and decompression (`10 MB` web/stdin, `20 MB` files/PDFs, `50 MB` decompressed ZIPs and extracted PDF text, `120 MiB` `tar.gz` stream, `16,384` archive entries, bounded `flate2` gzip). LLM clients forbid URL credentials, redirects, and sending an `api_key` over cleartext non-loopback HTTP; `srz upgrade` enforces HTTPS-only public redirects, SHA-256 verification, SLSA Build Level 3 provenance, and automatic rollback.
+- **Private Storage & Safe I/O**: Zero telemetry, `0700`/`0600` owner-only permissions, `api_key` `Debug` redaction and Unix permission warnings, symlink rejection on config, database, OPML, and writes, FD-based TOCTOU checks on file loads, exclusive `config init`, atomic temp-file swaps (`sync_all` + rename), CSV formula-injection neutralization, and strict YAML string escaping on export.
+- **Prompt, Terminal & Display Isolation**: Wraps untrusted text and titles in `<source_document>` boundaries (or `<reference_context>` / `<news_articles>` for books and news, escaping look-alike closing tags), applies `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;` CSP to summary HTML views (and `script-src 'unsafe-inline';` without `img-src` on the offline `index.html` dashboard), strips unsafe ANSI/CSI/OSC/ESC-smuggling/BiDi escapes from terminal output, pins macOS helpers (`/usr/bin/open`, `/usr/bin/pbcopy`), reaps child processes, and restores TUI state via RAII and a panic hook.
+- **Network, Parser & Update Hardening**: Pins TLS `>= 1.2` and validates public URLs plus resolved DNS sockets (`PublicDnsResolver`, blocking private, loopback, link-local, CGNAT, metadata, dotless, ULA, site-local, and IPv6 transition targets). Rejects encrypted PDFs upfront (`/Encrypt` pre-flight + post-load guard) and bounds reads and decompression (`10 MB` web/stdin, `20 MB` files/PDFs, `50 MB` decompressed document ZIPs and extracted PDF text, `128 MiB` release ZIPs with a `100 MiB` binary entry cap, `120 MiB` `tar.gz` stream, `16,384` archive entries, bounded `flate2` gzip). LLM clients forbid URL credentials, redirects, and sending an `api_key` over cleartext non-loopback HTTP; `srz upgrade` enforces HTTPS-only redirects to allowlisted GitHub hosts, SHA-256 verification, a `--version` sanity check, and automatic rollback (CI releases also attach SLSA Build Level 3 provenance verified via `gh attestation verify`).
 
 ---
 
