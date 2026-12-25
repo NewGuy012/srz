@@ -100,6 +100,7 @@ cargo install --path .
 - **macOS / Windows**: Install [Llama-macOS](https://github.com/ggml-org/Llama-macOS) or [Llama-Windows](https://github.com/ggml-org/Llama-Windows) and load any model. `srz` connects to `http://localhost:9931/v1` by default.
 - **Linux**: Run `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp).
 - **Other backends**: Ollama, LM Studio, vLLM, or cloud APIs (OpenAI, Anthropic, Google Gemini, Groq, etc.).
+- **Recommended models**: See the [Hardware Tier Reference Matrix](https://newguy012.github.io/srz/#hardware-tier-reference-matrix) for up-to-date `llama.cpp` (`ggml-org`) picks by RAM tier.
 
 > [!NOTE]
 > When `model` is omitted, `srz` auto-detects the active model from `/v1/models` (or prompts if multiple are available) and leaves sampling defaults such as `temperature` to your server.

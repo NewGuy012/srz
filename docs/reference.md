@@ -166,7 +166,7 @@ srz doctor             # Ping backend, verify model, n_ctx, DB, and cache health
 srz models             # List backend models
 ```
 
-See the [Hardware Tier Reference Matrix](index.md#hardware-tier-reference-matrix) for RAM-to-context guidance. `srz doctor` checks live `n_ctx` against your tier recommendation and suggests adjustments without prompting interactively.
+See the [Hardware Tier Reference Matrix](index.md#hardware-tier-reference-matrix) for RAM-to-model and context guidance. `srz doctor` checks live `n_ctx` against your tier recommendation and suggests adjustments without prompting interactively.
 
 ### Self-Upgrades (`srz upgrade`)
 
