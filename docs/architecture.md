@@ -182,7 +182,7 @@ flowchart TD
 
 `srz` reads host RAM and CPU info safely via native OS interfaces (`sysctl` on macOS, `/proc/meminfo` on Linux, PowerShell/WMI on Windows) to power `srz recommend` and `srz config init`. Both commands are model-agnostic: they recommend a context window (`8k` / `32k` / `64k` / `128k`) for your RAM tier (see the [Hardware Tier Reference Matrix](index.md#hardware-tier-reference-matrix)).
 
-At runtime, when `model` is unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` queries the AI server for its context window (`/props?model=...` then `/props`, `/api/show` for Ollama, or `/v1/models` if `n_ctx` is missing or `0`), clamping `n_ctx` between `2,048` and `2,097,152`, and computes usable prompt room:
+At runtime, when `model` is unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` probes local servers live on each run for their context window (`/props?model=...` then `/props`, `/api/show` for Ollama, or `/v1/models` if `n_ctx` is missing or `0`) so runner changes take effect immediately—never skipping probes even when `context_window` is configured. If a configured `context_window` exceeds the live local `n_ctx`, `srz` clamps down to live `n_ctx` to prevent server overflows (while honoring intentional caps `<=` live `n_ctx`). `srz` clamps `n_ctx` between `2,048` and `2,097,152`, emits an upfront backend-aware `⚠` warning on `stderr` when local context is mismatched, compressed below your hardware tier, or `<= 8k` on `32k+` hardware, and computes usable prompt room:
 
 ```text
 usable = n_ctx - (max_completion + system_margin + cushion)
@@ -218,8 +218,7 @@ graph TD
         DB --> T3["chat_sessions: multi-turn Q&A transcripts"]
         DB --> T4["cache_pages: web, YouTube & PDF text"]
         DB --> T5["cache_search: Open Library & search results"]
-        DB --> T6["cache_caps: server n_ctx & model info"]
-        DB --> T7["meta: ID sequences & schema metadata"]
+        DB --> T6["meta: ID sequences & schema metadata"]
     end
 
     subgraph Cache["~/.cache/srz/ (0700)"]
@@ -234,10 +233,9 @@ graph TD
 | **`chat_sessions`** | Permanent | `--delete-chat` / `--reset-db` | Persisted multi-turn `srz ask` conversations. |
 | **`cache_pages`** | **7 days** (News: **2 hours**) | TTL / Bounded LRU | Extracted webpage, YouTube transcript, and PDF text. |
 | **`cache_search`** | **14 days** | TTL / Bounded LRU | Open Library metadata and candidate lists. |
-| **`cache_caps`** | **7 days** | TTL / Model change | Probed server `n_ctx` and capabilities. |
 | **`views/`** | **14 days** | TTL / Disk LRU | Opt-in HTML/Markdown views with collision-safe `{slug}-{hash8}` names. |
 
-ACID transactions keep writes crash-safe while allowing concurrent readers without a background database daemon. `srz cache clean` clears temporary cache tables (`cache_key_to_id`, `cache_pages`, `cache_search`, `cache_caps`) and `views/` without touching `history` or `chat_sessions`. When temporary caches exceed the **500 MB** budget (configurable in `config.toml`), an opportunistic 24-hour auto-prune evicts the oldest cache records by timestamp without touching `history` or `chat_sessions`.
+ACID transactions keep writes crash-safe while allowing concurrent readers without a background database daemon. `srz cache clean` clears temporary cache tables (`cache_key_to_id`, `cache_pages`, `cache_search`, plus any legacy `cache_caps` table) and `views/` without touching `history` or `chat_sessions`. When temporary caches exceed the **500 MB** budget (configurable in `config.toml`), an opportunistic 24-hour auto-prune evicts the oldest cache records by timestamp without touching `history` or `chat_sessions`.
 
 ---
 

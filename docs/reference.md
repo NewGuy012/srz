@@ -208,7 +208,7 @@ srz config init   # Create a hardware-tailored config.toml (0600, refuses to ove
 ```toml
 base_url = "http://localhost:9931/v1"
 # model = "<model-id>"   # Auto-detected from /v1/models when omitted
-context_window = 65536
+# context_window = 65536 # Probed live on local servers; oversized values clamp to live n_ctx
 api_key = ""
 style = "concise"        # concise, bullets, detailed, or [styles.<name>]
 # lang = "English"       # Optional default output language

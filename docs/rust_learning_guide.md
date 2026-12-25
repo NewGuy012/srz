@@ -61,7 +61,7 @@ Following the pedagogical progression of the official [Rust Book](https://doc.ru
     - [12.3 Mathematical Compile-Time Safety: `#![forbid(unsafe_code)]`](#123-mathematical-compile-time-safety-forbidunsafe_code)
     - [12.4 Layered Host Hardware Profiling Without FFI or `unsafe`](#124-layered-host-hardware-profiling-without-ffi-or-unsafe)
     - [12.5 The Mathematical Invariant of Dynamic Context Budgeting](#125-the-mathematical-invariant-of-dynamic-context-budgeting)
-    - [12.6 Model-Aware Caching & Invalidation in Embedded Storage](#126-model-aware-caching--invalidation-in-embedded-storage)
+    - [12.6 Live Local Capability Probing & Budget Clamping](#126-live-local-capability-probing--budget-clamping)
     - [12.7 Dependency Pruning & Zero-Cost Parsing: How and Why `srz` Removed `scraper`](#127-dependency-pruning--zero-cost-parsing-how-and-why-srz-removed-scraper)
     - [12.8 Zero-Dependency Systems Modules (`XmlScanner`, `ZipReader`, `sha256_hex`)](#128-zero-dependency-systems-modules-xmlscanner-zipreader-sha256)
     - [12.9 State-Machine Markdown & XSS-Safe URL Filtering (`ui::markdown`)](#129-state-machine-markdown--xss-safe-url-filtering-uimarkdown)
@@ -1020,26 +1020,25 @@ Rust tasks spawned onto Tokio run cooperatively. An application can comfortably 
   ```
 - 📖 **The Rust Book Reference:** [Chapter 5.3: Method Syntax](https://doc.rust-lang.org/book/ch05-03-method-syntax.html) and [Chapter 3.2: Data Types (Integer Overflow)](https://doc.rust-lang.org/book/ch03-02-data-types.html)
 
-<a id="126-model-aware-caching--invalidation-in-embedded-storage"></a>
-### 12.6 Model-Aware Caching & Invalidation in Embedded Storage
-- 💡 **Simple Analogy:** A library card catalog that immediately updates a shelf note if a book is replaced with a revised edition.
-- 💡 **The "Click" Moment: Deterministic Schema Migration & Invalidation:** Probing server properties on every single CLI invocation would add 10–30ms of network latency. To eliminate this, `srz` caches server capabilities (`n_ctx`, `model_id`) in the unified embedded storage (`srz.db`). If the user switches models in Ollama or `llama.cpp`, the cached model string mismatches: the cache automatically invalidates the stale entry and executes a fresh probe.
-- 🔍 **Real Code in `srz` ([src/storage/cache.rs](https://github.com/NewGuy012/srz/blob/master/src/storage/cache.rs#L599-L613)):**
+<a id="126-live-local-capability-probing--budget-clamping"></a>
+### 12.6 Live Local Capability Probing & Budget Clamping
+- 💡 **Simple Analogy:** Checking the fuel gauge right before every trip instead of trusting a sticky note from last Tuesday.
+- 💡 **The "Click" Moment: Freshness Over Stale Caching:** Caching `n_ctx` on disk by `(endpoint, model_id)` breaks whenever a user bumps context length (say `4k` → `64k`) in a local runner UI without changing the model ID. Because loopback probes take only a millisecond or two and overlap with network fetches, `srz` probes local servers live on every run and tracks whether `n_ctx` was actually detected via a `#[serde(skip)]` flag (`n_ctx_detected`). If a configured `context_window` exceeds the live `n_ctx`, `srz` clamps down to live `n_ctx` and emits an upfront backend-aware warning on `stderr` rather than overflowing the server.
+- 🔍 **Real Code in `srz` ([src/engine/llm.rs](https://github.com/NewGuy012/srz/blob/master/src/engine/llm.rs)):**
   ```rust
-  pub fn get_server_capabilities(
-      &self,
-      endpoint: &str,
-      model: &str,
-  ) -> Option<ServerCapabilities> {
-      let db = self.cached_db()?;
-      let caps: ServerCapabilities =
-          db.get_cached_json(CacheTable::Caps, endpoint, self.policy.caps_ttl)?;
-      if caps.model_id == model {
-          Some(caps)
-      } else {
-          let _ = db.remove_cached_entry(CacheTable::Caps, endpoint);
-          None
-      }
+  pub(crate) fn budget(&self) -> DynamicBudget {
+      let live = self
+          .capabilities
+          .as_ref()
+          .filter(|c| c.n_ctx_detected)
+          .map(|c| c.n_ctx);
+      let n_ctx = match (self.context_window_override.map(clamp_context_window), live) {
+          (Some(configured), Some(probed)) => configured.min(probed),
+          (Some(configured), None) => configured,
+          (None, Some(probed)) => probed,
+          (None, None) => 32_768,
+      };
+      DynamicBudget::new(n_ctx, Some(self.max_tokens))
   }
   ```
 - 📖 **The Rust Book Reference:** [Chapter 16.3: Shared-State Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html) and [Chapter 9.2: Recoverable Errors](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html)
