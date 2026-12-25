@@ -3,7 +3,7 @@ authors = ["Moses Yoo"]
 language = "en"
 title = "srz Documentation"
 description = "Fast, modular CLI to summarize webpages, documents, books, and live news using local LLMs"
-src = "docs/src"
+src = "docs"
 
 [build]
 build-dir = "site"
@@ -16,7 +16,7 @@ command = "mdbook-mermaid"
 
 [output.html]
 git-repository-url = "https://github.com/NewGuy012/srz"
-edit-url-template = "https://github.com/NewGuy012/srz/edit/master/docs/src/{path}"
+edit-url-template = "https://github.com/NewGuy012/srz/edit/master/docs/{path}"
 site-url = "/srz/"
 mathjax-support = false
 sidebar-header-nav = false

@@ -95,10 +95,10 @@ esac
 
 TAG="v${NEW_VER}"
 
-# Ensure no uncommitted edits (other than docs/src/changelog.md) are left out of the release tag
-DIRTY_FILES=$(git status --porcelain --untracked-files=no | grep -v ' docs/src/changelog\.md$' || true)
+# Ensure no uncommitted edits (other than docs/changelog.md) are left out of the release tag
+DIRTY_FILES=$(git status --porcelain --untracked-files=no | grep -v ' docs/changelog\.md$' || true)
 if [ -n "${DIRTY_FILES}" ]; then
-  echo "Error: Working tree has uncommitted changes outside docs/src/changelog.md:" >&2
+  echo "Error: Working tree has uncommitted changes outside docs/changelog.md:" >&2
   echo "${DIRTY_FILES}" >&2
   exit 1
 fi
@@ -169,8 +169,8 @@ if [ "${CURRENT_VER}" != "${NEW_VER}" ]; then
 fi
 
 # Warn if changelog lacks exact heading for this release tag
-if [ -f "docs/src/changelog.md" ] && ! grep -Fxq "## ${TAG}" docs/src/changelog.md; then
-  echo "Warning: No section '## ${TAG}' found in docs/src/changelog.md (CI will auto-generate notes)."
+if [ -f "docs/changelog.md" ] && ! grep -Fxq "## ${TAG}" docs/changelog.md; then
+  echo "Warning: No section '## ${TAG}' found in docs/changelog.md (CI will auto-generate notes)."
 fi
 
 if [ "${DRY_RUN}" = "true" ]; then
@@ -179,13 +179,13 @@ if [ "${DRY_RUN}" = "true" ]; then
   exit 0
 fi
 
-if git diff --quiet Cargo.toml Cargo.lock && { [ ! -f "docs/src/changelog.md" ] || git diff --quiet docs/src/changelog.md; }; then
+if git diff --quiet Cargo.toml Cargo.lock && { [ ! -f "docs/changelog.md" ] || git diff --quiet docs/changelog.md; }; then
   echo "==> No release file changes to commit."
 else
   echo "==> Committing release prep..."
   git add Cargo.toml Cargo.lock
-  if [ -f "docs/src/changelog.md" ] && ! git diff --quiet docs/src/changelog.md; then
-    git add docs/src/changelog.md
+  if [ -f "docs/changelog.md" ] && ! git diff --quiet docs/changelog.md; then
+    git add docs/changelog.md
   fi
   git commit -m "chore: bump version to ${TAG}"
 fi

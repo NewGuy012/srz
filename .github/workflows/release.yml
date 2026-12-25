@@ -237,13 +237,13 @@ jobs:
           echo "exists=false" >> "$GITHUB_OUTPUT"
 
           mkdir -p dist
-          echo "Extracting release notes for ${VERSION} from docs/src/changelog.md..."
+          echo "Extracting release notes for ${VERSION} from docs/changelog.md..."
           awk -v ver="${VERSION}" '
             $0 == "## " ver { found=1; next }
             found && /^## / { exit }
             found && /^---/ { exit }
             found { print }
-          ' docs/src/changelog.md > dist/release_notes.md
+          ' docs/changelog.md > dist/release_notes.md
 
           TRIMMED_NOTES=$(tr -d '[:space:]' < dist/release_notes.md)
           if [ -n "${TRIMMED_NOTES}" ]; then
