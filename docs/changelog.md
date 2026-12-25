@@ -22,6 +22,19 @@ All notable changes to `srz` are documented in this file.
 
 ---
 
+## v0.8.3
+
+### Summary
+
+> Switches local `n_ctx` detection to live per-run probing, clamps oversized `context_window` overrides to prevent server overflows, replaces post-output dim tips with upfront tiered backend-aware `⚠` warnings across all LLM commands, and streamlines documentation with a 6-tier `ggml-org` model matrix.
+
+### Changes
+- **Live Local `n_ctx` Probing & Override Clamping**: Probes local LLM servers live on every run (even when `context_window` is configured) so runner context changes—such as switching `4k` → `64k` on the same model—take effect immediately without stale cache entries. When a configured `context_window` exceeds live local `n_ctx`, `srz` clamps down to live `n_ctx` to prevent server overflows while honoring intentional lower caps silently. `srz config init` now comments out `# context_window` so auto-detection stays active by default, and legacy `cache_caps` tables are dropped automatically on prune or `srz cache clean`.
+- **Upfront Low-Context Warnings & Diagnostics**: Replaces the post-output dim `💡 Tip` (which only ran in `summarize_document` and skipped documents above 70% of the hardware recommendation) with a single upfront backend-aware `⚠` warning on `stderr` across summarization, book, news, and Q&A (`srz ask`) runs. Fires immediately when local `n_ctx` is `<= 8k` on `32k+` hardware, when an override is clamped, or whenever input/history is compressed below your hardware tier (suppressed on `--quiet` and `--json`), with runner-specific guidance for `llama.cpp`, Ollama, and other OpenAI-compatible servers. `srz doctor` now reports override clamping and the same backend-aware guidance. Note: removes the deprecated `hint` field from `LlmOutput` and `SummaryOutcome` JSON output.
+- **Documentation Streamlining & Model Matrix**: Flattened `docs/src/` into `docs/`, consolidated chapters into `index.md`, `reference.md`, `architecture.md` (including security controls), and `rust_learning_guide.md`, removed superseded docs and the standalone security audit log, refreshed `README.md`, and added a 6-tier `ggml-org` (`llama.cpp`) model recommendation matrix in `docs/index.md` linked from `README.md` and `docs/reference.md`.
+
+---
+
 ## v0.8.2
 
 ### Summary
