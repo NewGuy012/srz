@@ -254,7 +254,7 @@ jobs:
 
       - name: Create GitHub Release with Changelog Notes
         if: steps.changelog.outputs.exists != 'true' && steps.changelog.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.verify-version.outputs.version }}
           name: ${{ needs.verify-version.outputs.version }}
@@ -265,7 +265,7 @@ jobs:
 
       - name: Create GitHub Release with Auto-generated Notes
         if: steps.changelog.outputs.exists != 'true' && steps.changelog.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.verify-version.outputs.version }}
           name: ${{ needs.verify-version.outputs.version }}
@@ -305,7 +305,7 @@ jobs:
             dist/srz-*.zip
 
       - name: Attach Compiled Binaries & Checksums
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.verify-version.outputs.version }}
           prerelease: ${{ needs.verify-version.outputs.is_prerelease == 'true' }}
