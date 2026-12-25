@@ -1327,7 +1327,7 @@ impl Config {
 # Default local LLM endpoint (Llama-macOS, Llama-Windows, llama.cpp, Ollama)
 base_url = "http://localhost:9931/v1"
 # model = "<model-id>"  # Auto-detected from /v1/models when omitted
-context_window = {}
+# context_window = {}  # Auto-detected from local server when omitted
 api_key = ""
 
 # Default summary style: concise (default), detailed, bullets, or custom [styles.<name>]
@@ -1414,6 +1414,7 @@ mod tests {
             Some("http://localhost:9931/v1")
         );
         assert_eq!(cfg.settings.model, None);
+        assert_eq!(cfg.settings.context_window, None);
         assert_eq!(cfg.settings.style.as_deref(), Some("concise"));
         assert_eq!(cfg.settings.max_tokens, None);
         assert!(cfg.profiles.is_empty());

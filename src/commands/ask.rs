@@ -45,16 +45,20 @@ enum AskCorpus {
 }
 
 impl AskCorpus {
+    fn token_count(&self) -> usize {
+        match self {
+            Self::Single(content) => count_tokens(content),
+            Self::Multi(sources) => sources
+                .iter()
+                .map(|(_, title, content)| count_tokens(title) + count_tokens(content) + 16)
+                .sum(),
+        }
+    }
+
     fn fits_within(&self, max_tokens: usize) -> bool {
         match self {
             Self::Single(content) => fits_within(content, max_tokens),
-            Self::Multi(sources) => {
-                sources
-                    .iter()
-                    .map(|(_, title, content)| count_tokens(title) + count_tokens(content) + 16)
-                    .sum::<usize>()
-                    <= max_tokens
-            }
+            Self::Multi(_) => self.token_count() <= max_tokens,
         }
     }
 }
@@ -539,6 +543,7 @@ pub(super) async fn handle_ask(
     let safe_title = sanitize_title(&title);
     let budget = llm.budget();
     let corpus_fits_fully = corpus.fits_within(budget.ask_doc_budget);
+    llm.warn_context_if_needed((!corpus_fits_fully).then(|| corpus.token_count()));
     let mut history_turn_tokens: Vec<usize> = history
         .iter()
         .map(|(q, a)| count_tokens(q) + count_tokens(a))
@@ -801,6 +806,9 @@ async fn ask_turn(
     if history.len().saturating_sub(start_idx) > MAX_ASK_HISTORY_TURNS {
         start_idx = history.len() - MAX_ASK_HISTORY_TURNS;
     }
+    if start_idx > 0 {
+        llm.warn_context_if_needed(Some(turn_tokens.iter().copied().sum()));
+    }
     let history_slice = &history[start_idx..];
 
     let base_prompt = match ctx.corpus {
@@ -868,7 +876,6 @@ async fn ask_turn(
                 &output.content,
                 paging,
                 ctx.args.plain,
-                None,
                 None,
             )?;
         } else {

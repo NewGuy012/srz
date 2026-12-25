@@ -463,7 +463,7 @@ fn run_browse(args: &Cli, cache: &Cache) -> Result<()> {
                 if let Err(err) = init_llm(args).and_then(|mut llm| {
                     block_on(async {
                         resolve_llm_model(&mut llm, args).await?;
-                        let llm = llm.init_with_capabilities(Some(cache)).await;
+                        let llm = llm.init_with_capabilities().await;
                         handle_ask(
                             &AskSource::LibraryId(id),
                             None,
@@ -512,7 +512,7 @@ async fn execute_async_action(
     let (summary_result, action_tags) = match action {
         ResolvedAction::Web { url, tags } => {
             let (llm, page_res) = join2(
-                llm.init_with_capabilities(Some(cache)),
+                llm.init_with_capabilities(),
                 fetch_url_content(url, &scraper, cache, true),
             )
             .await;
@@ -528,7 +528,7 @@ async fn execute_async_action(
             tags,
         } => {
             let (llm, prep) = join2(
-                llm.init_with_capabilities(Some(cache)),
+                llm.init_with_capabilities(),
                 prepare_book_query(title, *author, &scraper, cache),
             )
             .await;
@@ -538,7 +538,7 @@ async fn execute_async_action(
             )
         }
         other => {
-            let llm = llm.init_with_capabilities(Some(cache)).await;
+            let llm = llm.init_with_capabilities().await;
             match other {
                 ResolvedAction::Ask {
                     source,

@@ -1,5 +1,4 @@
 use crate::config::{NewsTimeframe, PromptOptions, SECS_PER_DAY};
-use crate::engine::ServerCapabilities;
 use crate::fs_util;
 use crate::scraper::ScrapedPage;
 use crate::sources::search::{BookMetadata, SearchResult};
@@ -48,7 +47,6 @@ pub struct CachePolicy {
     pub search_ttl: Duration,
     pub summaries_ttl: Duration,
     pub views_ttl: Duration,
-    pub caps_ttl: Duration,
     pub max_bytes: u64,
     pub auto_prune_interval: Duration,
 }
@@ -61,7 +59,6 @@ impl Default for CachePolicy {
             search_ttl: Duration::from_secs(14 * SECS_PER_DAY),
             summaries_ttl: Duration::from_secs(90 * SECS_PER_DAY),
             views_ttl: Duration::from_secs(14 * SECS_PER_DAY),
-            caps_ttl: Duration::from_secs(7 * SECS_PER_DAY),
             max_bytes: 500 * 1024 * 1024,
             auto_prune_interval: Duration::from_secs(SECS_PER_DAY),
         }
@@ -403,7 +400,6 @@ impl Cache {
                     .prune_cache_with_ttls(
                         self.policy.pages_ttl,
                         self.policy.search_ttl,
-                        self.policy.caps_ttl,
                         Some(self.policy.summaries_ttl),
                     )
                     .map_err(std::io::Error::other)?);
@@ -595,26 +591,6 @@ impl Cache {
             ttl,
         )
     }
-
-    pub fn get_server_capabilities(
-        &self,
-        endpoint: &str,
-        model: &str,
-    ) -> Option<ServerCapabilities> {
-        let db = self.cached_db()?;
-        let caps: ServerCapabilities =
-            db.get_cached_json(CacheTable::Caps, endpoint, self.policy.caps_ttl)?;
-        if caps.model_id == model {
-            Some(caps)
-        } else {
-            let _ = db.remove_cached_entry(CacheTable::Caps, endpoint);
-            None
-        }
-    }
-
-    pub fn set_server_capabilities(&self, caps: &ServerCapabilities) {
-        self.set_json(CacheTable::Caps, &caps.endpoint, caps);
-    }
 }
 
 #[cfg(test)]
@@ -673,31 +649,6 @@ mod tests {
                 .get_book_metadata("  the hobbit ", None)
                 .unwrap()
                 .is_some()
-        );
-
-        let caps = ServerCapabilities {
-            endpoint: "http://localhost:9931".into(),
-            model_id: "gemma-4".into(),
-            n_ctx: 32768,
-            backend_kind: "llama.cpp".into(),
-        };
-        cache.set_server_capabilities(&caps);
-        assert_eq!(
-            cache
-                .get_server_capabilities("http://localhost:9931", "gemma-4")
-                .unwrap()
-                .n_ctx,
-            32768
-        );
-        assert!(
-            cache
-                .get_server_capabilities("http://localhost:9931", "other")
-                .is_none()
-        );
-        assert!(
-            cache
-                .get_server_capabilities("http://localhost:9931", "gemma-4")
-                .is_none()
         );
         drop(cache);
 

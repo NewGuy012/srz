@@ -1,3 +1,4 @@
+use crate::system::hardware::{HardwareProfile, format_context_tokens};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6,13 +7,18 @@ pub struct ServerCapabilities {
     pub model_id: String,
     pub n_ctx: usize,
     pub backend_kind: String,
+    #[serde(skip)]
+    pub(crate) n_ctx_detected: bool,
 }
 
 const MIN_CONTEXT_WINDOW: usize = 2_048;
 const MAX_CONTEXT_WINDOW: usize = 2_097_152;
+const SEVERELY_LOW_CONTEXT: usize = 8_192;
+const SEVERELY_LOW_MIN_RECOMMENDED: usize = 32_768;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DynamicBudget {
+    #[cfg(test)]
     pub n_ctx: usize,
     pub max_completion: u32,
     pub single_pass_threshold: usize,
@@ -36,6 +42,7 @@ impl DynamicBudget {
         let usable = n_ctx.saturating_sub(overhead);
 
         Self {
+            #[cfg(test)]
             n_ctx,
             max_completion,
             single_pass_threshold: usable,
@@ -48,6 +55,88 @@ impl DynamicBudget {
 #[inline]
 pub(crate) fn clamp_context_window(n: usize) -> usize {
     n.clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW)
+}
+
+fn format_input_tokens(tokens: usize) -> String {
+    if tokens >= 1000 {
+        format!("~{}k tokens", (tokens + 500) / 1000)
+    } else {
+        format!("{tokens} tokens")
+    }
+}
+
+pub(crate) fn backend_context_hint(backend_kind: &str, target_ctx: usize) -> String {
+    match backend_kind {
+        "llama.cpp" => {
+            format!(
+                "Raise context length in your LLM runner (or pass -c {target_ctx} to llama-server)"
+            )
+        }
+        "ollama" => {
+            format!("Raise context length in Ollama (or set OLLAMA_CONTEXT_LENGTH={target_ctx})")
+        }
+        _ => format!(
+            "Raise context length in your LLM runner to {}",
+            format_context_tokens(target_ctx)
+        ),
+    }
+}
+
+/// Formats an upfront warning when a local server's live `n_ctx` clamps config or limits quality.
+pub(crate) fn format_context_warning(
+    caps: &ServerCapabilities,
+    configured: Option<usize>,
+    compressed_tokens: Option<usize>,
+    hw: &HardwareProfile,
+) -> Option<String> {
+    if !caps.n_ctx_detected {
+        return None;
+    }
+    let probed = caps.n_ctx;
+    let probed_label = format_context_tokens(probed);
+    let rec_label = &hw.recommended_context_display;
+
+    if let Some(cfg) = configured {
+        if cfg > probed {
+            let cfg_label = format_context_tokens(cfg);
+            let target = hw.recommended_context.max(cfg);
+            let hint_target = if probed < hw.recommended_context {
+                hw.recommended_context
+            } else {
+                target
+            };
+            let runner_hint = backend_context_hint(&caps.backend_kind, hint_target);
+            return Some(match compressed_tokens {
+                Some(toks) => format!(
+                    "Server context ({probed_label}) is smaller than configured context_window ({cfg_label}); clamped to {probed_label} and compressed {} input. {runner_hint}.",
+                    format_input_tokens(toks)
+                ),
+                None => format!(
+                    "Server context ({probed_label}) is smaller than configured context_window ({cfg_label}); using {probed_label}. {runner_hint}."
+                ),
+            });
+        }
+        // User intentionally capped context_window <= live server n_ctx.
+        return None;
+    }
+
+    let runner_hint = backend_context_hint(&caps.backend_kind, hw.recommended_context);
+    if let Some(toks) = compressed_tokens
+        && probed < hw.recommended_context
+    {
+        return Some(format!(
+            "Input ({}) was compressed to fit {probed_label} server context (your hardware supports {rec_label}). {runner_hint} for higher fidelity.",
+            format_input_tokens(toks)
+        ));
+    }
+
+    if probed <= SEVERELY_LOW_CONTEXT && hw.recommended_context >= SEVERELY_LOW_MIN_RECOMMENDED {
+        return Some(format!(
+            "Server context is {probed_label} (your hardware supports {rec_label}). {runner_hint} for better quality on longer inputs."
+        ));
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,5 +283,95 @@ mod tests {
             assert_eq!(b.max_completion, expected_comp);
             assert!(b.single_pass_threshold < expected_ctx);
         }
+    }
+
+    #[test]
+    fn test_format_context_warning_tiers_clamping_and_backends() {
+        let hw32 = HardwareProfile::from_specs(32 * 1024 * 1024 * 1024, "Test CPU".into());
+        let hw8 = HardwareProfile::from_specs(8 * 1024 * 1024 * 1024, "Low RAM".into());
+        let caps = |n_ctx, backend_kind: &str, detected| ServerCapabilities {
+            endpoint: "http://localhost:9931/v1".into(),
+            model_id: "m".into(),
+            n_ctx,
+            backend_kind: backend_kind.into(),
+            n_ctx_detected: detected,
+        };
+
+        // Undetected / remote never warns.
+        assert!(
+            format_context_warning(&caps(4096, "remote", false), None, Some(20_000), &hw32)
+                .is_none()
+        );
+        assert!(
+            format_context_warning(&caps(4096, "llama.cpp", false), Some(65_536), None, &hw32)
+                .is_none()
+        );
+
+        // Mismatch clamp warns with and without compression; targets recommended or configured.
+        let clamp_plain =
+            format_context_warning(&caps(4096, "llama.cpp", true), Some(65_536), None, &hw32)
+                .unwrap();
+        assert!(clamp_plain.contains("4k ctx") && clamp_plain.contains("64k ctx"));
+        assert!(clamp_plain.contains("using 4k ctx") && clamp_plain.contains("-c 65536"));
+
+        let clamp_comp = format_context_warning(
+            &caps(4096, "ollama", true),
+            Some(32_768),
+            Some(12_400),
+            &hw32,
+        )
+        .unwrap();
+        assert!(clamp_comp.contains("clamped to 4k ctx") && clamp_comp.contains("~12k tokens"));
+        assert!(clamp_comp.contains("OLLAMA_CONTEXT_LENGTH=65536"));
+
+        let clamp_above_hw = format_context_warning(
+            &caps(65_536, "openai-compatible", true),
+            Some(131_072),
+            None,
+            &hw32,
+        )
+        .unwrap();
+        assert!(clamp_above_hw.contains("128k ctx"));
+
+        // Intentional cap (configured <= live) stays silent even if low or compressed.
+        assert!(
+            format_context_warning(
+                &caps(65_536, "llama.cpp", true),
+                Some(4096),
+                Some(9000),
+                &hw32
+            )
+            .is_none()
+        );
+        assert!(
+            format_context_warning(&caps(4096, "llama.cpp", true), Some(4096), None, &hw32)
+                .is_none()
+        );
+
+        // Compressed below recommendation warns even past 70% of recommended (no upper gate).
+        let huge_comp = format_context_warning(
+            &caps(16_384, "openai-compatible", true),
+            None,
+            Some(120_000),
+            &hw32,
+        )
+        .unwrap();
+        assert!(huge_comp.contains("~120k tokens") && huge_comp.contains("16k ctx"));
+        assert!(huge_comp.contains("your hardware supports 64k ctx"));
+        assert!(huge_comp.contains("Raise context length in your LLM runner to 64k ctx"));
+
+        // Severely low (<=8k) warns immediately on 32k+ hardware, but not on 8k tier.
+        let low =
+            format_context_warning(&caps(4096, "llama.cpp", true), None, None, &hw32).unwrap();
+        assert!(low.contains("4k ctx") && low.contains("64k ctx"));
+        assert!(format_context_warning(&caps(4096, "llama.cpp", true), None, None, &hw8).is_none());
+
+        // Moderate uncompressed (16k-32k on 64k tier) stays silent.
+        assert!(
+            format_context_warning(&caps(16_384, "llama.cpp", true), None, None, &hw32).is_none()
+        );
+        assert!(
+            format_context_warning(&caps(32_768, "llama.cpp", true), None, None, &hw32).is_none()
+        );
     }
 }

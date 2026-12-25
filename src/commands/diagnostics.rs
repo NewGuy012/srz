@@ -105,9 +105,6 @@ pub(super) async fn handle_doctor(
                         }
                     }
                     let caps = llm.probe_server_capabilities().await;
-                    if cache.dir().is_dir() && !caps.model_id.is_empty() {
-                        cache.set_server_capabilities(&caps);
-                    }
                     server_caps = Some(caps);
                 }
                 Err(e) => endpoint_err = Some(format!("{e:#}")),
@@ -222,10 +219,32 @@ pub(super) async fn handle_doctor(
         if let Some(caps) = &server_caps {
             let ctx_label = crate::system::hardware::format_context_tokens(caps.n_ctx);
             println!("  ✓ Context: {ctx_label} ({} tokens)", caps.n_ctx);
-            if caps.n_ctx < hw.recommended_context {
+            let configured = args
+                .context_window
+                .map(crate::engine::budget::clamp_context_window);
+            if let Some(cfg) = configured
+                && caps.n_ctx_detected
+                && cfg > caps.n_ctx
+            {
+                let cfg_label = crate::system::hardware::format_context_tokens(cfg);
+                let target = hw.recommended_context.max(cfg);
+                let hint_target = if caps.n_ctx < hw.recommended_context {
+                    hw.recommended_context
+                } else {
+                    target
+                };
                 println!(
-                    "  ! Notice: Server context ({ctx_label}) is below recommended {} for single-pass summaries",
-                    hw.recommended_context_display
+                    "  ! Notice: Server context ({ctx_label}) is smaller than configured context_window ({cfg_label}); srz will clamp to {ctx_label}. {}.",
+                    crate::engine::budget::backend_context_hint(&caps.backend_kind, hint_target)
+                );
+            } else if caps.n_ctx < hw.recommended_context {
+                println!(
+                    "  ! Notice: Server context ({ctx_label}) is below recommended {} for single-pass summaries. {}.",
+                    hw.recommended_context_display,
+                    crate::engine::budget::backend_context_hint(
+                        &caps.backend_kind,
+                        hw.recommended_context
+                    )
                 );
             }
         }
@@ -352,7 +371,6 @@ pub(super) fn handle_recommend(as_json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::ServerCapabilities;
 
     #[test]
     fn test_diagnose_database_lifecycle_and_lock_conflict() {
@@ -360,12 +378,7 @@ mod tests {
             let tmp = crate::fs_util::tempdir().unwrap();
             let cache = Cache::with_dir(tmp.path().to_path_buf(), cache_enabled);
             if cache_enabled {
-                cache.set_server_capabilities(&ServerCapabilities {
-                    endpoint: "http://localhost:9931/v1".into(),
-                    model_id: "gemma-4".into(),
-                    n_ctx: 65536,
-                    backend_kind: "llama.cpp".into(),
-                });
+                drop(cache.open_database().unwrap());
             }
             let (db_path, db_ok, count, err) = diagnose_database(&cache);
             assert_eq!(db_path, cache.db_path());

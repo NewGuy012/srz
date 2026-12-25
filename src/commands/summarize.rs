@@ -41,7 +41,6 @@ pub(super) struct SummaryOutcome {
     pub duration_ms: u64,
     pub tokens_per_second: Option<f64>,
     pub cached: bool,
-    pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(skip_serializing)]
@@ -76,7 +75,6 @@ impl SummaryOutcome {
             duration_ms: output.duration_ms,
             tokens_per_second: output.tokens_per_second,
             cached: false,
-            hint: output.hint,
             tags: Vec::new(),
             cache_key,
         }
@@ -101,7 +99,6 @@ impl SummaryOutcome {
             duration_ms: 0,
             tokens_per_second: None,
             cached: true,
-            hint: None,
             tags: cached.tags,
             cache_key: None,
         }
@@ -122,7 +119,6 @@ impl SummaryOutcome {
             duration_ms: item.meta.duration_ms,
             tokens_per_second: item.meta.tokens_per_second,
             cached: true,
-            hint: None,
             tags: item.meta.tags,
             cache_key: None,
         }
@@ -520,7 +516,15 @@ pub(super) async fn handle_news(
 
     let mut digest = String::new();
     let mut total_words = 0;
+    let mut raw_news_tokens = 0;
+    let mut trimmed_any = false;
     for (i, src) in sources.iter().enumerate() {
+        if per_article_words < 800 {
+            if src.content.split_whitespace().count() > per_article_words {
+                trimmed_any = true;
+            }
+            raw_news_tokens += crate::chunker::count_tokens(&src.content);
+        }
         let trimmed_content = truncate_words_preserving_lines(&src.content, per_article_words);
         total_words += trimmed_content.split_whitespace().count();
 
@@ -535,6 +539,10 @@ pub(super) async fn handle_news(
             digest.push_str(&format!("- Published: {}\n", sanitize_title(date)));
         }
         digest.push_str(&format!("\n{trimmed_content}\n\n---\n\n"));
+    }
+
+    if per_article_words < 800 && trimmed_any {
+        llm.warn_context_if_needed(Some(raw_news_tokens));
     }
 
     let mode = args.stream_mode(&title_display);
@@ -870,18 +878,10 @@ pub(super) async fn summarize_prepared_book(
     ))
 }
 
-fn print_view_and_hint(files: Option<&RenderedFiles>, hint: Option<&str>) {
+fn print_view_files(files: Option<&RenderedFiles>) {
     if let Some(f) = files {
         Ui::success(&format!("Styled HTML view: {}", file_url(&f.html_path)));
         Ui::success(&format!("Markdown file:    {}", file_url(&f.md_path)));
-    }
-    if let Some(h) = hint {
-        let safe = sanitize_terminal_text(h);
-        if Ui::use_color() {
-            eprintln!("\n\x1b[2m{safe}\x1b[0m");
-        } else {
-            eprintln!("\n{safe}");
-        }
     }
 }
 
@@ -951,9 +951,6 @@ pub(super) fn present_summary_outcome(
         save_output_file(output_path, "Summary", content.as_bytes())?;
     } else {
         let is_tty = io::stdout().is_terminal();
-        let hint_ref = (!args.plain && !args.quiet)
-            .then_some(outcome.hint.as_deref())
-            .flatten();
 
         let view_files = if args.open {
             match ensure_view_files_unique(
@@ -980,7 +977,7 @@ pub(super) fn present_summary_outcome(
         };
 
         if outcome.streamed_to_stdout {
-            print_view_and_hint(view_files.as_ref(), hint_ref);
+            print_view_files(view_files.as_ref());
         } else {
             let view_pair = view_files
                 .as_ref()
@@ -991,10 +988,9 @@ pub(super) fn present_summary_outcome(
                 args.paging,
                 args.plain,
                 if is_tty { view_pair } else { None },
-                if is_tty { hint_ref } else { None },
             )?;
             if !is_tty {
-                print_view_and_hint(view_files.as_ref(), hint_ref);
+                print_view_files(view_files.as_ref());
             }
         }
     }
@@ -1042,7 +1038,6 @@ mod tests {
             completion_tokens: Some(5),
             duration_ms: 12,
             tokens_per_second: None,
-            hint: None,
             tags: Vec::new(),
             streamed_to_stdout: false,
             cached: false,
@@ -1089,7 +1084,6 @@ mod tests {
             completion_tokens: None,
             duration_ms: 5,
             tokens_per_second: None,
-            hint: None,
             tags: Vec::new(),
             streamed_to_stdout: false,
             cached: false,

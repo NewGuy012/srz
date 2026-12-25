@@ -852,7 +852,6 @@ fn build_summary_output(
     plain: bool,
     wrap_width: Option<usize>,
     view_files: Option<(&Path, &Path)>,
-    hint: Option<&str>,
 ) -> String {
     let header_title = format_section_header(title);
     let sanitized_content = sanitize_terminal_text(content);
@@ -895,20 +894,10 @@ fn build_summary_output(
         );
     }
 
-    if let Some(h) = hint {
-        let wrapped_hint = wrap_for_terminal(sanitize_terminal_text(h), wrap_width);
-        let _ = write!(
-            out,
-            "\n{}{wrapped_hint}{}\n",
-            if color { "\x1b[2m" } else { "" },
-            if color { "\x1b[0m" } else { "" }
-        );
-    }
-
     out
 }
 
-/// Prints a unified terminal summary document (including optional view file links and context hints),
+/// Prints a unified terminal summary document (including optional view file links),
 /// launching a pager when the combined document exceeds terminal height.
 pub(crate) fn display_summary_full(
     title: &str,
@@ -916,7 +905,6 @@ pub(crate) fn display_summary_full(
     paging_mode: PagingMode,
     plain: bool,
     view_files: Option<(&Path, &Path)>,
-    hint: Option<&str>,
 ) -> io::Result<()> {
     let wrap_width = terminal_width();
     if !*STDOUT_IS_TERMINAL {
@@ -932,7 +920,6 @@ pub(crate) fn display_summary_full(
         plain,
         wrap_width,
         view_files,
-        hint,
     );
 
     let (_, term_height) = crossterm::terminal::size().unwrap_or((80, 24));
@@ -1101,17 +1088,15 @@ mod tests {
             false,
             Some(80),
             Some((Path::new("/tmp/a\x1b]0;x\x07.html"), Path::new("/tmp/b.md"))),
-            Some("Hint text"),
         );
         assert!(out.contains("=== Summary: Title ==="));
         assert!(out.contains("file:///tmp/a.html"));
-        assert!(out.contains("Hint text"));
         assert!(!out.contains('\x1b'));
         assert_eq!(format_section_header("Answer"), "Answer");
         assert_eq!(format_section_header("Answer: Doc"), "Answer: Doc");
         assert_eq!(format_section_header("Summary: Doc"), "Summary: Doc");
         assert!(
-            build_summary_output("Answer: Doc", "Body", false, false, Some(80), None, None)
+            build_summary_output("Answer: Doc", "Body", false, false, Some(80), None)
                 .contains("=== Answer: Doc ===")
         );
 

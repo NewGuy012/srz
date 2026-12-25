@@ -26,7 +26,6 @@ const UNIX_EPOCH_DAYS: i64 = 719_468;
 pub(super) enum CacheTable {
     Pages,
     Search,
-    Caps,
 }
 
 impl CacheTable {
@@ -34,7 +33,6 @@ impl CacheTable {
         match self {
             Self::Pages => TABLE_CACHE_PAGES,
             Self::Search => TABLE_CACHE_SEARCH,
-            Self::Caps => TABLE_CACHE_CAPS,
         }
     }
 }
@@ -1195,14 +1193,6 @@ impl Database {
         })
     }
 
-    pub(super) fn remove_cached_entry(&self, table_kind: CacheTable, key: &str) -> Result<()> {
-        self.write_txn(|write_txn| {
-            let mut table = write_txn.open_table(table_kind.def())?;
-            let _ = table.remove(key)?;
-            Ok(())
-        })
-    }
-
     pub(super) fn get_cached_summary(
         &self,
         target_type: &str,
@@ -1258,14 +1248,13 @@ impl Database {
     }
 
     pub(super) fn prune_cache_by_age(&self, max_age: Duration) -> Result<(usize, u64)> {
-        self.prune_cache_with_ttls(max_age, max_age, max_age, Some(max_age))
+        self.prune_cache_with_ttls(max_age, max_age, Some(max_age))
     }
 
     pub(super) fn prune_cache_with_ttls(
         &self,
         pages_ttl: Duration,
         search_ttl: Duration,
-        caps_ttl: Duration,
         summaries_ttl: Option<Duration>,
     ) -> Result<(usize, u64)> {
         let now = now_unix_secs();
@@ -1275,12 +1264,13 @@ impl Database {
             for (def, ttl) in [
                 (TABLE_CACHE_PAGES, pages_ttl),
                 (TABLE_CACHE_SEARCH, search_ttl),
-                (TABLE_CACHE_CAPS, caps_ttl),
             ] {
                 let (p, r) = prune_table_older_than(write_txn, def, ttl.as_secs(), now)?;
                 pruned += p;
                 reclaimed = reclaimed.saturating_add(r);
             }
+            // Drop legacy cache_caps table from databases created by older versions.
+            let _ = write_txn.delete_table(TABLE_CACHE_CAPS);
 
             if let Some(sum_ttl) = summaries_ttl {
                 let max_sum_secs = sum_ttl.as_secs();
@@ -1306,7 +1296,7 @@ impl Database {
         let mut entries = Vec::new();
         let mut total_bytes = 0u64;
 
-        for kind in [CacheTable::Pages, CacheTable::Search, CacheTable::Caps] {
+        for kind in [CacheTable::Pages, CacheTable::Search] {
             if let Ok(table) = read_txn.open_table(kind.def()) {
                 for item_res in table.iter()? {
                     let (k, v) = item_res?;
@@ -1360,7 +1350,6 @@ impl Database {
         self.write_txn(|write_txn| {
             let mut pages = write_txn.open_table(TABLE_CACHE_PAGES)?;
             let mut search = write_txn.open_table(TABLE_CACHE_SEARCH)?;
-            let mut caps = write_txn.open_table(TABLE_CACHE_CAPS)?;
             let mut ck = write_txn.open_table(TABLE_CACHE_KEY_TO_ID)?;
             for entry in entries {
                 match entry {
@@ -1369,9 +1358,6 @@ impl Database {
                     }
                     CacheEntryRef::Table(CacheTable::Search, k) => {
                         let _ = search.remove(k.as_str())?;
-                    }
-                    CacheEntryRef::Table(CacheTable::Caps, k) => {
-                        let _ = caps.remove(k.as_str())?;
                     }
                     CacheEntryRef::SummaryKey(k) => {
                         let _ = ck.remove(k.as_str())?;
