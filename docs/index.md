@@ -112,21 +112,32 @@ When `model` is unset, `srz` auto-detects the active model from `/v1/models` (or
 
 ---
 
-## 3. Context Sizing
+## 3. Models & Context Sizing
 
-Run `srz recommend` (or `srz config init` to generate a tailored `~/.config/srz/config.toml`) to pick a context length for your machine's RAM:
+`srz` works with any OpenAI-compatible model. Run `srz recommend` (or `srz config init` to generate a tailored `~/.config/srz/config.toml`) to get the recommended context window for your machine's RAM, then pick a `ggml-org` GGUF model whose weights plus KV cache fit comfortably in memory.
 
 ### Hardware Tier Reference Matrix
 
-| Host Memory | Typical Devices | Recommended Context |
-| :--- | :--- | :--- |
-| **8 GB RAM** | MacBook Air 8 GB, thin-and-light laptops | `8k` (`8192`) |
-| **16 GB RAM** | MacBook Pro/Air 16 GB, standard PC laptops | `32k` (`32768`) |
-| **24–36 GB RAM** | MacBook Pro M Pro/Max, 32 GB PCs | `64k` (`65536`) |
-| **64+ GB RAM** | MacBook Pro M Max, Mac Studio, workstations | `128k` (`131072`) |
+Primary picks prioritize fast, long-context summarization, grounded Q&A, and multilingual (`--lang`) fidelity using official [`ggml-org`](https://huggingface.co/ggml-org) builds (most available one-click in [Llama-macOS](https://github.com/ggml-org/Llama-macOS), [Llama-Windows](https://github.com/ggml-org/Llama-Windows), and the live [llama.app](https://llama.app) catalog):
 
-Pick a model and quantization whose weights plus KV cache fit comfortably in RAM/VRAM.
+| Host Memory | Context | Primary Pick (`ggml-org`) | Footprint | Alternative |
+| :--- | :--- | :--- | :--- | :--- |
+| **8 GB** | `8k` (`8192`) | [Qwen 3.5 4B](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) (`Q4_K_M`) | ~3.0 GB | [LFM 3 Omni 2B](https://huggingface.co/ggml-org/LFM3-Omni-2B-GGUF) (`Q8_0`, ~1.8 GB — Llama GUI one-click) |
+| **16 GB** | `32k` (`32768`) | [Gemma 4 12B](https://huggingface.co/ggml-org/gemma-4-12B-it-GGUF) (`Q4_0`, QAT) | ~7.2 GB | [Ministral 3 8B](https://huggingface.co/ggml-org/Ministral-3-8B-Instruct-2512-GGUF) (`Q8_0`, ~9.0 GB — fast non-thinking) |
+| **24 GB** | `64k` (`65536`) | [Gemma 4 26B-A4B](https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF) (`Q4_0`, QAT MoE) | ~14.6 GB | [GPT-OSS 20B](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF) (`MXFP4`, ~12.1 GB — extra KV headroom) |
+| **32–36 GB** | `64k` (`65536`) | [Qwen 4 35B-A3B](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (`Q4_K_M`, MoE) | ~21.4 GB RAM *(32.9 GB disk)* | [Nemotron 3.5 Lightning 30B-A3B](https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF) (`Q4_0`, ~18.9 GB — hybrid Mamba-2) |
+| **64 GB** | `128k` (`131072`) | [Qwen 4 35B-A3B](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (`Q8_0`, MoE) | ~37.5 GB RAM *(49.0 GB disk)* | [Gemma 4 26B-A4B](https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF) (`Q8_0`, ~26.9 GB — also fits 48 GB) |
+| **128+ GB** | `128k` (`131072`) | [Nemotron 3.5 Super VL 120B-A12B](https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF) (`Q4_0`) | ~72 GB | [GPT-OSS 120B](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF) (`MXFP4`, ~63.4 GB — Apache 2.0) |
 
+Launch any pick directly from Hugging Face with `llama-server`:
+
+```bash
+# Example: 16 GB tier (32k context; add --no-mmproj to skip vision/audio projectors)
+llama-server -hf ggml-org/gemma-4-12B-it-GGUF:Q4_0 -c 32768 --port 9931
+```
+
+- **Memory & GPU sizing**: Footprints reflect model weights; unified-memory tiers leave OS and KV-cache headroom (48 GB systems fit the 64 GB alternative picks at `Q8_0`). On discrete-GPU desktops, match your GPU's VRAM—or offload MoE experts to system RAM with `llama-server`'s `--n-cpu-moe` / automatic `--fit`. For tight 64k–128k context budgets, add `--cache-type-k q8_0 --cache-type-v q8_0`.
+- **Catalog & engine updates**: `Qwen 4 35B-A3B` lazy-loads its embedding table from disk (lower RAM than download size) and requires a recent `llama.cpp` / Llama app build (`>= b12970`). Browse [llama.app](https://llama.app) for the latest catalog releases.
 - **Single-pass vs. long inputs**: Documents that fit inside the usable context window (roughly 70% of `n_ctx` after output and safety margins) run in a single pass. Longer inputs are automatically compressed on CPU—preserving the opening, closing, heading outline, and highest-salience middle paragraphs—so summaries still stream in one pass.
 - **Reasoning models**: `srz` handles both `reasoning_content` and `<think>...</think>` blocks automatically. Thinking tokens count against `max_tokens`; if a `concise` (`1536`) or `bullets` (`2048`) summary truncates, pass `--max-tokens 8192` or set `max_tokens = 8192` in `config.toml`.
 
