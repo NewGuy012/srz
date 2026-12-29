@@ -1,12 +1,13 @@
 use crate::config::SECS_PER_DAY;
 use crate::fs_util;
-use crate::system::text_util::{find_case_insensitive, slugify, tokenize_search_terms};
+use crate::system::text_util::{find_case_insensitive, tokenize_search_terms};
 use anyhow::Result;
-use redb::{Database as RedbDb, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database as RedbDb, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -258,10 +259,15 @@ struct SerializedCacheEntry<'a, T: ?Sized> {
 }
 
 #[derive(Deserialize)]
+struct HistorySummaryRow {
+    #[serde(flatten)]
+    meta: HistoryEntry,
+    summary: String,
+}
+
+#[derive(Deserialize)]
 struct CreatedAtOnly {
     created_at: String,
-    #[serde(default)]
-    summary: String,
 }
 
 #[derive(Deserialize)]
@@ -328,49 +334,6 @@ fn summary_cache_key(
             identifier.trim()
         ),
         _ => format!("{target_type}\0{style}\0{model}\0{}", identifier.trim()),
-    }
-}
-
-fn escape_yaml_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0085}' => out.push_str("\\u0085"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn format_csv_cell(cell: &str) -> String {
-    let trimmed = cell.trim_start();
-    let is_numeric = !trimmed.is_empty()
-        && cell == trimmed
-        && trimmed.parse::<f64>().is_ok_and(|v| v.is_finite());
-    let is_formula = !is_numeric
-        && (cell.starts_with(['\t', '\r', '=', '+', '-', '@'])
-            || trimmed.starts_with(['=', '+', '-', '@']));
-
-    let safe_cell = if is_formula {
-        format!("'{}", cell)
-    } else {
-        cell.to_string()
-    };
-
-    if safe_cell.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", safe_cell.replace('"', "\"\""))
-    } else {
-        safe_cell
     }
 }
 
@@ -530,7 +493,7 @@ impl Database {
     }
 
     #[cfg(test)]
-    fn open_in_memory() -> Result<Self> {
+    pub(super) fn open_in_memory() -> Result<Self> {
         let db = redb::Builder::new().create_with_backend(redb::backends::InMemoryBackend::new())?;
         Ok(Self { db: Arc::new(db) })
     }
@@ -629,6 +592,34 @@ impl Database {
         self.read_history_desc_where(usize::MAX, |_| true)
     }
 
+    pub fn summary_count(&self) -> Result<i64> {
+        let read_txn = self.db.begin_read()?;
+        let Ok(table) = read_txn.open_table(TABLE_HISTORY) else {
+            return Ok(0);
+        };
+        Ok(i64::try_from(table.len()?).unwrap_or(i64::MAX))
+    }
+
+    fn for_each_history_desc<T: DeserializeOwned>(
+        &self,
+        mut f: impl FnMut(T) -> bool,
+    ) -> Result<()> {
+        let read_txn = self.db.begin_read()?;
+        let Ok(table) = read_txn.open_table(TABLE_HISTORY) else {
+            return Ok(());
+        };
+        for item_res in table.iter()?.rev() {
+            let (_, val) = item_res?;
+            let Ok(item) = serde_json::from_slice::<T>(val.value()) else {
+                continue;
+            };
+            if !f(item) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn read_history_desc_where<T: DeserializeOwned>(
         &self,
         limit: usize,
@@ -637,25 +628,39 @@ impl Database {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let read_txn = self.db.begin_read()?;
-        let Ok(table) = read_txn.open_table(TABLE_HISTORY) else {
-            return Ok(Vec::new());
-        };
-
         let mut items = Vec::with_capacity(limit.min(128));
-        for item_res in table.iter()?.rev() {
-            let (_, val) = item_res?;
-            let Ok(item) = serde_json::from_slice::<T>(val.value()) else {
-                continue;
-            };
+        self.for_each_history_desc(|item| {
             if pred(&item) {
                 items.push(item);
-                if items.len() >= limit {
-                    break;
-                }
+                return items.len() < limit;
             }
-        }
+            true
+        })?;
         Ok(items)
+    }
+
+    pub(crate) fn find_fallback_summary(
+        &self,
+        target_type: &str,
+        target_url: Option<&str>,
+        title: &str,
+    ) -> Result<Option<String>> {
+        let mut exact_match = None;
+        let mut title_match = None;
+        self.for_each_history_desc(|row: HistorySummaryRow| {
+            if target_url.is_some()
+                && row.meta.target_type == target_type
+                && row.meta.url.as_deref() == target_url
+            {
+                exact_match = Some(row.summary);
+                return false;
+            }
+            if title_match.is_none() && row.meta.title == title {
+                title_match = Some(row.summary);
+            }
+            true
+        })?;
+        Ok(exact_match.or(title_match))
     }
 
     pub fn get_library_item_by_id(&self, id: i64) -> Result<Option<LibraryItem>> {
@@ -819,11 +824,19 @@ impl Database {
     }
 
     pub fn get_stats(&self) -> Result<LibraryStats> {
-        let items = self.get_all_library_items()?;
-        let mut stats = LibraryStats {
-            total_summaries: items.len() as i64,
-            ..Default::default()
-        };
+        Ok(self.collect_stats_and_history(false)?.0)
+    }
+
+    pub fn get_stats_and_history(&self) -> Result<(LibraryStats, Vec<HistoryEntry>)> {
+        self.collect_stats_and_history(true)
+    }
+
+    fn collect_stats_and_history(
+        &self,
+        collect_entries: bool,
+    ) -> Result<(LibraryStats, Vec<HistoryEntry>)> {
+        let mut stats = LibraryStats::default();
+        let mut entries = Vec::new();
 
         let now_secs = now_unix_secs();
         let today_ymd = format_date_from_timestamp(now_secs);
@@ -845,7 +858,9 @@ impl Database {
         let mut total_tps = 0.0;
         let mut tps_count = 0;
 
-        for item in &items {
+        self.for_each_history_desc(|row: HistorySummaryRow| {
+            let item = &row.meta;
+            stats.total_summaries += 1;
             match item.target_type.as_str() {
                 "book" => stats.book_summaries += 1,
                 "web" => stats.web_summaries += 1,
@@ -863,7 +878,7 @@ impl Database {
                 .saturating_add(item.word_count as i64);
             stats.total_summary_words = stats
                 .total_summary_words
-                .saturating_add(item.summary.split_ascii_whitespace().count() as i64);
+                .saturating_add(row.summary.split_ascii_whitespace().count() as i64);
             stats.total_prompt_tokens = stats
                 .total_prompt_tokens
                 .saturating_add(item.prompt_tokens.unwrap_or(0) as i64);
@@ -908,7 +923,11 @@ impl Database {
                 d_entry.0 += 1;
                 d_entry.1 = d_entry.1.saturating_add(item.word_count as i64);
             }
-        }
+            if collect_entries {
+                entries.push(row.meta);
+            }
+            true
+        })?;
 
         if tps_count > 0 {
             stats.avg_tokens_per_second = total_tps / tps_count as f64;
@@ -959,7 +978,7 @@ impl Database {
         });
         stats.top_domains.truncate(5);
 
-        Ok(stats)
+        Ok((stats, entries))
     }
 
     pub fn search_filtered(
@@ -979,15 +998,14 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let items = self.get_all_library_items()?;
         let mut results = Vec::new();
-
-        for item in items {
+        self.for_each_history_desc(|row: HistorySummaryRow| {
+            let item = row.meta;
             if !has_all_tags(&item.tags, tags) {
-                continue;
+                return true;
             }
             let (snippet, score) = if query_terms.is_empty() {
-                (extract_snippet(&item.summary, "", &[]), None)
+                (extract_snippet(&row.summary, "", &[]), None)
             } else {
                 let mut title_matches = 0usize;
                 let mut tag_matches = 0usize;
@@ -1008,7 +1026,7 @@ impl Database {
                     {
                         tag_matches += 1;
                     }
-                    if crate::system::text_util::contains_case_insensitive(&item.summary, term)
+                    if crate::system::text_util::contains_case_insensitive(&row.summary, term)
                         || item.url.as_deref().is_some_and(|u| {
                             crate::system::text_util::contains_case_insensitive(u, term)
                         })
@@ -1018,29 +1036,30 @@ impl Database {
                 }
 
                 if title_matches == 0 && tag_matches == 0 && body_matches == 0 {
-                    continue;
+                    return true;
                 }
                 let score = (title_matches as f64 * 10.0)
                     + (tag_matches as f64 * 5.0)
                     + (body_matches as f64);
                 (
-                    extract_snippet(&item.summary, trimmed.unwrap_or(""), &query_terms),
+                    extract_snippet(&row.summary, trimmed.unwrap_or(""), &query_terms),
                     Some(score),
                 )
             };
 
             results.push(LibrarySearchResult {
                 id: item.id,
-                target_type: item.target_type.clone(),
-                title: item.title.clone(),
-                author: item.author.clone(),
-                url: item.url.clone(),
+                target_type: item.target_type,
+                title: item.title,
+                author: item.author,
+                url: item.url,
                 snippet,
-                created_at: item.created_at.clone(),
-                tags: item.tags.clone(),
+                created_at: item.created_at,
+                tags: item.tags,
                 score,
             });
-        }
+            true
+        })?;
 
         if !query_terms.is_empty() {
             results.sort_by(|a, b| {
@@ -1052,111 +1071,6 @@ impl Database {
         }
 
         Ok(results)
-    }
-
-    pub fn export_csv(&self, path: &Path) -> Result<()> {
-        let items = self.get_all_library_items()?;
-        let mut csv = String::from(
-            "id,target_type,title,author,url,style,model,word_count,prompt_tokens,completion_tokens,duration_ms,tokens_per_second,created_at,tags,summary\n",
-        );
-        for item in items {
-            let _ = write!(
-                csv,
-                "{},{},{},{},{},{},{},{},",
-                item.id,
-                format_csv_cell(&item.target_type),
-                format_csv_cell(&item.title),
-                format_csv_cell(item.author.as_deref().unwrap_or("")),
-                format_csv_cell(item.url.as_deref().unwrap_or("")),
-                format_csv_cell(&item.style),
-                format_csv_cell(&item.model),
-                item.word_count,
-            );
-            if let Some(pt) = item.prompt_tokens {
-                let _ = write!(csv, "{}", pt);
-            }
-            csv.push(',');
-            if let Some(ct) = item.completion_tokens {
-                let _ = write!(csv, "{}", ct);
-            }
-            let _ = write!(csv, ",{},", item.duration_ms);
-            if let Some(tps) = item.tokens_per_second {
-                let _ = write!(csv, "{:.1}", tps);
-            }
-            let _ = writeln!(
-                csv,
-                ",{},{},{}",
-                format_csv_cell(&item.created_at),
-                format_csv_cell(&item.tags.join(";")),
-                format_csv_cell(&item.summary),
-            );
-        }
-        fs_util::write_private_file(path, csv.as_bytes())?;
-        Ok(())
-    }
-
-    pub fn export_json(&self, path: &Path) -> Result<()> {
-        let items = self.get_all_library_items()?;
-        let json_bytes = serde_json::to_vec_pretty(&items)?;
-        fs_util::write_private_file(path, json_bytes)?;
-        Ok(())
-    }
-
-    pub fn export_markdown_vault(&self, dir: &Path) -> Result<usize> {
-        fs_util::create_private_dir_all(dir)?;
-        let items = self.get_all_library_items()?;
-        let mut written = 0;
-        let mut used_filenames: HashSet<String> = HashSet::new();
-
-        for item in items {
-            let base_slug = slugify(&item.title);
-            let mut filename = format!("{}.md", base_slug);
-            let mut counter = 2;
-            while used_filenames.contains(&filename) {
-                filename = format!("{}-{}.md", base_slug, counter);
-                counter += 1;
-            }
-            used_filenames.insert(filename.clone());
-
-            let file_path = dir.join(&filename);
-            let mut content = String::with_capacity(item.summary.len() + 256);
-            let _ = writeln!(content, "---");
-            let _ = writeln!(content, "title: \"{}\"", escape_yaml_string(&item.title));
-            let _ = writeln!(
-                content,
-                "target_type: \"{}\"",
-                escape_yaml_string(&item.target_type)
-            );
-            if let Some(author) = &item.author {
-                let _ = writeln!(content, "author: \"{}\"", escape_yaml_string(author));
-            }
-            if let Some(url) = &item.url {
-                let _ = writeln!(content, "url: \"{}\"", escape_yaml_string(url));
-            }
-            let _ = writeln!(content, "model: \"{}\"", escape_yaml_string(&item.model));
-            let _ = writeln!(content, "style: \"{}\"", escape_yaml_string(&item.style));
-            let _ = writeln!(content, "word_count: {}", item.word_count);
-            let _ = writeln!(
-                content,
-                "created_at: \"{}\"",
-                escape_yaml_string(&item.created_at)
-            );
-            if !item.tags.is_empty() {
-                let yaml_tags: Vec<String> = item
-                    .tags
-                    .iter()
-                    .map(|t| format!("\"{}\"", escape_yaml_string(t)))
-                    .collect();
-                let _ = writeln!(content, "tags: [{}]", yaml_tags.join(", "));
-            }
-            let clean_title = item.title.replace(['\n', '\r'], " ");
-            let _ = writeln!(content, "---\n\n# {}\n\n{}", clean_title, item.summary);
-
-            fs_util::write_private_file(&file_path, content.as_bytes())?;
-            written += 1;
-        }
-
-        Ok(written)
     }
 
     pub(super) fn get_cached_json<T: DeserializeOwned>(
@@ -1319,18 +1233,14 @@ impl Database {
         {
             for item_res in ck_table.iter()? {
                 let (k, id_val) = item_res?;
-                let (cached_at, bytes) = hist_table
+                let bytes = (k.value().len() + 8) as u64;
+                let cached_at = hist_table
                     .get(id_val.value())
                     .ok()
                     .flatten()
                     .and_then(|v| serde_json::from_slice::<CreatedAtOnly>(v.value()).ok())
-                    .map(|it| {
-                        (
-                            parse_iso_to_unix_secs(&it.created_at).unwrap_or(0),
-                            it.summary.len() as u64,
-                        )
-                    })
-                    .unwrap_or_else(|| (0, (k.value().len() + 8) as u64));
+                    .and_then(|it| parse_iso_to_unix_secs(&it.created_at))
+                    .unwrap_or(0);
                 total_bytes = total_bytes.saturating_add(bytes);
                 entries.push(LruCandidate {
                     entry: CacheEntryRef::SummaryKey(k.value().to_string()),
@@ -1374,19 +1284,14 @@ impl Database {
         };
         let (pages_cnt, pages_bytes) = table_stats(&read_txn, TABLE_CACHE_PAGES);
         let (search_cnt, search_bytes) = table_stats(&read_txn, TABLE_CACHE_SEARCH);
-        let mut sum_cnt = 0;
+        let mut sum_cnt = 0usize;
         let mut sum_bytes = 0u64;
         if let Ok(ck_table) = read_txn.open_table(TABLE_CACHE_KEY_TO_ID)
-            && let Ok(hist_table) = read_txn.open_table(TABLE_HISTORY)
             && let Ok(iter) = ck_table.iter()
         {
             for r in iter.flatten() {
-                if let Ok(Some(item_val)) = hist_table.get(r.1.value())
-                    && let Ok(item) = serde_json::from_slice::<CreatedAtOnly>(item_val.value())
-                {
-                    sum_cnt += 1;
-                    sum_bytes = sum_bytes.saturating_add(item.summary.len() as u64);
-                }
+                sum_cnt += 1;
+                sum_bytes = sum_bytes.saturating_add((r.0.value().len() + 8) as u64);
             }
         }
 
@@ -1573,25 +1478,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_csv_cell_blocks_formula_bypasses() {
-        for dangerous in [
-            "\t=cmd|'/C calc'!A0",
-            "\r=1+1",
-            "\t123",
-            "  =SUM(A1:A2)",
-            "+inf",
-            "-NaN",
-            "--42",
-        ] {
-            let formatted = format_csv_cell(dangerous);
-            let unquoted = formatted.strip_prefix('"').unwrap_or(&formatted);
-            assert!(unquoted.starts_with('\''), "payload: {dangerous:?}");
-        }
-        assert_eq!(format_csv_cell("-42.5"), "-42.5");
-        assert_eq!(format_csv_cell("hello, world"), "\"hello, world\"");
-    }
-
-    #[test]
     fn test_summary_cache_key_disambiguates_styles_and_models() {
         let db = Database::open_in_memory().unwrap();
         let url = "https://example.com/article";
@@ -1649,6 +1535,12 @@ mod tests {
                 .summary,
             "Concise summary"
         );
+        let (_, _, _, _, sum_cnt, sum_bytes) = db.cache_stats_breakdown();
+        let (lru_entries, lru_bytes) = db.collect_cache_lru_entries().unwrap();
+        let expected_sum_bytes: u64 = lru_entries.iter().map(|e| e.bytes).sum();
+        assert_eq!(sum_cnt, 3);
+        assert_eq!(sum_bytes, expected_sum_bytes);
+        assert_eq!(lru_bytes, expected_sum_bytes);
     }
 
     #[test]
@@ -1701,6 +1593,23 @@ mod tests {
         assert_eq!(db.get_latest_summary().unwrap().unwrap().title, "Rust Lang");
 
         let stats = db.get_stats().unwrap();
+        let (stats2, entries2) = db.get_stats_and_history().unwrap();
+        assert_eq!(db.summary_count().unwrap(), 2);
+        assert_eq!(stats2.total_summaries, stats.total_summaries);
+        assert_eq!(entries2.len(), 2);
+        assert_eq!(entries2[0].title, "Rust Lang");
+        assert_eq!(
+            db.find_fallback_summary("web", Some("https://example.com/rust"), "Other")
+                .unwrap()
+                .as_deref(),
+            Some("Systems programming.")
+        );
+        assert_eq!(
+            db.find_fallback_summary("web", Some("https://missing.example"), "Dune")
+                .unwrap()
+                .as_deref(),
+            Some("Dune is a sci-fi novel.")
+        );
         assert_eq!(stats.total_summaries, 2);
         assert_eq!((stats.book_summaries, stats.web_summaries), (1, 1));
         assert_eq!(stats.total_source_words, 12000);
@@ -1716,77 +1625,6 @@ mod tests {
         db.reset().unwrap();
         assert!(db.get_history_filtered(10, &[]).unwrap().is_empty());
         assert_eq!(db.get_stats().unwrap().total_summaries, 0);
-    }
-
-    #[test]
-    fn test_database_exports_and_vault_security() {
-        let db = Database::open_in_memory().unwrap();
-        db.record_summary(
-            &make_summary(
-                "web",
-                "Article with \"Quotes\" and \nNewlines and \\Backslash",
-                Some("Author \"Name\"\nInjectedField: \"true\""),
-                Some("https://example.com/page?a=1\nmalicious_key: true"),
-                "Summary content 1",
-            ),
-            None,
-            None,
-        )
-        .unwrap();
-        let tagged_tags = vec!["rust".to_string(), "systems".to_string()];
-        db.record_summary(
-            &NewSummaryRecord {
-                tags: &tagged_tags,
-                ..make_summary(
-                    "web",
-                    "Article with \"Quotes\" and \nNewlines and \\Backslash",
-                    Some("Author 2"),
-                    Some("https://example.com/different"),
-                    "Summary content 2",
-                )
-            },
-            None,
-            None,
-        )
-        .unwrap();
-
-        let tmp = crate::fs_util::tempdir().unwrap();
-        let json_path = tmp.path().join("export.json");
-        db.export_json(&json_path).unwrap();
-        assert!(
-            std::fs::read_to_string(&json_path)
-                .unwrap()
-                .contains("Summary content 1")
-        );
-
-        let csv_path = tmp.path().join("export.csv");
-        db.export_csv(&csv_path).unwrap();
-        let csv_str = std::fs::read_to_string(&csv_path).unwrap();
-        assert!(csv_str.contains("Summary content 2") && csv_str.contains("rust;systems"));
-
-        let vault_dir = tmp.path().join("vault");
-        assert_eq!(db.export_markdown_vault(&vault_dir).unwrap(), 2);
-        let mut saw_tags_yaml = false;
-        for entry in std::fs::read_dir(&vault_dir).unwrap() {
-            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-            let frontmatter = content.split("---").nth(1).expect("frontmatter");
-            assert!(!frontmatter.contains("\nInjectedField:"));
-            assert!(!frontmatter.contains("\nmalicious_key:"));
-            assert!(frontmatter.contains("\\\"Quotes\\\""));
-            if frontmatter.contains("tags: [\"rust\", \"systems\"]") {
-                saw_tags_yaml = true;
-            }
-        }
-        assert!(saw_tags_yaml);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&csv_path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
     }
 
     #[test]

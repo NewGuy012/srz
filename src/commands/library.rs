@@ -243,8 +243,7 @@ pub(super) fn handle_find(
 }
 
 pub(super) fn update_index_dashboard(db: &Database, cache: &Cache) -> Result<PathBuf> {
-    let stats = db.get_stats()?;
-    let entries = db.get_history_filtered(usize::MAX, &[])?;
+    let (stats, entries) = db.get_stats_and_history()?;
     let index_path = render::ensure_index_file(&cache.views_dir(), &stats, &entries)?;
     Ok(index_path)
 }
@@ -273,17 +272,17 @@ pub(super) fn handle_export(
     let safe_out = sanitize_path(output);
     match format {
         crate::config::ExportFormat::Markdown => {
-            let count = db.export_markdown_vault(output)?;
+            let count = crate::storage::export::export_markdown_vault(db, output)?;
             Ui::success(&format!(
                 "Exported {count} markdown summary files to {safe_out}"
             ));
         }
         crate::config::ExportFormat::Json => {
-            db.export_json(output)?;
+            crate::storage::export::export_json(db, output)?;
             Ui::success(&format!("Exported library JSON to {safe_out}"));
         }
         crate::config::ExportFormat::Csv => {
-            db.export_csv(output)?;
+            crate::storage::export::export_csv(db, output)?;
             Ui::success(&format!("Exported library CSV to {safe_out}"));
         }
     }

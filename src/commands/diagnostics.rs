@@ -309,9 +309,9 @@ fn print_available_models_preview(available_models: &[String]) {
 fn diagnose_database(cache: &Cache) -> (std::path::PathBuf, bool, i64, Option<String>) {
     let db_path = cache.db_path().to_path_buf();
     let (db_ok, db_entries_count, db_err) = match cache.open_database() {
-        Ok(db) => match db.get_stats() {
-            Ok(stats) => (true, stats.total_summaries, None),
-            Err(e) => (false, 0, Some(format!("Failed to retrieve stats: {e:#}"))),
+        Ok(db) => match db.summary_count() {
+            Ok(count) => (true, count, None),
+            Err(e) => (false, 0, Some(format!("Failed to count summaries: {e:#}"))),
         },
         Err(e) => (false, 0, Some(format!("{e:#}"))),
     };

@@ -425,21 +425,14 @@ pub(super) fn handle_ask_management(
 }
 
 fn find_session_fallback_summary(db: &Database, session: &crate::db::ChatSession) -> String {
-    db.get_all_library_items()
-        .ok()
-        .and_then(|items| {
-            // Prefer exact target match; fall back to exact title match (newest first).
-            items
-                .iter()
-                .find(|item| {
-                    item.target_type == session.target_type
-                        && session.target_url.is_some()
-                        && item.url == session.target_url
-                })
-                .or_else(|| items.iter().find(|item| item.title == session.title))
-                .map(|item| item.summary.clone())
-        })
-        .unwrap_or_else(|| session.title.clone())
+    db.find_fallback_summary(
+        &session.target_type,
+        session.target_url.as_deref(),
+        &session.title,
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| session.title.clone())
 }
 
 pub(super) async fn handle_ask(

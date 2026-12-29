@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod db;
+pub(crate) mod export;
 
 #[cfg(test)]
 pub(crate) fn make_summary<'a>(
