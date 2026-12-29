@@ -82,6 +82,42 @@ pub(crate) fn backend_context_hint(backend_kind: &str, target_ctx: usize) -> Str
     }
 }
 
+fn context_clamp_hint_target(probed: usize, cfg: usize, hw: &HardwareProfile) -> usize {
+    if probed < hw.recommended_context {
+        hw.recommended_context
+    } else {
+        hw.recommended_context.max(cfg)
+    }
+}
+
+/// Formats a doctor notice when live server `n_ctx` clamps config or trails the hardware tier.
+pub(crate) fn format_doctor_context_notice(
+    caps: &ServerCapabilities,
+    configured: Option<usize>,
+    hw: &HardwareProfile,
+) -> Option<String> {
+    let ctx_label = format_context_tokens(caps.n_ctx);
+    if let Some(cfg) = configured
+        && caps.n_ctx_detected
+        && cfg > caps.n_ctx
+    {
+        let cfg_label = format_context_tokens(cfg);
+        let target = context_clamp_hint_target(caps.n_ctx, cfg, hw);
+        return Some(format!(
+            "Server context ({ctx_label}) is smaller than configured context_window ({cfg_label}); srz will clamp to {ctx_label}. {}.",
+            backend_context_hint(&caps.backend_kind, target)
+        ));
+    }
+    if caps.n_ctx < hw.recommended_context {
+        return Some(format!(
+            "Server context ({ctx_label}) is below recommended {} for single-pass summaries. {}.",
+            hw.recommended_context_display,
+            backend_context_hint(&caps.backend_kind, hw.recommended_context)
+        ));
+    }
+    None
+}
+
 /// Formats an upfront warning when a local server's live `n_ctx` clamps config or limits quality.
 pub(crate) fn format_context_warning(
     caps: &ServerCapabilities,
@@ -99,12 +135,7 @@ pub(crate) fn format_context_warning(
     if let Some(cfg) = configured {
         if cfg > probed {
             let cfg_label = format_context_tokens(cfg);
-            let target = hw.recommended_context.max(cfg);
-            let hint_target = if probed < hw.recommended_context {
-                hw.recommended_context
-            } else {
-                target
-            };
+            let hint_target = context_clamp_hint_target(probed, cfg, hw);
             let runner_hint = backend_context_hint(&caps.backend_kind, hint_target);
             return Some(match compressed_tokens {
                 Some(toks) => format!(

@@ -149,6 +149,42 @@ fn score_chunks_bm25<'a>(
     scores
 }
 
+fn bm25_chunk_params(
+    max_tokens: usize,
+    cap_limit: usize,
+    size_limit: usize,
+    overlap_limit: usize,
+) -> (usize, usize) {
+    let max_chunk_cap = (max_tokens / 2).clamp(16, cap_limit);
+    let chunk_size = (max_tokens / 8).clamp(64, size_limit).min(max_chunk_cap);
+    let chunk_overlap = (chunk_size / 12)
+        .clamp(8, overlap_limit)
+        .min(chunk_size / 3);
+    (chunk_size, chunk_overlap)
+}
+
+fn select_within_budget(
+    order: impl IntoIterator<Item = usize>,
+    selected: &mut [bool],
+    max_tokens: usize,
+    mut cost_fn: impl FnMut(usize, bool) -> usize,
+) -> Vec<usize> {
+    let mut selected_order = Vec::new();
+    let mut token_sum = 0usize;
+    for idx in order {
+        if selected[idx] {
+            continue;
+        }
+        let cost = cost_fn(idx, selected_order.is_empty());
+        if token_sum.saturating_add(cost) <= max_tokens {
+            selected[idx] = true;
+            selected_order.push(idx);
+            token_sum = token_sum.saturating_add(cost);
+        }
+    }
+    selected_order
+}
+
 /// Selects the most relevant sections of `content` when it exceeds `max_tokens` using BM25 ranking.
 pub(crate) fn select_relevant_context_bm25<'a>(
     content: &'a str,
@@ -166,9 +202,7 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         return compress_document_stratified(content, max_tokens);
     };
 
-    let max_chunk_cap = (max_tokens / 2).clamp(16, 2000);
-    let chunk_size = (max_tokens / 8).clamp(64, 2000).min(max_chunk_cap);
-    let chunk_overlap = (chunk_size / 12).clamp(8, 150).min(chunk_size / 3);
+    let (chunk_size, chunk_overlap) = bm25_chunk_params(max_tokens, 2000, 2000, 150);
     let chunks_with_counts =
         TextChunker::chunk_by_tokens_with_counts(content, chunk_size, chunk_overlap);
     let total_tokens: usize = chunks_with_counts.iter().map(|(_, t)| *t).sum();
@@ -184,32 +218,25 @@ pub(crate) fn select_relevant_context_bm25<'a>(
         &term_index,
     );
 
-    let mut scored: Vec<(usize, f64, usize)> = chunks_with_counts
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, tokens))| (idx, scores[idx] + if idx == 0 { 0.5 } else { 0.0 }, *tokens))
+    let mut scored: Vec<(usize, f64)> = (0..n_docs)
+        .map(|idx| (idx, scores[idx] + if idx == 0 { 0.5 } else { 0.0 }))
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let sep_tokens = count_tokens("...");
-    let mut selected_indices = Vec::new();
     let mut selected = vec![false; n_docs];
-    let mut token_sum = 0usize;
-    for &(idx, _, tokens) in &scored {
-        let extra = if selected_indices.is_empty() {
-            0
-        } else {
-            sep_tokens
-        };
-        let cost = tokens.saturating_add(extra);
-        if token_sum.saturating_add(cost) <= max_tokens {
-            selected_indices.push(idx);
-            selected[idx] = true;
-            token_sum = token_sum.saturating_add(cost);
-        }
-    }
+    let selected_indices = select_within_budget(
+        scored.iter().map(|&(idx, _)| idx),
+        &mut selected,
+        max_tokens,
+        |idx, is_first| {
+            chunks_with_counts[idx]
+                .1
+                .saturating_add(if is_first { 0 } else { sep_tokens })
+        },
+    );
     if selected_indices.is_empty()
-        && let Some(&(best_idx, _, _)) = scored.first()
+        && let Some(&(best_idx, _)) = scored.first()
     {
         return Cow::Owned(
             TextChunker::truncate_to_budget(chunks_with_counts[best_idx].0.as_ref(), max_tokens)
@@ -275,9 +302,7 @@ pub(crate) fn select_multi_source_context_bm25(
         }
     }
 
-    let max_chunk_cap = (max_tokens / 2).clamp(16, 1200);
-    let chunk_size = (max_tokens / 8).clamp(64, 1000).min(max_chunk_cap);
-    let chunk_overlap = (chunk_size / 12).clamp(8, 120).min(chunk_size / 3);
+    let (chunk_size, chunk_overlap) = bm25_chunk_params(max_tokens, 1200, 1000, 120);
 
     let mut all_chunks: Vec<(usize, usize, Cow<'_, str>, usize)> = Vec::new();
     let mut total_tokens = 0usize;
@@ -346,29 +371,24 @@ pub(crate) fn select_multi_source_context_bm25(
     let sep_tokens = count_tokens("...");
     let mut selected = vec![false; n_docs];
     let mut src_selected = vec![false; sources.len()];
-    let mut selected_order = Vec::with_capacity(n_docs);
-    let mut token_sum = 0usize;
-
-    for chunk_idx in best_per_src
-        .into_iter()
-        .chain(ranked.iter().map(|&(idx, _)| idx))
-    {
-        if selected[chunk_idx] {
-            continue;
-        }
-        let (src_idx, _, _, chunk_toks) = all_chunks[chunk_idx];
-        let hdr_cost = if src_selected[src_idx] {
-            sep_tokens
-        } else {
-            header_tokens[src_idx] + usize::from(!selected_order.is_empty()) * 2
-        };
-        let cost = chunk_toks.saturating_add(hdr_cost);
-        if token_sum.saturating_add(cost) <= max_tokens {
-            selected[chunk_idx] = true;
-            src_selected[src_idx] = true;
-            selected_order.push(chunk_idx);
-            token_sum = token_sum.saturating_add(cost);
-        }
+    let selected_order = select_within_budget(
+        best_per_src
+            .into_iter()
+            .chain(ranked.iter().map(|&(idx, _)| idx)),
+        &mut selected,
+        max_tokens,
+        |chunk_idx, is_first| {
+            let (src_idx, _, _, chunk_toks) = all_chunks[chunk_idx];
+            let hdr_cost = if src_selected[src_idx] {
+                sep_tokens
+            } else {
+                header_tokens[src_idx] + usize::from(!is_first) * 2
+            };
+            chunk_toks.saturating_add(hdr_cost)
+        },
+    );
+    for &chunk_idx in &selected_order {
+        src_selected[all_chunks[chunk_idx].0] = true;
     }
 
     if selected_order.is_empty()

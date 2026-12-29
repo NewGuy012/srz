@@ -1,13 +1,15 @@
 use crate::ui::{Ui, format_duration_short};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-pub(crate) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONTENT_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
-pub(crate) const MAX_SSE_IGNORED_LINES: usize = 10_000;
+const MAX_SSE_IGNORED_LINES: usize = 10_000;
 
 #[derive(Serialize)]
 pub(crate) struct StreamOptions {
@@ -31,13 +33,13 @@ pub struct RequestMessage<'a> {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct SseErrorPayload<'a> {
+struct SseErrorPayload<'a> {
     #[serde(borrow)]
-    pub(crate) message: Option<Cow<'a, str>>,
+    message: Option<Cow<'a, str>>,
 }
 
 impl SseErrorPayload<'_> {
-    pub(crate) fn into_sanitized_message(self) -> String {
+    fn into_sanitized_message(self) -> String {
         self.message
             .as_deref()
             .map(crate::ui::sanitize_title)
@@ -47,58 +49,58 @@ impl SseErrorPayload<'_> {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ChatCompletionChunk<'a> {
+struct ChatCompletionChunk<'a> {
     #[serde(default, borrow)]
-    pub(crate) choices: Vec<ChunkChoice<'a>>,
-    pub(crate) usage: Option<TokenUsage>,
+    choices: Vec<ChunkChoice<'a>>,
+    usage: Option<TokenUsage>,
     #[serde(borrow)]
-    pub(crate) error: Option<SseErrorPayload<'a>>,
+    error: Option<SseErrorPayload<'a>>,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ChunkChoice<'a> {
+struct ChunkChoice<'a> {
     #[serde(borrow)]
-    pub(crate) delta: ChunkDelta<'a>,
+    delta: ChunkDelta<'a>,
     #[serde(borrow)]
-    pub(crate) finish_reason: Option<Cow<'a, str>>,
+    finish_reason: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct ChunkDelta<'a> {
+struct ChunkDelta<'a> {
     #[serde(borrow)]
-    pub(crate) content: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    pub(crate) reasoning_content: Option<Cow<'a, str>>,
+    content: Option<Cow<'a, str>>,
+    #[serde(borrow, alias = "reasoning")]
+    reasoning_content: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ChatCompletionResponse<'a> {
+struct ChatCompletionResponse<'a> {
     #[serde(default)]
-    pub(crate) choices: Vec<ChatChoice>,
-    pub(crate) usage: Option<TokenUsage>,
+    choices: Vec<ChatChoice>,
+    usage: Option<TokenUsage>,
     #[serde(borrow)]
-    pub(crate) error: Option<SseErrorPayload<'a>>,
+    error: Option<SseErrorPayload<'a>>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
-pub(crate) struct TokenUsage {
-    pub(crate) prompt_tokens: Option<u32>,
-    pub(crate) completion_tokens: Option<u32>,
-    pub(crate) total_tokens: Option<u32>,
+struct TokenUsage {
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+    total_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ChatChoice {
-    pub(crate) message: ResponseMessage,
-    pub(crate) finish_reason: Option<String>,
+struct ChatChoice {
+    message: ResponseMessage,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ResponseMessage {
+struct ResponseMessage {
     #[serde(default)]
-    pub(crate) content: Option<String>,
-    #[serde(default)]
-    pub(crate) reasoning_content: Option<String>,
+    content: Option<String>,
+    #[serde(default, alias = "reasoning")]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -126,25 +128,25 @@ pub(crate) enum ThinkingState {
     Finished,
 }
 
-pub(crate) struct SseStreamState {
-    pub(crate) content_buf: String,
-    pub(crate) reasoning_buf: String,
-    pub(crate) output_tokens: usize,
-    pub(crate) started_visible: bool,
-    pub(crate) thinking: ThinkingState,
-    pub(crate) streamed_thinking: bool,
-    pub(crate) pending_tag: String,
-    pub(crate) truncated: bool,
-    pub(crate) saw_done: bool,
-    pub(crate) saw_finish_reason: bool,
-    pub(crate) ignored_lines: usize,
-    pub(crate) upstream_error: Option<String>,
-    pub(crate) last_usage: Option<TokenUsage>,
-    pub(crate) needs_stdout_flush: bool,
-    pub(crate) stream_renderer: Option<crate::ui::StreamMarkdownRenderer>,
-    pub(crate) last_spinner_update: std::time::Instant,
-    pub(crate) thinking_start: Option<std::time::Instant>,
-    pub(crate) show_thinking_stream: bool,
+struct SseStreamState {
+    content_buf: String,
+    reasoning_buf: String,
+    output_tokens: usize,
+    started_visible: bool,
+    thinking: ThinkingState,
+    streamed_thinking: bool,
+    pending_tag: String,
+    truncated: bool,
+    saw_done: bool,
+    saw_finish_reason: bool,
+    ignored_lines: usize,
+    upstream_error: Option<String>,
+    last_usage: Option<TokenUsage>,
+    needs_stdout_flush: bool,
+    stream_renderer: Option<crate::ui::StreamMarkdownRenderer>,
+    last_spinner_update: Instant,
+    thinking_start: Option<Instant>,
+    show_thinking_stream: bool,
 }
 
 impl SseStreamState {
@@ -578,9 +580,8 @@ impl SseStreamState {
                     Ui::header(&crate::ui::format_section_header(header_title));
                     self.stream_renderer = Some(crate::ui::StreamMarkdownRenderer::new());
                 }
-                let clean_text = crate::ui::sanitize_terminal_text(text_to_emit);
                 if let Some(ref mut renderer) = self.stream_renderer {
-                    renderer.feed(&clean_text);
+                    renderer.feed(text_to_emit);
                 }
                 self.needs_stdout_flush = true;
             }
@@ -649,6 +650,200 @@ fn compute_tokens_per_second(completion_tokens: Option<u32>, elapsed: Duration) 
         let s = elapsed.as_secs_f64();
         if s > 0.05 { Some(c as f64 / s) } else { None }
     })
+}
+
+fn build_truncation_warning(truncated: bool, usage: Option<&TokenUsage>) -> Option<String> {
+    if !truncated {
+        return None;
+    }
+    let usage_detail = usage
+        .and_then(|u| {
+            let p = u.prompt_tokens?;
+            let c = u.completion_tokens?;
+            let total = u.total_tokens.unwrap_or_else(|| p.saturating_add(c));
+            Some(format!(
+                " (prompt: {p} tokens, generated: {c} tokens, total: {total} tokens)"
+            ))
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "Output reached the token limit{usage_detail}. You can increase it with `--max-tokens <NUM>` or increase your model's context length."
+    ))
+}
+
+struct StreamGuard<'a> {
+    state: &'a mut SseStreamState,
+    pb: &'a crate::ui::ProgressBar,
+    active: bool,
+}
+
+impl Drop for StreamGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.pb.finish_and_clear();
+            self.state.flush_renderer();
+        }
+    }
+}
+
+fn feed_sse_chunk(
+    state: &mut SseStreamState,
+    line_buf: &mut Vec<u8>,
+    total_bytes: &mut usize,
+    chunk: &[u8],
+    pb: &crate::ui::ProgressBar,
+    spinner_label: &str,
+    mode: StreamMode<'_>,
+) -> Result<bool> {
+    *total_bytes = total_bytes.saturating_add(chunk.len());
+    if *total_bytes > MAX_SSE_STREAM_BYTES {
+        anyhow::bail!("LLM SSE stream exceeded maximum total size limit (64 MB)");
+    }
+    state.needs_stdout_flush = false;
+    let mut slice = chunk;
+    let mut stream_done = false;
+
+    while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+        if line_buf.len().saturating_add(nl) > MAX_SSE_LINE_BYTES {
+            anyhow::bail!("LLM SSE stream exceeded maximum line buffer limit (1 MB)");
+        }
+        let line = if line_buf.is_empty() {
+            &slice[..nl]
+        } else {
+            line_buf.extend_from_slice(&slice[..nl]);
+            line_buf.as_slice()
+        };
+        let stop = state.process_line(line, pb, spinner_label, mode);
+        line_buf.clear();
+        slice = &slice[nl + 1..];
+        if stop {
+            stream_done = true;
+            break;
+        }
+    }
+    if !stream_done && !slice.is_empty() {
+        if line_buf.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
+            anyhow::bail!("LLM SSE stream exceeded maximum line buffer limit (1 MB)");
+        }
+        line_buf.extend_from_slice(slice);
+    }
+    if state.needs_stdout_flush {
+        let _ = io::stdout().flush();
+    }
+    Ok(stream_done)
+}
+
+pub(crate) async fn read_non_streaming_output(
+    response: reqwest::Response,
+    pb: &crate::ui::ProgressBar,
+    done_label: &str,
+    start_time: Instant,
+) -> Result<LlmOutput> {
+    let bytes = crate::scraper::read_response_bytes_limited(response, MAX_HTTP_RESPONSE_BYTES)
+        .await
+        .context("Failed to read LLM response")?;
+    let completion: ChatCompletionResponse<'_> =
+        serde_json::from_slice(&bytes).context("Failed to parse LLM JSON response")?;
+    if let Some(err) = completion.error {
+        anyhow::bail!("LLM returned error: {}", err.into_sanitized_message());
+    }
+    let choice = completion
+        .choices
+        .first()
+        .context("LLM returned empty choices")?;
+    Ui::finish_spinner(pb, done_label);
+
+    let mut state = SseStreamState::default();
+    let hidden_pb = crate::ui::ProgressBar::hidden();
+    state.process_delta_parts(
+        choice.message.reasoning_content.as_deref(),
+        choice.message.content.as_deref(),
+        &hidden_pb,
+        "",
+        StreamMode::Buffered,
+    );
+    state.finish_stream(&hidden_pb, "", StreamMode::Buffered);
+    state.truncated = choice.finish_reason.as_deref() == Some("length");
+    let warning = build_truncation_warning(state.truncated, completion.usage.as_ref());
+    Ok(state.into_output(
+        start_time.elapsed(),
+        false,
+        completion.usage,
+        warning,
+        false,
+    ))
+}
+
+pub(crate) async fn drive_sse_stream(
+    mut response: reqwest::Response,
+    pb: &crate::ui::ProgressBar,
+    spinner_label: &str,
+    done_label: &str,
+    mode: StreamMode<'_>,
+    start_time: Instant,
+    show_thinking: bool,
+) -> Result<LlmOutput> {
+    let mut state = SseStreamState::new(start_time, show_thinking);
+    let mut guard = StreamGuard {
+        state: &mut state,
+        pb,
+        active: true,
+    };
+    let state_ref = &mut *guard.state;
+    let mut line_buf = Vec::with_capacity(512);
+    let (mut total_bytes, mut stream_done) = (0usize, false);
+    while !stream_done {
+        let Some(chunk) = response.chunk().await.context("Error reading LLM stream")? else {
+            break;
+        };
+        stream_done = feed_sse_chunk(
+            state_ref,
+            &mut line_buf,
+            &mut total_bytes,
+            chunk.as_ref(),
+            pb,
+            spinner_label,
+            mode,
+        )?;
+    }
+
+    if !stream_done && !line_buf.is_empty() {
+        let _ = state_ref.process_line(&line_buf, pb, spinner_label, mode);
+    }
+    if let Some(err) = state_ref.upstream_error.take() {
+        anyhow::bail!("LLM stream returned error: {err}");
+    }
+    if !state_ref.saw_done && !state_ref.saw_finish_reason {
+        if state_ref.content_buf.is_empty() && state_ref.reasoning_buf.is_empty() {
+            anyhow::bail!("LLM SSE stream ended unexpectedly without output or [DONE]");
+        }
+        state_ref.truncated = true;
+    }
+
+    guard.active = false;
+    drop(guard);
+    state.finish_stream(pb, spinner_label, mode);
+    state.flush_renderer();
+
+    let streamed_to_stdout = matches!(mode, StreamMode::Stdout { .. }) && state.started_visible;
+    if streamed_to_stdout {
+        println!("\n");
+    } else {
+        pb.finish_and_clear();
+    }
+    if !done_label.trim().is_empty() {
+        Ui::success_with_elapsed(done_label, start_time.elapsed());
+    }
+
+    let warning = build_truncation_warning(state.truncated, state.last_usage.as_ref());
+    let usage = state.last_usage;
+    Ok(state.into_output(
+        start_time.elapsed(),
+        streamed_to_stdout,
+        usage,
+        warning,
+        true,
+    ))
 }
 
 #[cfg(test)]
@@ -763,5 +958,53 @@ mod tests {
             };
             assert!(buf_len <= MAX_CONTENT_BUFFER_BYTES);
         }
+    }
+
+    #[test]
+    fn test_feed_sse_chunk_framing_bounds_and_reasoning_alias() {
+        fn feed(
+            st: &mut SseStreamState,
+            buf: &mut Vec<u8>,
+            tot: &mut usize,
+            c: &[u8],
+        ) -> Result<bool> {
+            let pb = crate::ui::ProgressBar::hidden();
+            feed_sse_chunk(st, buf, tot, c, &pb, "", StreamMode::Buffered)
+        }
+        let (mut st, mut buf, mut tot) = (SseStreamState::default(), Vec::new(), 0usize);
+        let part1 = br#"data: {"choices":[{"delta":{"reasoning":"plan ","content":"Hi"#;
+        assert!(!feed(&mut st, &mut buf, &mut tot, part1).unwrap());
+        assert!(feed(&mut st, &mut buf, &mut tot, b"\"}}]}\ndata: [DONE]\n").unwrap());
+        assert!(st.saw_done && st.content_buf == "Hi" && st.reasoning_buf == "plan ");
+
+        let non_stream: ChatCompletionResponse<'_> = serde_json::from_str(
+            r#"{"choices":[{"message":{"reasoning":"step","content":"ok"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            non_stream.choices[0].message.reasoning_content.as_deref(),
+            Some("step")
+        );
+
+        let huge = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
+        assert!(
+            feed(
+                &mut SseStreamState::default(),
+                &mut Vec::new(),
+                &mut 0,
+                &huge
+            )
+            .is_err()
+        );
+        let mut cap = MAX_SSE_STREAM_BYTES;
+        assert!(
+            feed(
+                &mut SseStreamState::default(),
+                &mut Vec::new(),
+                &mut cap,
+                b"x"
+            )
+            .is_err()
+        );
     }
 }
