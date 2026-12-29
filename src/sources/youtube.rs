@@ -9,7 +9,6 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 const ANDROID_CLIENT_VERSION: &str = "20.10.38";
@@ -508,29 +507,27 @@ fn append_query_param(url: &str, key: &str, value: &str) -> String {
     parsed.into()
 }
 
-fn caption_http_client() -> Option<&'static Client> {
-    static CAPTION_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-    CAPTION_CLIENT
-        .get_or_init(|| {
-            build_http_client(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    return attempt.error("Too many redirects (max 5)");
-                }
-                if !is_safe_caption_url(attempt.url().as_str()) {
-                    return attempt.error("Blocked caption redirect to unsafe URL");
-                }
-                attempt.follow()
-            }))
-            .ok()
-        })
-        .as_ref()
+fn build_caption_http_client() -> Option<Client> {
+    build_http_client(reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects (max 5)");
+        }
+        if !is_safe_caption_url(attempt.url().as_str()) {
+            return attempt.error("Blocked caption redirect to unsafe URL");
+        }
+        attempt.follow()
+    }))
+    .ok()
 }
 
-async fn download_and_parse_captions(url: &str, chapters: &[VideoChapter]) -> Option<String> {
+async fn download_and_parse_captions(
+    client: &Client,
+    url: &str,
+    chapters: &[VideoChapter],
+) -> Option<String> {
     if !is_safe_caption_url(url) {
         return None;
     }
-    let client = caption_http_client()?;
 
     let json3_url = append_query_param(url, "fmt", "json3");
     let mut attempts: Vec<(&str, Option<&str>)> =
@@ -632,11 +629,14 @@ pub async fn fetch_youtube_transcript(
         )]
     };
 
+    let caption_client = build_caption_http_client();
     let mut transcript = None;
-    for url in &candidate_urls {
-        if let Some(t) = download_and_parse_captions(url, &chapters).await {
-            transcript = Some(t);
-            break;
+    if let Some(ref cap_client) = caption_client {
+        for url in &candidate_urls {
+            if let Some(t) = download_and_parse_captions(cap_client, url, &chapters).await {
+                transcript = Some(t);
+                break;
+            }
         }
     }
 

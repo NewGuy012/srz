@@ -245,7 +245,6 @@ pub(super) fn file_info(path: &Path) -> (String, Option<String>) {
 
 pub(super) async fn load_file_with_cache(
     path: &Path,
-    scraper: &WebScraper,
     cache: &Cache,
 ) -> Result<(ScrapedPage, Option<String>, String)> {
     let (canonical_str, file_key) = file_info(path);
@@ -255,12 +254,9 @@ pub(super) async fn load_file_with_cache(
         cached_page
     } else {
         let path_owned = path.to_path_buf();
-        let scraper_owned = scraper.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            DocumentLoader::load_file(&path_owned, &scraper_owned)
-        })
-        .await
-        .context("Document loader task failed")??;
+        let loaded = tokio::task::spawn_blocking(move || DocumentLoader::load_file(&path_owned))
+            .await
+            .context("Document loader task failed")??;
         if let Some(ref k) = file_key {
             cache.set_page(k, &loaded);
         }
@@ -271,12 +267,11 @@ pub(super) async fn load_file_with_cache(
 
 pub(super) async fn handle_file(
     path: &Path,
-    scraper: &WebScraper,
     llm: &LlmClient,
     cache: &Cache,
     args: &Cli,
 ) -> Result<SummaryOutcome> {
-    let (doc, file_key, canonical_str) = load_file_with_cache(path, scraper, cache).await?;
+    let (doc, file_key, canonical_str) = load_file_with_cache(path, cache).await?;
     let title = doc.title.unwrap_or_else(|| path.display().to_string());
 
     Ui::info(&format!(
@@ -308,17 +303,12 @@ pub(super) async fn handle_file(
     ))
 }
 
-pub(super) async fn handle_stdin(
-    scraper: &WebScraper,
-    llm: &LlmClient,
-    args: &Cli,
-) -> Result<SummaryOutcome> {
+pub(super) async fn handle_stdin(llm: &LlmClient, args: &Cli) -> Result<SummaryOutcome> {
     if io::stdin().is_terminal() {
         anyhow::bail!(
             "Standard input is a terminal; pipe text into `srz stdin` (e.g. `cat file.txt | srz stdin`)."
         );
     }
-    let scraper_owned = scraper.clone();
     let (content, word_count, title) = tokio::task::spawn_blocking(move || -> Result<_> {
         let mut bytes = Vec::new();
         io::stdin()
@@ -339,7 +329,6 @@ pub(super) async fn handle_stdin(
         }
 
         Ok(DocumentLoader::normalize_or_plain_text(
-            &scraper_owned,
             "stdin",
             raw,
             || "Standard Input".to_string(),
@@ -618,7 +607,7 @@ pub(super) async fn prepare_book_query(
     let searcher = BookSearcher::from_scraper(scraper);
 
     let (resolved_title, resolved_author, work_key, candidates) =
-        if let Some(Some(meta)) = cache.get_book_metadata(title, author) {
+        if let Some(meta) = cache.get_book_metadata(title, author) {
             let effective_author = meta.author.clone().or_else(|| author.map(str::to_string));
             if let Some(ref a) = effective_author {
                 let year_str = meta
@@ -654,7 +643,7 @@ pub(super) async fn prepare_book_query(
             )
             .await;
             let (effective_title, effective_author, work_key) = if let Some(meta) = meta_opt {
-                cache.set_book_metadata(title, author, &Some(meta.clone()));
+                cache.set_book_metadata(title, author, &meta);
                 let effective_author = meta.author.or_else(|| author.map(str::to_string));
                 let year_str = meta
                     .first_publish_year

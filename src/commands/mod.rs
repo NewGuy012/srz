@@ -540,13 +540,10 @@ async fn execute_async_action(
                     .await
                     .map_err(|e| e.context("Ask failed"));
                 }
-                ResolvedAction::Document { path, tags } => (
-                    handle_file(path, &scraper, &llm, cache, args).await,
-                    tags.as_slice(),
-                ),
-                ResolvedAction::Stdin { tags } => {
-                    (handle_stdin(&scraper, &llm, args).await, tags.as_slice())
+                ResolvedAction::Document { path, tags } => {
+                    (handle_file(path, &llm, cache, args).await, tags.as_slice())
                 }
+                ResolvedAction::Stdin { tags } => (handle_stdin(&llm, args).await, tags.as_slice()),
                 ResolvedAction::News {
                     timeframe,
                     limit,

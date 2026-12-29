@@ -113,7 +113,7 @@ async fn resolve_cached_page_or_fetch(
         if target_type == "file" && !is_http_url(u) {
             let path = Path::new(u);
             if path.is_file()
-                && let Ok((doc, _, _)) = load_file_with_cache(path, scraper, cache).await
+                && let Ok((doc, _, _)) = load_file_with_cache(path, cache).await
             {
                 return (doc.title.unwrap_or_else(|| u.to_string()), doc.content);
             }
@@ -218,7 +218,7 @@ async fn resolve_document_context(
             ))
         }
         AskSource::Document(path) => {
-            let (doc, _, canonical) = load_file_with_cache(path, scraper, cache).await?;
+            let (doc, _, canonical) = load_file_with_cache(path, cache).await?;
             Ok((
                 doc.title.unwrap_or_else(|| path.display().to_string()),
                 AskCorpus::Single(doc.content),
@@ -1146,9 +1146,7 @@ mod tests {
             let file_path = tmp.path().join("notes.txt");
             std::fs::write(&file_path, "Disk file content.").unwrap();
 
-            let (doc, key, _) = load_file_with_cache(&file_path, &scraper, &cache)
-                .await
-                .unwrap();
+            let (doc, key, _) = load_file_with_cache(&file_path, &cache).await.unwrap();
             let key = key.expect("file_cache_key should resolve");
             assert_eq!(doc.content, "Disk file content.");
 

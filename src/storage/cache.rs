@@ -493,11 +493,7 @@ impl Cache {
         format!("{prefix}{t}:{a}")
     }
 
-    pub fn get_book_metadata(
-        &self,
-        title: &str,
-        author: Option<&str>,
-    ) -> Option<Option<BookMetadata>> {
+    pub fn get_book_metadata(&self, title: &str, author: Option<&str>) -> Option<BookMetadata> {
         self.get_json(
             CacheTable::Search,
             &Self::search_cache_key("meta:", title, author),
@@ -505,12 +501,7 @@ impl Cache {
         )
     }
 
-    pub fn set_book_metadata(
-        &self,
-        title: &str,
-        author: Option<&str>,
-        metadata: &Option<BookMetadata>,
-    ) {
+    pub fn set_book_metadata(&self, title: &str, author: Option<&str>, metadata: &BookMetadata) {
         self.set_json(
             CacheTable::Search,
             &Self::search_cache_key("meta:", title, author),
@@ -637,19 +628,14 @@ mod tests {
         cache.set_book_metadata(
             "The Hobbit",
             None,
-            &Some(BookMetadata {
+            &BookMetadata {
                 canonical_title: "The Hobbit".into(),
                 author: Some("Tolkien".into()),
                 first_publish_year: Some(1937),
                 work_key: None,
-            }),
+            },
         );
-        assert!(
-            cache
-                .get_book_metadata("  the hobbit ", None)
-                .unwrap()
-                .is_some()
-        );
+        assert!(cache.get_book_metadata("  the hobbit ", None).is_some());
         drop(cache);
 
         let disabled = Cache::with_dir(tmp.path().to_path_buf(), false);
@@ -804,7 +790,16 @@ mod tests {
             let url = format!("https://example.com/{i}");
             cache.set_page(&url, &make_page(&url, &format!("Page {i}"), &body, 100));
         }
-        cache.set_book_metadata("Dune", None, &None);
+        cache.set_book_metadata(
+            "Dune",
+            None,
+            &BookMetadata {
+                canonical_title: "Dune".into(),
+                author: Some("Frank Herbert".into()),
+                first_publish_year: Some(1965),
+                work_key: None,
+            },
+        );
         let db = cache.open_database().unwrap();
         for i in 0..5 {
             db.backdate_for_test(&format!("https://example.com/{i}"), (4 - i) * 600);

@@ -528,54 +528,56 @@ impl WebScraper {
             );
         }
         let html = bytes_to_lossy_utf8(bytes);
-        self.normalize(&final_url, &html)
+        tokio::task::spawn_blocking(move || normalize_html(&final_url, &html))
+            .await
+            .context("HTML normalization task failed")?
     }
+}
 
-    /// Normalizes raw HTML into clean Markdown and counts words.
-    pub fn normalize(&self, url: &str, raw_html: &str) -> Result<ScrapedPage> {
-        let is_wikipedia = reqwest::Url::parse(url)
-            .ok()
-            .and_then(|u| {
-                u.host_str()
-                    .map(|h| host_matches_domain(h, "wikipedia.org"))
-            })
-            .unwrap_or(false);
-        let pre_cleaned = if is_wikipedia {
-            truncate_wikipedia_html_before_references(raw_html)
-        } else {
-            Cow::Borrowed(raw_html)
-        };
-
-        let doc_url = is_http_url(url).then_some(url);
-        let cfg = dom_smoothie::Config {
-            max_elements_to_parse: 50_000,
-            ..Default::default()
-        };
-        let (article_title, extracted_html) =
-            match dom_smoothie::Readability::new(pre_cleaned.as_ref(), doc_url, Some(cfg))
-                .and_then(|r| r.extract())
-            {
-                Ok(extracted) => {
-                    let t = extracted.metadata.title.trim();
-                    (
-                        (!t.is_empty()).then(|| t.to_string()),
-                        Cow::Owned(extracted.root().html().to_string()),
-                    )
-                }
-                Err(_) => (None, Cow::Borrowed(pre_cleaned.as_ref())),
-            };
-
-        let title = article_title.or_else(|| extract_title_from_html(pre_cleaned.as_ref()));
-        let rendered_markdown = html_to_markdown(&extracted_html);
-        let (cleaned_content, word_count) = clean_text(&rendered_markdown);
-
-        Ok(ScrapedPage {
-            url: url.to_string(),
-            title,
-            content: cleaned_content,
-            word_count,
+/// Normalizes raw HTML into clean Markdown and counts words.
+pub fn normalize_html(url: &str, raw_html: &str) -> Result<ScrapedPage> {
+    let is_wikipedia = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| host_matches_domain(h, "wikipedia.org"))
         })
-    }
+        .unwrap_or(false);
+    let pre_cleaned = if is_wikipedia {
+        truncate_wikipedia_html_before_references(raw_html)
+    } else {
+        Cow::Borrowed(raw_html)
+    };
+
+    let doc_url = is_http_url(url).then_some(url);
+    let cfg = dom_smoothie::Config {
+        max_elements_to_parse: 50_000,
+        ..Default::default()
+    };
+    let (article_title, extracted_html) =
+        match dom_smoothie::Readability::new(pre_cleaned.as_ref(), doc_url, Some(cfg))
+            .and_then(|r| r.extract())
+        {
+            Ok(extracted) => {
+                let t = extracted.metadata.title.trim();
+                (
+                    (!t.is_empty()).then(|| t.to_string()),
+                    Cow::Owned(extracted.root().html().to_string()),
+                )
+            }
+            Err(_) => (None, Cow::Borrowed(pre_cleaned.as_ref())),
+        };
+
+    let title = article_title.or_else(|| extract_title_from_html(pre_cleaned.as_ref()));
+    let rendered_markdown = html_to_markdown(&extracted_html);
+    let (cleaned_content, word_count) = clean_text(&rendered_markdown);
+
+    Ok(ScrapedPage {
+        url: url.to_string(),
+        title,
+        content: cleaned_content,
+        word_count,
+    })
 }
 
 pub(super) fn collapse_whitespace(s: &str) -> String {
@@ -874,8 +876,8 @@ fn is_reference_heading(line: &str) -> bool {
     )
 }
 
-/// Strips markdown links/citations, drops trailing reference headings, and counts words.
-pub fn clean_text(text: &str) -> (String, usize) {
+/// Strips markdown links/citations, optionally drops trailing reference headings, and counts words.
+pub(crate) fn clean_text_with_options(text: &str, strip_reference_tail: bool) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut word_count = 0;
     let mut empty_line_count = 0;
@@ -897,7 +899,7 @@ pub fn clean_text(text: &str) -> (String, usize) {
             (false, false)
         };
 
-        if !in_code_block && is_reference_heading(trimmed) {
+        if strip_reference_tail && !in_code_block && is_reference_heading(trimmed) {
             break;
         }
 
@@ -933,13 +935,17 @@ pub fn clean_text(text: &str) -> (String, usize) {
     (out, word_count)
 }
 
+/// Strips markdown links/citations, drops trailing reference headings, and counts words.
+pub fn clean_text(text: &str) -> (String, usize) {
+    clean_text_with_options(text, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_scraper_normalize_web_and_local_html() {
-        let scraper = WebScraper::new().unwrap();
         let html = r#"
             <!DOCTYPE html>
             <html>
@@ -963,7 +969,7 @@ mod tests {
         "#;
 
         for source in ["https://example.com/article", "/tmp/local.html", "stdin"] {
-            let page = scraper.normalize(source, html).unwrap();
+            let page = normalize_html(source, html).unwrap();
             assert_eq!(page.title.as_deref(), Some("Extracted Article Title"));
             assert!(
                 page.content
@@ -980,18 +986,15 @@ mod tests {
             "<html><body><p>Body: {}</p><h2 id=\"References\">Refs</h2><div class=\"reflist\">Citation 1</div></body></html>",
             "A".repeat(1200)
         );
-        let wiki_page = scraper
-            .normalize("https://en.wikipedia.org/wiki/Rust", &wiki_html)
-            .unwrap();
+        let wiki_page = normalize_html("https://en.wikipedia.org/wiki/Rust", &wiki_html).unwrap();
         assert!(wiki_page.content.contains("Body:"));
         assert!(!wiki_page.content.contains("Citation 1"));
 
-        let local_small = scraper
-            .normalize(
-                "/tmp/small.html",
-                "<html><head><script>window.evil=1;</script><title>Small</title></head><body><svg><title>Icon</title></svg><p>Body text</p></body></html>",
-            )
-            .unwrap();
+        let local_small = normalize_html(
+            "/tmp/small.html",
+            "<html><head><script>window.evil=1;</script><title>Small</title></head><body><svg><title>Icon</title></svg><p>Body text</p></body></html>",
+        )
+        .unwrap();
         assert_eq!(local_small.title.as_deref(), Some("Small"));
         assert!(!local_small.content.contains("evil"));
         assert!(!local_small.content.contains("Icon"));

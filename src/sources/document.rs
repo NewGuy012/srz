@@ -1,6 +1,8 @@
 use crate::fs_util::read_file_bytes_limited;
 use crate::render;
-use crate::scraper::{ScrapedPage, WebScraper, bytes_to_lossy_utf8, clean_text, html_to_markdown};
+use crate::scraper::{
+    ScrapedPage, bytes_to_lossy_utf8, clean_text_with_options, html_to_markdown, normalize_html,
+};
 use crate::system::text_util::{
     ends_with_ascii_case_insensitive, find_ascii_case_insensitive, url_decode,
 };
@@ -245,8 +247,9 @@ fn finalize_document_page(
     explicit_title: Option<String>,
     raw_text: &str,
     empty_msg: &str,
+    strip_reference_tail: bool,
 ) -> Result<ScrapedPage> {
-    let (content, word_count) = clean_text(raw_text);
+    let (content, word_count) = clean_text_with_options(raw_text, strip_reference_tail);
     anyhow::ensure!(
         word_count >= 5,
         "{empty_msg} ({})",
@@ -342,7 +345,7 @@ pub struct DocumentLoader;
 
 impl DocumentLoader {
     /// Validates and loads a local document (PDF, EPUB, DOCX, PPTX, HTML, Markdown, or plain text).
-    pub fn load_file(path: &Path, scraper: &WebScraper) -> Result<ScrapedPage> {
+    pub fn load_file(path: &Path) -> Result<ScrapedPage> {
         let fallback = || {
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -386,7 +389,7 @@ impl DocumentLoader {
 
         let raw = bytes_to_lossy_utf8(bytes);
         let (content, word_count, title) =
-            Self::normalize_or_plain_text(scraper, &path.display().to_string(), raw, fallback);
+            Self::normalize_or_plain_text(&path.display().to_string(), raw, fallback);
         anyhow::ensure!(!content.trim().is_empty(), "File {:?} is empty.", path);
         Ok(ScrapedPage {
             url: format!("file://{}", path.display()),
@@ -398,7 +401,6 @@ impl DocumentLoader {
 
     /// Extracts clean text, word count, and title from raw string content, normalizing HTML if detected.
     pub fn normalize_or_plain_text(
-        scraper: &WebScraper,
         source: &str,
         raw: String,
         fallback_title: impl FnOnce() -> String,
@@ -413,7 +415,7 @@ impl DocumentLoader {
                 && ["<!doctype", "<html", "<body"]
                     .iter()
                     .any(|t| find_ascii_case_insensitive(trimmed, t).is_some()));
-        if looks_html && let Ok(norm) = scraper.normalize(source, &raw) {
+        if looks_html && let Ok(norm) = normalize_html(source, &raw) {
             return (
                 norm.content,
                 norm.word_count,
@@ -840,6 +842,7 @@ impl PdfExtractor {
             Self::extract_title_from_doc(&doc),
             &processed,
             "No readable text found in PDF. This appears to be a scanned image-only PDF without an embedded text layer.",
+            true,
         )
     }
 
@@ -957,6 +960,7 @@ impl EpubExtractor {
             title,
             &md,
             "No readable text found in EPUB. The file may be empty, image-only, or encrypted with DRM.",
+            false,
         )
     }
 }
@@ -1243,6 +1247,7 @@ impl DocxExtractor {
             title,
             &md,
             "No readable text found in DOCX document.",
+            false,
         )
     }
 }
@@ -1349,6 +1354,7 @@ impl PptxExtractor {
             title,
             &md,
             "No readable text found in PPTX presentation.",
+            false,
         )
     }
 }
@@ -1404,12 +1410,9 @@ mod tests {
                 && p.contains("Dash - keep")
         );
         assert_eq!(PdfExtractor::post_process_text("   \n\n "), "");
-        let scraper = WebScraper::new().unwrap();
         let md = "Tutorial mentions <html> and <body> tags.\n# Real Title";
         assert_eq!(
-            DocumentLoader::normalize_or_plain_text(&scraper, "/tmp/guide.md", md.into(), || "g"
-                .into())
-            .0,
+            DocumentLoader::normalize_or_plain_text("/tmp/guide.md", md.into(), || "g".into()).0,
             md
         );
     }
@@ -1564,20 +1567,18 @@ mod tests {
         let epub = crate::system::zip::create_test_zip(&[
             ("META-INF/container.xml", br#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#),
             ("OEBPS/content.opf", br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>The Great Gatsby</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#),
-            ("OEBPS/ch1.xhtml", b"<html><head><title>IgnoredHead</title><style>p{color:red}</style></head><body><h1>Ch1</h1><p>In my younger\xa0years my father gave me advice.</p></body></html>"),
+            ("OEBPS/ch1.xhtml", b"<html><head><title>IgnoredHead</title><style>p{color:red}</style></head><body><h1>Ch1</h1><p>In my younger\xa0years my father gave me advice.</p><h2>Notes</h2><p>Chapter 1 note.</p></body></html>"),
             ("OEBPS/ch2.xhtml", b"<html><body><p>Between West Egg and New York.</p></body></html>"),
         ]);
-        let (scraper, tmp) = (
-            WebScraper::new().unwrap(),
-            crate::fs_util::tempdir().unwrap(),
-        );
+        let tmp = crate::fs_util::tempdir().unwrap();
         let epub_f = tmp.path().join("gatsby.epub");
         std::fs::write(&epub_f, &epub).unwrap();
-        let doc = DocumentLoader::load_file(&epub_f, &scraper).unwrap();
+        let doc = DocumentLoader::load_file(&epub_f).unwrap();
         assert_eq!(doc.title.as_deref(), Some("The Great Gatsby"));
         assert!(
             doc.url.starts_with("file://")
                 && doc.content.matches("In my younger").count() == 1
+                && doc.content.contains("Chapter 1 note.")
                 && doc.content.contains("West Egg")
         );
         assert!(!doc.content.contains("IgnoredHead") && !doc.content.contains("color:red"));
@@ -1593,16 +1594,13 @@ mod tests {
         let no_ext = tmp.path().join("book_without_ext");
         std::fs::write(&no_ext, &epub).unwrap();
         assert_eq!(
-            DocumentLoader::load_file(&no_ext, &scraper)
-                .unwrap()
-                .title
-                .as_deref(),
+            DocumentLoader::load_file(&no_ext).unwrap().title.as_deref(),
             Some("The Great Gatsby")
         );
 
         let html_f = tmp.path().join("article_without_ext");
         std::fs::write(&html_f, "<!DOCTYPE html><html><head><title>Sniffed HTML</title></head><body><p>Hello extensionless HTML document content.</p></body></html>").unwrap();
-        let html = DocumentLoader::load_file(&html_f, &scraper).unwrap();
+        let html = DocumentLoader::load_file(&html_f).unwrap();
         assert!(
             html.title.as_deref() == Some("Sniffed HTML")
                 && html.content.contains("Hello extensionless HTML")
@@ -1623,7 +1621,7 @@ mod tests {
         let pdf_f = tmp.path().join("paper_without_ext");
         std::fs::write(&pdf_f, save_pdf(&mut mini)).unwrap();
         assert!(
-            DocumentLoader::load_file(&pdf_f, &scraper)
+            DocumentLoader::load_file(&pdf_f)
                 .unwrap()
                 .content
                 .contains("Hello synthetic PDF")
@@ -1632,10 +1630,7 @@ mod tests {
 
     #[test]
     fn test_docx_and_pptx_extraction_and_magic_bytes() {
-        let (scraper, tmp) = (
-            WebScraper::new().unwrap(),
-            crate::fs_util::tempdir().unwrap(),
-        );
+        let tmp = crate::fs_util::tempdir().unwrap();
 
         let docx = crate::system::zip::create_test_zip(&[
             (
@@ -1649,7 +1644,7 @@ mod tests {
         ]);
         let docx_path = tmp.path().join("spec.docx");
         std::fs::write(&docx_path, &docx).unwrap();
-        let loaded_docx = DocumentLoader::load_file(&docx_path, &scraper).unwrap();
+        let loaded_docx = DocumentLoader::load_file(&docx_path).unwrap();
         assert_eq!(loaded_docx.title.as_deref(), Some("Q4 Architecture Spec"));
         assert!(loaded_docx.content.contains("# Overview & Goals"));
         assert!(loaded_docx.content.contains("Zero-dependency Word parsing"));
@@ -1658,7 +1653,7 @@ mod tests {
         let docx_no_ext = tmp.path().join("spec_without_ext");
         std::fs::write(&docx_no_ext, &docx).unwrap();
         assert_eq!(
-            DocumentLoader::load_file(&docx_no_ext, &scraper)
+            DocumentLoader::load_file(&docx_no_ext)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -1689,7 +1684,7 @@ mod tests {
         ]);
         let pptx_path = tmp.path().join("deck.pptx");
         std::fs::write(&pptx_path, &pptx).unwrap();
-        let loaded_pptx = DocumentLoader::load_file(&pptx_path, &scraper).unwrap();
+        let loaded_pptx = DocumentLoader::load_file(&pptx_path).unwrap();
         assert_eq!(loaded_pptx.title.as_deref(), Some("Quarterly Deck"));
         let pos_2 = loaded_pptx.content.find("## Slide 2").unwrap();
         let pos_10 = loaded_pptx.content.find("## Slide 10").unwrap();
@@ -1705,7 +1700,7 @@ mod tests {
         let pptx_no_ext = tmp.path().join("deck_without_ext");
         std::fs::write(&pptx_no_ext, &pptx).unwrap();
         assert_eq!(
-            DocumentLoader::load_file(&pptx_no_ext, &scraper)
+            DocumentLoader::load_file(&pptx_no_ext)
                 .unwrap()
                 .title
                 .as_deref(),
@@ -1714,7 +1709,7 @@ mod tests {
 
         let bad_docx = tmp.path().join("corrupt.docx");
         std::fs::write(&bad_docx, b"not a zip").unwrap();
-        assert!(DocumentLoader::load_file(&bad_docx, &scraper).is_err());
+        assert!(DocumentLoader::load_file(&bad_docx).is_err());
 
         let deep_xml = format!(
             r#"<w:document><w:body><w:p><w:pPr><w:pStyle w:val="HEADING1"/></w:pPr>{}{}<w:t>KeepHeading</w:t></w:p><w:p><w:pPr><w:pStyle w:val="heading 2"/></w:pPr><w:r><w:t>EOF"#,

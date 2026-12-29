@@ -406,16 +406,7 @@ impl GoogleNewsClient {
                             && !is_google_news_link(&source.url)
                             && is_safe_article_url(&source.url)
                         {
-                            let page_record = ScrapedPage {
-                                url: source.url.clone(),
-                                title: Some(source.title.clone()),
-                                content: source.content.clone(),
-                                word_count: source.word_count,
-                            };
-                            c.set_page(&source.url, &page_record);
-                            if source.url != google_link && is_safe_article_url(&google_link) {
-                                c.set_page(&google_link, &page_record);
-                            }
+                            cache_scraped_news_page(c, &source, &google_link);
                         }
                         collected.insert(idx, source);
                     }
@@ -527,6 +518,23 @@ fn interleave_and_dedup_items(
         }
     }
     out
+}
+
+fn cache_scraped_news_page(cache: &crate::cache::Cache, source: &NewsDigestSource, raw_link: &str) {
+    let page_record = ScrapedPage {
+        url: source.url.clone(),
+        title: Some(source.title.clone()),
+        content: source.content.clone(),
+        word_count: source.word_count,
+    };
+    cache.set_page(&source.url, &page_record);
+    // CBMi links decode offline during lookup, so only cache opaque RPC links under raw_link.
+    if source.url != raw_link
+        && is_safe_article_url(raw_link)
+        && decode_google_news_url(raw_link).is_none()
+    {
+        cache.set_page(raw_link, &page_record);
+    }
 }
 
 fn make_digest_source(
@@ -1182,5 +1190,30 @@ mod tests {
         let titles: Vec<&str> = interleaved.iter().map(|item| item.title.as_str()).collect();
         assert_eq!(titles, vec!["A1", "B1", "A2", "B2"]);
         assert!(interleave_and_dedup_items(vec![], 5).is_empty());
+    }
+
+    #[test]
+    fn test_cbmi_news_cache_writes_single_entry() {
+        let tmp = crate::fs_util::tempdir().unwrap();
+        let cache = crate::cache::Cache::with_dir(tmp.path().to_path_buf(), true);
+        let cbmi_link = "https://NEWS.GOOGLE.COM/rss/articles/CBMioQFodHRwczovL2V4YW1wbGUuY29tL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEvc3RvcnkuaHRtbCoDZm9v";
+        let decoded = decode_google_news_url(cbmi_link).unwrap();
+        let src = NewsDigestSource {
+            title: "Story".into(),
+            source_name: "Example".into(),
+            url: decoded.clone(),
+            pub_date: None,
+            content: "Body ".repeat(80),
+            word_count: 80,
+        };
+        cache_scraped_news_page(&cache, &src, cbmi_link);
+        assert!(cache.get_news_page(&decoded).is_some());
+        assert!(cache.get_news_page(cbmi_link).is_none());
+        assert_eq!(cache.stats().pages, 1);
+
+        let opaque = "https://news.google.com/articles/CBIi98765";
+        cache_scraped_news_page(&cache, &src, opaque);
+        assert!(cache.get_news_page(opaque).is_some());
+        assert_eq!(cache.stats().pages, 2);
     }
 }
