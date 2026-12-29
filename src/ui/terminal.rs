@@ -534,6 +534,14 @@ pub(crate) fn format_duration_short(d: Duration) -> String {
     }
 }
 
+fn fallback_terminal_width(env_cols: Option<&str>) -> usize {
+    let cols = env_cols
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&c| c > 0)
+        .unwrap_or(80);
+    cols.saturating_sub(1).max(20)
+}
+
 /// Returns the usable terminal line width when stdout is a TTY, leaving 1 column
 /// before the right margin to prevent terminal auto-wrap quirks.
 pub(crate) fn terminal_width() -> Option<usize> {
@@ -542,7 +550,10 @@ pub(crate) fn terminal_width() -> Option<usize> {
     }
     crossterm::terminal::size()
         .ok()
-        .map(|(cols, _)| (cols as usize).saturating_sub(1).max(20))
+        .map(|(cols, _)| cols as usize)
+        .filter(|&c| c > 0)
+        .map(|c| c.saturating_sub(1).max(20))
+        .or_else(|| Some(fallback_terminal_width(env::var("COLUMNS").ok().as_deref())))
 }
 
 /// Parses a leading 7-bit CSI sequence (`\x1b[...<final>`) returning `(byte_len, is_sgr)`.
@@ -692,7 +703,6 @@ pub(crate) struct StreamMarkdownRenderer {
     line_buf: String,
     fence: Option<(u8, usize)>,
     use_color: bool,
-    wrap_width: Option<usize>,
 }
 
 impl Default for StreamMarkdownRenderer {
@@ -711,7 +721,6 @@ impl StreamMarkdownRenderer {
             line_buf: String::with_capacity(256),
             fence: None,
             use_color,
-            wrap_width: terminal_width(),
         }
     }
 
@@ -765,7 +774,7 @@ impl StreamMarkdownRenderer {
         } else {
             Cow::Owned(super::markdown::render_markdown_presanitized(safe.as_ref()))
         };
-        let width = self.wrap_width.filter(|_| !in_fence && !is_fence_line);
+        let width = (!in_fence && !is_fence_line).then(terminal_width).flatten();
         wrap_for_terminal(rendered, width)
     }
 
@@ -1162,6 +1171,11 @@ mod tests {
             "\x1b[1m\x1b[36mFirst\x1b[0m\n\x1b[1m\x1b[36mSecond\x1b[0m"
         );
         assert_eq!(wrap_terminal_text("a\tb\tc", 4), "a  b\nc");
+        assert_eq!(fallback_terminal_width(Some("93")), 92);
+        assert_eq!(fallback_terminal_width(Some("10")), 20);
+        assert_eq!(fallback_terminal_width(Some("0")), 79);
+        assert_eq!(fallback_terminal_width(Some("bad")), 79);
+        assert_eq!(fallback_terminal_width(None), 79);
         assert_eq!(
             parse_pager_command("--evil foo"),
             ("less", vec!["-R", "-F", "-X"])
