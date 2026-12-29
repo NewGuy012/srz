@@ -1,8 +1,6 @@
 use crate::cache::Cache;
 use crate::chunker::{count_tokens, fits_within};
-use crate::commands::{
-    print_dim_line, print_execution_error, print_json, println_styled, read_line_bounded,
-};
+use crate::commands::{print_execution_error, print_json, read_line_bounded};
 use crate::config::{AskSource, Cli, PagingMode};
 use crate::db::Database;
 use crate::engine::compressor::{select_multi_source_context_bm25, select_relevant_context_bm25};
@@ -424,7 +422,7 @@ pub(super) fn handle_ask_management(
                 println!("{label}:\n{safe_content}\n");
             }
         }
-        println_styled(
+        Ui::println_styled(
             color,
             "2",
             &format!(
@@ -586,7 +584,7 @@ pub(super) async fn handle_ask(
         if let Some(cid) = session_ctx.chat_id
             && !args.json
         {
-            print_dim_line(
+            Ui::print_dim_line(
                 args.plain,
                 &format!(
                     "\nSaved to session #{cid}. Continue conversation with: srz ask --resume {cid}"
@@ -605,8 +603,8 @@ pub(super) async fn handle_ask(
         _ => format!("=== Interactive Q&A: {safe_title} ==="),
     };
     println!();
-    println_styled(color, "1;36", &header);
-    print_dim_line(
+    Ui::println_styled(color, "1;36", &header);
+    Ui::print_dim_line(
         args.plain,
         "Type your question, or 'exit' / 'quit' to end the session.\n",
     );
@@ -652,7 +650,7 @@ pub(super) async fn handle_ask(
                     continue;
                 }
                 if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
-                    print_dim_line(args.plain, "Goodbye!\n");
+                    Ui::print_dim_line(args.plain, "Goodbye!\n");
                     break;
                 }
 
@@ -679,7 +677,7 @@ pub(super) async fn handle_ask(
     if let Some(cid) = session_ctx.chat_id
         && !args.json
     {
-        print_dim_line(
+        Ui::print_dim_line(
             args.plain,
             &format!("Session #{cid} saved. Resume anytime with: srz ask --resume {cid}\n"),
         );

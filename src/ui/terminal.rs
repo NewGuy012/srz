@@ -287,6 +287,20 @@ impl Ui {
         *USE_STDOUT_COLOR
     }
 
+    pub(crate) fn println_styled(use_color: bool, ansi_code: &str, text: &str) {
+        if use_color {
+            println!("\x1b[{ansi_code}m{text}\x1b[0m");
+        } else {
+            println!("{text}");
+        }
+    }
+
+    pub(crate) fn print_dim_line(plain: bool, msg: &str) {
+        if !plain {
+            Self::println_styled(Self::use_stdout_color(), "2", msg);
+        }
+    }
+
     pub(crate) fn spinner(message: impl Into<Cow<'static, str>>) -> ProgressBar {
         let msg = message.into();
         if Self::is_quiet() || !*STDERR_IS_TERMINAL || msg.trim().is_empty() {

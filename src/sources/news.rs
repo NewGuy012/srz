@@ -2,9 +2,8 @@ use crate::config::NewsTimeframe;
 use crate::scraper::{
     ScrapedPage, WebScraper, clean_html_snippet, collapse_whitespace, validate_public_http_url,
 };
-use crate::system::text_util::{
-    XmlEvent, XmlScanner, decode_html_entities, is_http_url, url_encode, xml_attr, xml_local_name,
-};
+use crate::system::text_util::{decode_html_entities, is_http_url, url_encode};
+use crate::system::xml::{XmlEvent, XmlScanner, xml_attr, xml_local_name};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;

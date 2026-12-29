@@ -34,20 +34,6 @@ pub(super) fn print_json<T: Serialize>(val: &T) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn println_styled(use_color: bool, ansi_code: &str, text: &str) {
-    if use_color {
-        println!("\x1b[{ansi_code}m{text}\x1b[0m");
-    } else {
-        println!("{text}");
-    }
-}
-
-pub(super) fn print_dim_line(plain: bool, msg: &str) {
-    if !plain {
-        println_styled(Ui::use_stdout_color(), "2", msg);
-    }
-}
-
 pub(super) fn init_llm(args: &Cli) -> Result<crate::llm::LlmClient> {
     crate::llm::LlmClient::from_cli(args).context("Failed to initialize LLM client")
 }
@@ -479,11 +465,7 @@ fn run_browse(args: &Cli, cache: &Cache) -> Result<()> {
                     print_execution_error("Ask failed", &err);
                 }
                 println!();
-                println_styled(
-                    Ui::use_stdout_color(),
-                    "2",
-                    "Press Enter to return to library...",
-                );
+                Ui::print_dim_line(false, "Press Enter to return to library...");
                 let mut stdin_lock = std::io::stdin().lock();
                 let _ = read_line_bounded(&mut stdin_lock, 256);
             }

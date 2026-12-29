@@ -103,20 +103,17 @@ impl HardwareProfile {
     }
 
     pub(crate) fn to_json_value(&self) -> serde_json::Value {
-        let mut obj = match self.host_json() {
-            serde_json::Value::Object(m) => m,
-            _ => serde_json::Map::new(),
-        };
-        if let serde_json::Value::Object(extra) = serde_json::json!({
+        serde_json::json!({
+            "device": self.chip_name,
+            "total_memory_bytes": self.total_memory_bytes,
+            "total_memory_gb": self.total_memory_gb,
+            "tier": self.tier.display_name(),
             "recommended_context": self.recommended_context,
             "recommended_context_display": self.recommended_context_display,
             "recommended_launch_command": self.recommended_launch_command,
             "ollama_launch_command": self.ollama_launch_command,
             "one_pass_token_ceiling": self.one_pass_token_ceiling(),
-        }) {
-            obj.extend(extra);
-        }
-        serde_json::Value::Object(obj)
+        })
     }
 
     pub(crate) fn to_recommend_report_json(&self) -> serde_json::Value {

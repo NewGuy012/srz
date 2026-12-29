@@ -2,9 +2,8 @@ use crate::scraper::{
     WebScraper, clean_html_snippet, collapse_whitespace, fetch_bytes_limited, fetch_text_limited,
     validate_public_http_url,
 };
-use crate::system::text_util::{
-    XmlEvent, XmlScanner, find_ascii_case_insensitive, url_decode, url_encode, xml_attr,
-};
+use crate::system::text_util::{find_ascii_case_insensitive, url_decode, url_encode};
+use crate::system::xml::{XmlEvent, XmlScanner, xml_attr};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

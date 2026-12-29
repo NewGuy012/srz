@@ -1,7 +1,7 @@
 use crate::system::text_util::{
-    XmlEvent, XmlScanner, decode_html_entities, find_subslice_ignore_case, host_matches_domain,
-    is_http_url, xml_attr, xml_local_name,
+    decode_html_entities, find_subslice_ignore_case, host_matches_domain, is_http_url,
 };
+use crate::system::xml::{XmlEvent, XmlScanner, xml_attr, xml_local_name};
 use anyhow::{Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};

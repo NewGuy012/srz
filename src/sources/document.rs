@@ -2,9 +2,9 @@ use crate::fs_util::read_file_bytes_limited;
 use crate::render;
 use crate::scraper::{ScrapedPage, WebScraper, bytes_to_lossy_utf8, clean_text, html_to_markdown};
 use crate::system::text_util::{
-    XmlEvent, XmlScanner, ends_with_ascii_case_insensitive, find_ascii_case_insensitive,
-    url_decode, xml_attr, xml_local_name,
+    ends_with_ascii_case_insensitive, find_ascii_case_insensitive, url_decode,
 };
+use crate::system::xml::{XmlEvent, XmlScanner, xml_attr, xml_local_name};
 use crate::system::zip::ZipReader;
 use anyhow::{Context, Result};
 use lopdf::content::{Content, Operation};
