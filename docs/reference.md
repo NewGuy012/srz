@@ -19,7 +19,7 @@ Complete CLI and configuration reference for `srz`. Every command is documented 
 | | `srz history [--limit <N>] [--tag <T>]...` | Recent reads, tags, word counts, and model speeds. |
 | | `srz show <ID>` | Print a saved summary by numeric `[#ID]`. |
 | | `srz stats` | Reading streaks, time saved, top domains, and P50/P95 throughput. |
-| | `srz index [--open]` | Generate/open an interactive HTML library dashboard. |
+| | `srz index [--open]` | Materialize missing views and generate/open an HTML library dashboard. |
 | | `srz export -f <FORMAT> -o <PATH>` | Export library as Obsidian/Logseq Markdown, JSON, or CSV. |
 | **System** | `srz config <path\|show\|init>` | Locate, inspect, or generate `config.toml`. |
 | | `srz cache <dir\|size\|prune\|clean>` | Inspect, prune, or clear caches (optionally `--reset-db`). |
@@ -93,7 +93,7 @@ Aliases: `srz tui`, `srz library`. Full-screen `crossterm` dashboard over saved 
 | `Tab` | Switch focus between list and preview |
 | `a` | Launch grounded `srz ask` chat on the selected item |
 | `y` / `c` | Copy summary Markdown to clipboard |
-| `d` | Delete selected summary |
+| `d` | Delete selected summary (press `y` or `d` again to confirm; any other key cancels) |
 | `Ctrl+U` | Clear active search query (while in `/` search input) |
 | `Esc` / `q` | `Esc` exits search, clears filters, or quits; `q` quits immediately |
 | `Ctrl+C` / `Ctrl+D` / `Ctrl+Q` | Exit immediately |
@@ -126,7 +126,7 @@ srz find [QUERY] [--tag <TAG>]...       # Requires QUERY or at least one --tag
 srz history [--limit <N>] [--tag <T>]   # Recent reads, tags, tokens, and speeds
 srz show <ID>                           # Print saved summary by ID
 srz stats                               # Streaks, time saved, top domains, P50/P95 speed
-srz index [--open]                      # Build/open standalone HTML library dashboard
+srz index [--open]                      # Materialize missing views & build/open HTML dashboard
 ```
 
 `srz find` runs completely offline: strips stop words and single-character ASCII terms, matches all `--tag` filters (exact lowercase), uses an ASCII fast path with UTF-8 fallback, and scores `10×` title/author + `5×` tags (case-insensitive substring) + `1×` body/URL (newest ID breaks ties).

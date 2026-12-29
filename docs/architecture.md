@@ -68,14 +68,14 @@ flowchart TD
 
 ```text
 src/
-├── commands/   # CLI subcommand workflows (summarize, ask, library, diagnostics)
+├── commands/   # CLI workflows (summarize, ask, library, diagnostics, completions)
 ├── config.rs   # Argument parsing, config loading, profiles, and bounds validation
 ├── engine/     # LLM client, SSE streaming, token budgeting, prompts, and compression
 ├── sources/    # Web scraper, PDF/ZIP document extractors, YouTube, books, and news feeds
-├── storage/    # Embedded redb database (srz.db), cache TTLs, and LRU pruning
-├── system/     # Hardware detection, SHA-256, XML/text tools, ZIP, safe fs, and updater
+├── storage/    # Embedded redb database (srz.db), cache TTLs, LRU pruning, and exports
+├── system/     # Hardware detection, SHA-256, xml/text tools, ZIP, safe fs, and updater
 ├── ui/         # Shared Markdown parser, terminal formatting, HTML reader, and TUI
-├── lib.rs      # Crate root and internal module exports
+├── lib.rs      # Crate root (exports commands/config/engine/ui; keeps internals pub(crate))
 └── main.rs     # Binary entry point, lazy runtime startup, and error reporting
 ```
 
@@ -137,7 +137,7 @@ Every summarization request follows four steps:
 1. **Instant cache check**: `srz` computes a key from the target, active model, and summary style (plus an options hash when custom styles, `--lang`, or `--focus` are active). If found in `srz.db`, it returns the saved summary and reasoning immediately without network or AI calls and merges any new `--tag` values.
 2. **Bounded extraction & prompt fencing**: Size-capped readers strip boilerplate and ads, cache the extracted text, and place external content inside `<source_document>` tags (or `<reference_context>` / `<news_articles>` for books and news digests), escaping any look-alike closing tags so untrusted text cannot act as instructions.
 3. **One-pass streaming**: After sizing the prompt to the server's context window, `srz` streams tokens over SSE. While the model reasons, `stderr` displays a live status line (e.g., `💭 Thinking: ...` → `💭 Thought for 5.2s`), or the full trace with `--show-thinking`. Passing `--stream` prints line-buffered Markdown live; otherwise `stdout` stays clean for piping (`--plain`, `--json`) or opens in `$PAGER` (`less -RFX`) on an interactive terminal.
-4. **Atomic persistence**: Summaries, word counts, and reasoning notes commit together in one `redb` transaction. Standalone `.html` and `.md` files in `views/` are created only when requested via `--open` or `-o`.
+4. **Atomic persistence**: Summaries, word counts, and reasoning notes commit together in one `redb` transaction. Standalone `.html` and `.md` files in `views/` are created when requested via `--open`, `-o`, or `srz index` (which materializes missing reader views); `index.html` only emits links for files that exist on disk.
 
 ---
 
@@ -166,10 +166,10 @@ flowchart TD
     DocSniff -- "HTML / MD / TXT / JSON" --> TextDoc["HTML Normalizer / Text"]
 ```
 
-- **Web & YouTube (`srz web`)**: Extracts articles with Mozilla Readability (`dom_smoothie`, truncating Wikipedia HTML before reference sections first), skips `<script>`, `<style>`, `<svg>`, and `<noscript>` blocks during streaming HTML-to-Markdown conversion (`XmlScanner`), downloads `.pdf` URLs (up to 20 MB) into the PDF extractor, and pulls YouTube timed-text captions and description chapters (with English auto-translation fallback) without downloading video.
-- **Documents & Stdin (`srz document`, `srz stdin`)**: Reads local files up to 20 MB (`stdin` up to 10 MB) and identifies PDFs (`%PDF-`), Office/ebook archives (`PK\x03\x04` single-open ZIP inspection capped at 50 MB decompressed for EPUB, `.docx`, `.pptx`), HTML, Markdown, JSON, and plain text. PDF extraction cleans broken line breaks and trailing citation lists; `srz document` and `srz ask --document` share the same cache entry keyed by canonical path, byte length, and mtime (`{canonical_path}:{len}:{mtime_ms}`).
-- **Books (`srz book`)**: Probes your AI server while querying Open Library and Wikipedia concurrently (falling back to DuckDuckGo only if needed). It cuts reference/bibliography sections early, focuses on plot/synopsis (fiction) or overview/themes (non-fiction), and falls back to Open Library's editorial description before relying on model memory.
-- **News (`srz news`)**: Aggregates Google News RSS queries, RSS/Atom/JSON feeds, `@bundle` groups (`[feeds.*]`), or `--opml` files with round-robin interleaving. Google News `CBMi` links decode offline without extra HTTP redirect hops, articles scrape concurrently, and paywalled sites fall back to feed snippets.
+- **Web & YouTube (`srz web`)**: Extracts articles with Mozilla Readability (`dom_smoothie`, offloaded via `spawn_blocking` after truncating Wikipedia HTML before reference sections), skips `<script>`, `<style>`, `<svg>`, and `<noscript>` blocks during streaming HTML-to-Markdown conversion (`system::xml::XmlScanner`), downloads `.pdf` URLs (up to 20 MB) into the PDF extractor, and pulls YouTube timed-text captions and description chapters (with English auto-translation fallback) using a request-scoped HTTP client without downloading video.
+- **Documents & Stdin (`srz document`, `srz stdin`)**: Reads local files up to 20 MB (`stdin` up to 10 MB) and identifies PDFs (`%PDF-`), Office/ebook archives (`PK\x03\x04` single-open ZIP inspection capped at 50 MB decompressed for EPUB, `.docx`, `.pptx`), HTML, Markdown, JSON, and plain text. Reference-tail stripping stays enabled for web/HTML/PDF and disabled for multi-chapter EPUB/DOCX/PPTX documents; `srz document` and `srz ask --document` share the same cache entry keyed by canonical path, byte length, and mtime (`{canonical_path}:{len}:{mtime_ms}`).
+- **Books (`srz book`)**: Overlaps AI server capability probing with concurrent Open Library and Wikipedia lookups (all async pipelines—`web`, `document`, `book`, `stdin`, `news`, and `ask`—overlap `init_with_capabilities()` with ingestion, while `LazyScraper` defers HTTP client setup until needed). It cuts reference/bibliography sections early, focuses on plot/synopsis (fiction) or overview/themes (non-fiction), and falls back to Open Library's editorial description before relying on model memory.
+- **News (`srz news`)**: Aggregates Google News RSS queries, RSS/Atom/JSON feeds, `@bundle` groups (`[feeds.*]`), or `--opml` files with round-robin interleaving. Google News `CBMi` links decode offline without extra HTTP redirect hops or duplicate raw-URL cache writes, articles scrape concurrently, and paywalled sites fall back to feed snippets.
 - **Grounded Q&A & Library Search (`srz ask`, `srz find`)**:
   - `srz ask` answers questions against a URL, file, book, latest read, or multi-document library slice (`--library` / `--tag`, citing entries as `[#ID]`). On long texts, passages are scored in memory using **BM25** (`k1 = 1.2`, `b = 0.75`, whole-word matching with stop-word filtering) and placed back in reading order within budget. Multi-turn sessions keep Turn 1's context prefix stable for server KV-cache reuse while refreshing passages on follow-up topic shifts.
   - `srz find` searches saved summaries offline in `srz.db`, stripping stop words and scoring `10 * title_or_author + 5 * tags + body_or_url` (most recent first on ties).
@@ -182,7 +182,7 @@ flowchart TD
 
 `srz` reads host RAM and CPU info safely via native OS interfaces (`sysctl` on macOS, `/proc/meminfo` on Linux, PowerShell/WMI on Windows) to power `srz recommend` and `srz config init`. Both commands are model-agnostic: they recommend a context window (`8k` / `32k` / `64k` / `128k`) for your RAM tier (see the [Hardware Tier Reference Matrix](index.md#hardware-tier-reference-matrix)).
 
-At runtime, when `model` is unset, `srz` queries `/v1/models` and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` probes local servers live on each run for their context window (`/props?model=...` then `/props`, `/api/show` for Ollama, or `/v1/models` if `n_ctx` is missing or `0`) so runner changes take effect immediately—never skipping probes even when `context_window` is configured. If a configured `context_window` exceeds the live local `n_ctx`, `srz` clamps down to live `n_ctx` to prevent server overflows (while honoring intentional caps `<=` live `n_ctx`). `srz` clamps `n_ctx` between `2,048` and `2,097,152`, emits an upfront backend-aware `⚠` warning on `stderr` when local context is mismatched, compressed below your hardware tier, or `<= 8k` on `32k+` hardware, and computes usable prompt room:
+At runtime, when `model` is unset, `srz` queries `/v1/models` (caching the discovered list on `LlmClient` to avoid duplicate fetches during context probing) and selects a uniquely `loaded` model (llama.cpp router mode) or the sole returned model, prompting interactively in a TTY if multiple candidates exist (or failing clearly in piped/`--quiet`/`--json` runs). Completion requests omit `temperature` so each backend uses its own model sampling defaults. `DynamicBudget` probes local servers live on each run for their context window (`/props?model=...` then `/props`, `/api/show` for Ollama, or `/v1/models` if `n_ctx` is missing or `0`) so runner changes take effect immediately—never skipping probes even when `context_window` is configured. If a configured `context_window` exceeds the live local `n_ctx`, `srz` clamps down to live `n_ctx` to prevent server overflows (while honoring intentional caps `<=` live `n_ctx`). `srz` clamps `n_ctx` between `2,048` and `2,097,152`, emits an upfront backend-aware `⚠` warning on `stderr` when local context is mismatched, compressed below your hardware tier, or `<= 8k` on `32k+` hardware, and computes usable prompt room:
 
 ```text
 usable = n_ctx - (max_completion + system_margin + cushion)
@@ -202,7 +202,7 @@ If a document fits within `usable`, it goes straight to the model untouched. If 
 2. Preserves the opening intro (**up to 25%**), closing conclusion (**up to 15%**), and heading outline (**up to 30%**).
 3. Fills the remaining budget with the highest-scoring middle paragraphs matching the document's core topics (centroid BM25), joined by `...` in reading order.
 
-For output, zero-copy SSE parsing reads chunks directly from the socket, `--stream` buffers complete lines across code fences so terminal Markdown styles never tear mid-word, web/feed fetches request `gzip` compression with bounded decompression (while SSE LLM requests send `Accept-Encoding: identity`), and `stdout` remains isolated from `stderr` progress and file links.
+For output, zero-copy SSE parsing (encapsulated in `engine::sse`, accepting both `"reasoning_content"` and `"reasoning"`) reads chunks directly from the socket, `--stream` buffers complete lines across code fences via `StreamMarkdownRenderer` so terminal Markdown styles never tear mid-word, web/feed fetches request `gzip` compression with bounded decompression (while SSE LLM requests send `Accept-Encoding: identity`), and `stdout` remains isolated from `stderr` progress and file links.
 
 ---
 
@@ -235,7 +235,7 @@ graph TD
 | **`cache_search`** | **14 days** | TTL / Bounded LRU | Open Library metadata and candidate lists. |
 | **`views/`** | **14 days** | TTL / Disk LRU | Opt-in HTML/Markdown views with collision-safe `{slug}-{hash8}` names. |
 
-ACID transactions keep writes crash-safe while allowing concurrent readers without a background database daemon. `srz cache clean` clears temporary cache tables (`cache_key_to_id`, `cache_pages`, `cache_search`, plus any legacy `cache_caps` table) and `views/` without touching `history` or `chat_sessions`. When temporary caches exceed the **500 MB** budget (configurable in `config.toml`), an opportunistic 24-hour auto-prune evicts the oldest cache records by timestamp without touching `history` or `chat_sessions`.
+ACID transactions keep writes crash-safe while allowing concurrent readers without a background database daemon. Summary counts use O(1) table metadata (`summary_count`), searches project slim rows without reasoning blobs, and index refreshes compute stats and entries in a single pass. `srz cache clean` clears temporary cache tables (`cache_key_to_id`, `cache_pages`, `cache_search`, plus any legacy `cache_caps` table) and `views/` without touching `history` or `chat_sessions`. When temporary caches exceed the **500 MB** budget (configurable in `config.toml`, counting `cache_key_to_id` entries as exact `key.len() + 8` bytes), an opportunistic 24-hour auto-prune evicts the oldest cache records by timestamp without touching `history` or `chat_sessions`.
 
 ---
 

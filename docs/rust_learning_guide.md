@@ -247,7 +247,7 @@ Ownership is Rust's most unique feature. It enables memory safety guarantees wit
 > 1. In [`src/main.rs#L17-L21`](https://github.com/NewGuy012/srz/blob/master/src/main.rs#L17-L21), trace why `match &args.config` uses `&` before `args.apply_config(...)` runs—removing `&` moves `args.config` (`Option<PathBuf>`) out of `args`, causing compiler error `E0382` (*borrow of partially moved value*) at line `21`.
 > 2. Verify `srz`'s response bounds and SSRF tests locally with:
 >    ```bash
->    cargo test --lib scraper::tests::test_ssrf_and_content_type_validation
+>    cargo test --lib sources::scraper::tests::test_ssrf_and_content_type_validation
 >    ```
 
 ---
@@ -265,7 +265,7 @@ Structs allow you to package related values together into named types, creating 
 ### 3.2 Enums with Payloads (Tagged Unions): Making Invalid States Unrepresentable
 - 💡 **Simple Analogy:** A Swiss Army knife where each fold-out tool holds its own specific accessories. The screwdriver slot carries screwdriver bits; the scissors slot carries replacement springs. You can never accidentally put a screwdriver bit into the scissors.
 - 💡 **The "Click" Moment: Make Invalid States Unrepresentable:** In OOP, you might build an `Action` class with `url`, `title`, and `limit` fields—all nullable (`None`/`null`). You have to remember: *"If action is WEB, make sure `url` isn't null, but ignore `limit`."* In Rust, each enum variant holds *only* the specific data it needs. An invalid state cannot even exist in memory.
-- 🔍 **Real Code in `srz` ([src/config.rs](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L647-L680)):**
+- 🔍 **Real Code in `srz` ([src/config.rs](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L645-L707)):**
   ```rust
   #[derive(Debug, PartialEq, Eq)]
   pub enum ResolvedAction<'a> {
@@ -299,10 +299,23 @@ Structs allow you to package related values together into named types, creating 
           show_chat: Option<i64>,
           delete_chat: Option<i64>,
       },
-      Subcommand(&'a Commands),
+      Cache(&'a CacheCommand),
+      Config(ConfigSubcommand),
+      History { limit: usize, tags: Vec<String> },
+      Show { id: i64 },
+      Stats,
+      Find { query: Option<&'a str>, tags: Vec<String> },
+      Models,
+      Doctor,
+      Recommend,
+      Index,
+      Browse,
+      Export { format: ExportFormat, output: &'a Path },
+      Completions { shell: Shell },
+      Upgrade { check: bool, force: bool, version: Option<&'a str> },
   }
   ```
-  A `Web` action *only* holds a URL slice and its tags; a `Document` action holds an owned `PathBuf` and tags; `Book` holds a title, optional author, and tags; `Stdin` holds only tags; `News` and `Ask` carry their exact workflow fields; and `Subcommand` borrows the matched `Commands` variant directly.
+  Every CLI subcommand maps to its own flat variant—carrying *only* the exact validated fields it needs—so routing requires zero nested `Commands` matching and zero `unreachable!()` branches.
 - 🔄 **If you know other languages:** In C, Java, or TypeScript, enums are usually just numbers or string labels. In Rust, each enum variant can carry unique data payloads, making invalid combinations impossible to construct.
 - 📖 **The Rust Book Reference:** [Chapter 6.1: Defining an Enum](https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html)
 
@@ -316,40 +329,30 @@ Structs allow you to package related values together into named types, creating 
 ### 4.1 Exhaustive Pattern Matching (`match`) as a Co-Pilot
 - 💡 **Simple Analogy:** A strict postal sorting room with a designated bin for every single zip code. If a new zip code is introduced and there isn't a bin for it, the conveyor belt stops immediately until a bin is built.
 - 💡 **The "Click" Moment: The Compiler as a Co-Pilot:** Unlike `switch` in C/Java where forgetting a `break` or omitting a case causes silent runtime bugs, Rust's `match` is strictly exhaustive. If you add a new action variant (e.g. `Podcast`), the Rust compiler will flag every single `match` statement across your codebase that hasn't handled it yet.
-- 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L592-L681)):**
+- 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L615-L689)):**
   ```rust
   match &action {
-      ResolvedAction::Subcommand(cmd) => match cmd {
-          Commands::Cache { action } => handle_cache(action, &cache),
-          Commands::Config { action } => {
-              handle_config(*action, &config, config_path.as_deref(), &args)
-          }
-          Commands::History { limit, tags } => {
-              let norm_tags = crate::db::normalize_tags(tags)?;
-              handle_history(&cache.open_database()?, *limit, &norm_tags, args.json)
-          }
-          Commands::Stats => handle_stats(&cache.open_database()?, args.json),
-          Commands::Find { query, tags } => {
-              let norm_tags = crate::db::normalize_tags(tags)?;
-              handle_find(
-                  &cache.open_database()?,
-                  query.as_deref().map(str::trim),
-                  &norm_tags,
-                  &cache,
-                  args.json,
-              )
-          }
-          // ... remaining offline & async subcommands (Show, Recommend, Index, Export,
-          // Completions, Models, Doctor, Upgrade, Browse) ...
-          Commands::Web { .. }
-          | Commands::Document { .. }
-          | Commands::Book { .. }
-          | Commands::Stdin { .. }
-          | Commands::Ask { .. }
-          | Commands::News { .. } => unreachable!("resolved to dedicated variants"),
-      },
-      // Guarded Ask management arm runs offline; `_ =>` checks the summary cache
-      // and calls `block_on(execute_async_action(...))` for live network & LLM work!
+      ResolvedAction::Ask {
+          list_chats,
+          show_chat,
+          delete_chat,
+          ..
+      } if *list_chats || show_chat.is_some() || delete_chat.is_some() => {
+          handle_ask_management(*list_chats, *show_chat, *delete_chat, &cache, args.json)
+      }
+      ResolvedAction::Cache(action) => handle_cache(action, &cache),
+      ResolvedAction::Config(action) => {
+          handle_config(*action, &config, config_path.as_deref(), &args)
+      }
+      ResolvedAction::History { limit, tags } => {
+          handle_history(&cache.open_database()?, *limit, tags, args.json)
+      }
+      ResolvedAction::Stats => handle_stats(&cache.open_database()?, args.json),
+      ResolvedAction::Find { query, tags } => {
+          handle_find(&cache.open_database()?, *query, tags, &cache, args.json)
+      }
+      // ... Show, Recommend, Index, Export, Completions, Models, Doctor, Upgrade, Browse ...
+      // Remaining async arms check the summary cache and call `block_on(execute_async_action(...))`!
   }
   ```
 - 🔄 **If you know other languages:** Unlike `switch` in C/Java where a missing `case` can silently cause bugs, Rust guarantees all possibilities are covered before compiling.
@@ -385,7 +388,7 @@ Structs allow you to package related values together into named types, creating 
 ### 4.3 Match Guards & Offline Fast-Paths
 - 💡 **Simple Analogy:** An express checkout lane at a supermarket: *"If you have 10 items or fewer, skip the entire main queue."*
 - 💡 **The "Click" Moment: Short-Circuiting Heavy Runtime Setup:** Rust allows `match` arms to attach an extra `if <condition>` **match guard** directly onto the destructured pattern. In `srz`, utility inspection flags like `srz ask --chats`, `--show-chat`, and `--delete-chat` share the same `ResolvedAction::Ask` enum variant as live LLM Q&A—yet they need zero HTTP clients or model probing. By guarding that arm with `if *list_chats || show_chat.is_some() || delete_chat.is_some()`, `commands::execute` intercepts and handles offline chat management immediately, before starting Tokio via `block_on` or initializing scrapers and LLM clients. (Similarly, `try_cached_summary` probes the local `redb` cache in sub-millisecond time before connecting to backends.)
-- 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L596-L604)):**
+- 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L619-L627)):**
   ```rust
   match &action {
       ResolvedAction::Ask {
@@ -396,7 +399,7 @@ Structs allow you to package related values together into named types, creating 
       } if *list_chats || show_chat.is_some() || delete_chat.is_some() => {
           handle_ask_management(*list_chats, *show_chat, *delete_chat, &cache, args.json)
       }
-      ResolvedAction::Subcommand(cmd) => match cmd { /* ... */ }
+      ResolvedAction::Cache(action) => handle_cache(action, &cache),
       // ...
   }
   ```
@@ -632,7 +635,7 @@ In application code (like CLIs and servers), writing dozens of custom error enum
 > 1. Why does `get_cached_json` require `T: DeserializeOwned` instead of `Deserialize<'a>`? Because `read_txn` and `val` live *inside* `get_cached_json` and drop when the function returns—if `T` held a `&'a str` slice pointing into `val.value()`, it would dangle! Contrast that with `ChatCompletionChunk<'a>` in `src/engine/sse.rs`, where the caller keeps the SSE line buffer alive while consuming the deserialized chunk.
 > 2. Run both lifetime-heavy streaming tests and generic cache tests locally:
 >    ```bash
->    cargo test --lib sse::tests
+>    cargo test --lib engine::sse::tests
 >    cargo test --lib storage::cache::tests::test_cache_roundtrip_disabled_and_clean
 >    ```
 
@@ -846,7 +849,7 @@ Because `LazyLock` is integrated directly into the standard library in modern Ru
 ### 11.1 Lazy Async Runtime & `join2` (`block_on`)
 - 💡 **Simple Analogy:** A busy restaurant waiter serving tables without hiring a whole kitchen brigade upfront: offline orders are handed over immediately at the counter inside `commands::execute`, and the full kitchen burner (`current_thread` Tokio `Runtime` via `block_on`) is only lit when a live async task actually needs network I/O.
 - 💡 **The "Click" Moment: Zero-Macro Async Without Proc-Macro Overhead:** Instead of eagerly wrapping `main()` in `#[tokio::main]` (which pulls in `tokio-macros` / `syn` proc-macro compilation and boots an async executor even for offline `--help`, `config`, or cache hits), `srz` keeps `fn main()` synchronous and constructs a lean `current_thread` Tokio `Builder` inside `block_on` only when needed. To overlap independent HTTP futures like `/props` probing and page scraping without the `tokio::join!` macro, `srz` polls both futures concurrently with a tiny generic `join2` helper backed by `std::future::poll_fn`.
-- 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L157-L189)):**
+- 🔍 **Real Code in `srz` ([src/commands/mod.rs](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L153-L185)):**
   ```rust
   pub(crate) fn block_on<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
       tokio::runtime::Builder::new_current_thread()
@@ -1057,14 +1060,14 @@ Rust tasks spawned onto Tokio run cooperatively. An application can comfortably 
   | Ingestion Subsystem | Legacy Approach (`scraper`) | Modern Production Pipeline | Rust Engineering Advantage |
   | :--- | :--- | :--- | :--- |
   | **Article Distillation** | Brittle CSS selectors (`article, main, #content`) | Mozilla Readability algorithm via `dom_smoothie::Readability::extract` | Scores text density against link-to-text ratios to extract actual article prose while stripping ads, sidebars, and navbars (with Wikipedia reference sections truncated first). |
-  | **HTML to Markdown** | Walked in-memory DOM nodes or flattened text | Streaming XML pull-parser via `text_util::XmlScanner` (`skip_boilerplate(true)`) | Translates headers (`#`), bullet lists (`*`), pre/code blocks, and emphasis in a single pass—skipping `<script>`, `<style>`, `<svg>`, and `<noscript>`—without allocating a DOM tree or external crate. |
+  | **HTML to Markdown** | Walked in-memory DOM nodes or flattened text | Streaming XML pull-parser via `system::xml::XmlScanner` (`skip_boilerplate(true)`) | Translates headers (`#`), bullet lists (`*`), pre/code blocks, and emphasis in a single pass—skipping `<script>`, `<style>`, `<svg>`, and `<noscript>`—without allocating a DOM tree or external crate. |
   | **Title & OpenGraph Metadata** | `static OG_TITLE_SEL: LazyLock<Selector>` | Streaming scan via `extract_title_from_html` (`XmlScanner`) | Scans for `og:title`, `<title>`, or `<h1>` with zero CSS selector compilation or `LazyLock` globals. |
   | **Search Snippet Extraction** | `document.select(&DDG_RESULT_SEL)` in `src/sources/search.rs` | Cursor-based slice scan (`html[cursor..].find("result__body")`) + `XmlScanner` | Parses DuckDuckGo HTML results directly on string slices with zero DOM construction. |
   | **Boilerplate Skipping** | Relied on DOM parser ignoring tags | `XmlScanner::skip_boilerplate(true)` during Markdown & snippet conversion | Drops `<script>`, `<style>`, `<svg>`, and `<noscript>` blocks inline during pull-parsing. |
 
-- 🔍 **Real Code in `srz` ([src/sources/scraper.rs](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L535-L578)):**
+- 🔍 **Real Code in `srz` ([src/sources/scraper.rs](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L538-L580)):**
   ```rust
-  pub fn normalize(&self, url: &str, raw_html: &str) -> Result<ScrapedPage> {
+  pub fn normalize_html(url: &str, raw_html: &str) -> Result<ScrapedPage> {
       let is_wikipedia = reqwest::Url::parse(url)
           .ok()
           .and_then(|u| {
@@ -1119,9 +1122,9 @@ Rust tasks spawned onto Tokio run cooperatively. An application can comfortably 
   1. **Streaming XML Pull-Parser (`XmlScanner<'a>`)**: Emits `Copy` enum events (`XmlEvent::Start`, `XmlEvent::End`, `XmlEvent::Text`, `XmlEvent::CData`) holding `&'a str` slices directly into the source XML/HTML string, powering HTML-to-Markdown (`html_to_markdown`), RSS/Atom feeds, and EPUB extraction with zero DOM tree allocation.
   2. **Zero-Copy Archive Directory (`ZipReader<'a>`)**: Locates the End of Central Directory (EOCD) backwards over `&'a [u8]`, decodes little-endian integers via `u16::from_le_bytes(...try_into()?)`, exposes filenames lazily via `impl Iterator<Item = &str>`, verifies CRC-32, and bounds `flate2::read::DeflateDecoder` with `.take(limit)` against zip bombs.
   3. **Pure-Rust FIPS 180-4 Hashing (`sha256_hex`)**: Uses a single procedural function (`data.as_chunks::<64>()`) over stack-allocated `[u32; 8]` state and `[u8; 64]` tail buffer (zero intermediate heap allocations), hashing cache keys and verifying release checksums in 100% safe Rust.
-- 🔍 **Real Code in `srz` ([src/system/text_util.rs](https://github.com/NewGuy012/srz/blob/master/src/system/text_util.rs#L397-L625), [src/system/zip.rs](https://github.com/NewGuy012/srz/blob/master/src/system/zip.rs#L259-L276), [src/system/sha256.rs](https://github.com/NewGuy012/srz/blob/master/src/system/sha256.rs#L64-L89)):**
+- 🔍 **Real Code in `srz` ([src/system/xml.rs](https://github.com/NewGuy012/srz/blob/master/src/system/xml.rs#L97-L119), [src/system/zip.rs](https://github.com/NewGuy012/srz/blob/master/src/system/zip.rs#L259-L276), [src/system/sha256.rs](https://github.com/NewGuy012/srz/blob/master/src/system/sha256.rs#L64-L89)):**
   ```rust
-  // 1. Borrowing pull-parser events in src/system/text_util.rs
+  // 1. Borrowing pull-parser events in src/system/xml.rs
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub(crate) enum XmlEvent<'a> {
       Start {
@@ -1158,7 +1161,7 @@ Rust tasks spawned onto Tokio run cooperatively. An application can comfortably 
   ```
 - 🧪 **Verify Locally:** Run the XML scanner and NIST SHA-256 vector tests directly:
   ```bash
-  cargo test --lib text_util::tests::test_xml_scanner_and_attrs
+  cargo test --lib system::xml::tests::test_xml_scanner_and_attrs
   cargo test --lib sha256::tests
   ```
 - 📖 **The Rust Book Reference:** [Chapter 4.3: The Slice Type](https://doc.rust-lang.org/book/ch04-03-slices.html) and [Chapter 10.2: Returning Types That Implement Traits (`impl Trait`)](https://doc.rust-lang.org/book/ch10-02-traits.html#returning-types-that-implement-traits)
@@ -1205,7 +1208,7 @@ Rust tasks spawned onto Tokio run cooperatively. An application can comfortably 
 - 💡 **The "Click" Moment: Type-Level Security & Storage Contracts:**
   1. **Typed Embedded Transactions (`redb`)**: In [`src/storage/db.rs`](https://github.com/NewGuy012/srz/blob/master/src/storage/db.rs#L15-L21), every table is declared as a `const TableDefinition<K, V>`. Opening `TABLE_HISTORY` (`u64` → `&[u8]`) with a `&str` key simply fails to compile—turning schema drift bugs into compile errors—while `begin_write()` / `.commit()` guarantee crash-safe ACID updates and `redb::backends::InMemoryBackend` lets unit tests run at full speed with zero temporary files.
   2. **SSRF Validation on URLs & IPv6 Variants**: In [`src/sources/scraper.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L284-L430), `validate_parsed_public_http_url` inspects HTTP/HTTPS schemes, rejects embedded credentials, blocks `.localhost` / `.local` / `.internal` / `.lan` and dotless hosts plus zone IDs (`%`), and checks `Ipv4Addr` and `Ipv6Addr` (allowing IPv4-mapped `::ffff:0:0/96` only for public IPv4, default-denying outside Global Unicast `2000::/3`, and blocking Teredo/6to4/documentation ranges inside `2000::/3`).
-  3. **Symlink & Size-Cap File Loading**: Before opening `config.toml` or `srz.db`, [`Config::load_from_path`](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L1280-L1282) calls `fs_util::read_file_bytes_limited(path, MAX_CONFIG_BYTES, true, "Config")` (rejecting symlinks, non-regular files via FD metadata, and reads over 1 MiB) and [`Database::open_at`](https://github.com/NewGuy012/srz/blob/master/src/storage/db.rs#L479-L481) calls `fs_util::reject_symlink`.
+  3. **Symlink & Size-Cap File Loading**: Before opening `config.toml` or `srz.db`, [`Config::load_from_path`](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L1280-L1282) calls `fs_util::read_file_bytes_limited(path, MAX_CONFIG_BYTES, true, "Config")` (rejecting symlinks, non-regular files via FD metadata, and reads over 1 MiB) and [`Database::open_at`](https://github.com/NewGuy012/srz/blob/master/src/storage/db.rs#L440) calls `fs_util::reject_symlink`.
 - 🔍 **Real Code in `srz` ([src/storage/db.rs](https://github.com/NewGuy012/srz/blob/master/src/storage/db.rs#L15-L21) & [src/config.rs](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L1280-L1282)):**
   ```rust
   // 1. Compile-time typed redb tables (src/storage/db.rs)
@@ -1309,7 +1312,7 @@ flowchart TD
 
 1. **System & Profiling Layer (`src/system/`)**: Detects physical host memory and CPU architecture via safe native kernel sysctls/WMI and procfs, classifying machines into RAM tiers for model-agnostic context window recommendations (`8k`/`32k`/`64k`/`128k`), alongside pure-Rust SHA-256 hashing (`sha256_hex`), DEFLATE ZIP reading (`ZipReader`), streaming XML parsing (`XmlScanner`), and self-upgrades (`upgrade.rs`).
 2. **CLI Layer (`src/main.rs`, `src/config.rs`, `src/commands/`)**: Parses arguments with `clap`, merges defaults from `config.toml` (redacting `api_key` in `Debug`), resolves user intentions into strongly typed `ResolvedAction` variants once in `commands::execute`, and runs synchronous subcommands and sub-millisecond cache fast-paths directly before lazily constructing a `current_thread` Tokio runtime via `block_on` for `execute_async_action`.
-3. **Sources Layer (`src/sources/`)**: Fetches data from webpages, YouTube timed-text caption tracks (XML/JSON3), PDF documents, EPUB/DOCX/PPTX archives (via `text_util::XmlScanner` and `crate::system::zip`), local text/JSON files, Unix stdin streams, Open Library & Wikipedia book candidates (with DuckDuckGo fallback), and Google News / RSS / Atom / JSON / OPML feeds. Uses `dom_smoothie` (Mozilla Readability) and streaming `text_util::XmlScanner` event parsing, enforcing strict URL + DNS-rebinding SSRF checks and decompression/byte limits.
+3. **Sources Layer (`src/sources/`)**: Fetches data from webpages, YouTube timed-text caption tracks (XML/JSON3), PDF documents, EPUB/DOCX/PPTX archives (via `system::xml::XmlScanner` and `crate::system::zip`), local text/JSON files, Unix stdin streams, Open Library & Wikipedia book candidates (with DuckDuckGo fallback), and Google News / RSS / Atom / JSON / OPML feeds. Uses `dom_smoothie` (Mozilla Readability) and streaming `system::xml::XmlScanner` event parsing, enforcing strict URL + DNS-rebinding SSRF checks and decompression/byte limits.
 4. **Engine Layer (`src/engine/`)**: Auto-detects the active model via `/v1/models` when unset, probes OpenAI/llama.cpp/Ollama server capabilities (`n_ctx`), omits hardcoded `temperature` so backend defaults apply, estimates tokens conservatively (`118%` safety margin in `chunker.rs`), compresses oversized texts via heading-skeleton + centroid BM25 salience and lead/tail anchoring, ranks Q&A passages via BM25, and dynamically sizes context budgets and completion headroom (`DynamicBudget`).
 5. **Storage Layer (`src/storage/`)**: Caches server capabilities (`cache_caps`), scraped pages (`cache_pages`), and search metadata (`cache_search`), and persists reading history (`history` + `cache_key_to_id`, including normalized tags) and chat sessions (`chat_sessions` with embedded turn messages) inside pure-Rust `redb` (`srz.db`, pre-created `0600`) using borrowed records (`NewSummaryRecord<'a>`) and stop-word-filtered title-weighted `srz find` search, while keeping rendered HTML/MD files opt-in under `views/`.
 6. **UI Layer (`src/ui/`)**: Renders styled Markdown/HTML via shared CommonMark/GFM parser `ui::markdown`, streams dual-channel reasoning (`reasoning_content` / `<think>`) tokens to `stderr` and summary text to `stdout`, routes tall outputs to the system `$PAGER`, emits subtle 1-line context advisor footers for constrained hardware, and hosts full-screen interactive browsing safely restored on exit or panic via `TerminalSessionGuard` and a panic hook.
@@ -1324,10 +1327,10 @@ flowchart TD
 | **Move vs. Borrow (`&`)** | [`src/main.rs#L17-L21`](https://github.com/NewGuy012/srz/blob/master/src/main.rs#L17-L21) | **Reading over a shoulder**: Borrowing with `&` avoids transferring ownership and triggering error `E0382`. | [Ch 4.2: References & Borrowing](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html) |
 | **Defensive Streaming** | [`src/sources/scraper.rs#L210-L252`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L210-L252) | **Fuel pump auto-shutoff**: Streaming chunks with hard byte limits and bounded gunzip protects against OOM DOS attacks. | [Ch 4.1: Ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) |
 | **`Cow<'a, str>`** | [`src/commands/summarize.rs#L941-L951`](https://github.com/NewGuy012/srz/blob/master/src/commands/summarize.rs#L941-L951) | **Reading with sticky notes**: Zero-copy borrowing by default, lazily allocating `String` only when edits occur. | [Ch 4.3: Slices](https://doc.rust-lang.org/book/ch04-03-slices.html) |
-| **Enums with Payloads** | [`src/config.rs#L647-L680`](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L647-L680) | **Swiss Army Knife**: Makes invalid states unrepresentable; each variant holds only the fields it requires. | [Ch 6.1: Defining an Enum](https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html) |
-| **Exhaustive `match`** | [`src/commands/mod.rs#L592-L681`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L592-L681) | **Postal sorting bins**: The compiler flags missing variants if new commands are introduced. | [Ch 6.2: Pattern Matching](https://doc.rust-lang.org/book/ch06-02-match.html) |
+| **Enums with Payloads** | [`src/config.rs#L645-L707`](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L645-L707) | **Swiss Army Knife**: Makes invalid states unrepresentable; each variant holds only the fields it requires. | [Ch 6.1: Defining an Enum](https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html) |
+| **Exhaustive `match`** | [`src/commands/mod.rs#L615-L689`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L615-L689) | **Postal sorting bins**: The compiler flags missing variants if new commands are introduced. | [Ch 6.2: Pattern Matching](https://doc.rust-lang.org/book/ch06-02-match.html) |
 | **Modern Let-Chains** | [`src/commands/summarize.rs#L906-L937`](https://github.com/NewGuy012/srz/blob/master/src/commands/summarize.rs#L906-L937) | **Airport boarding gate**: Combines bool checks and `let Some(...)` extraction into a single readable line. | [Ch 6.3: `if let`](https://doc.rust-lang.org/book/ch06-03-if-let.html) |
-| **Match Guards** | [`src/commands/mod.rs#L596-L604`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L596-L604) | **Express checkout**: Pattern arm condition (`if ...`) that routes offline flags without launching network clients. | [Ch 18.3: Match Guards](https://doc.rust-lang.org/book/ch18-03-pattern-syntax.html#extra-conditionals-with-match-guards) |
+| **Match Guards** | [`src/commands/mod.rs#L619-L627`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L619-L627) | **Express checkout**: Pattern arm condition (`if ...`) that routes offline flags without launching network clients. | [Ch 18.3: Match Guards](https://doc.rust-lang.org/book/ch18-03-pattern-syntax.html#extra-conditionals-with-match-guards) |
 | **Capacity Pre-allocation** | [`src/ui/markdown.rs#L31-L35`](https://github.com/NewGuy012/srz/blob/master/src/ui/markdown.rs#L31-L35) | **Booking bus upfront**: Eliminates multiple heap reallocations during Markdown-to-HTML conversions. | [Ch 8.2: Strings](https://doc.rust-lang.org/book/ch08-02-strings.html#updating-a-string) |
 | **`Result`, `Option`, & `?`** | [`src/main.rs#L17-L21`](https://github.com/NewGuy012/srz/blob/master/src/main.rs#L17-L21), [`src/system/fs_util.rs#L117-L148`](https://github.com/NewGuy012/srz/blob/master/src/system/fs_util.rs#L117-L148) | **Gift box & return receipt**: Explicit type-based errors that propagate cleanly without hidden crashes. | [Ch 9.2: Result](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html) |
 | **Lifetimes in Structs (`'a`)** | [`src/storage/db.rs#L88-L103`](https://github.com/NewGuy012/srz/blob/master/src/storage/db.rs#L88-L103), [`src/commands/summarize.rs#L906-L937`](https://github.com/NewGuy012/srz/blob/master/src/commands/summarize.rs#L906-L937) | **Expiring visitor pass**: Lets database records borrow 50KB strings and tag slices without duplicating memory on the heap. | [Ch 10.3: Struct Lifetimes](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html#lifetime-annotations-in-struct-definitions) |
@@ -1337,14 +1340,14 @@ flowchart TD
 | **Crash-Safe Terminal (RAII)** | [`src/ui/tui.rs#L192-L238`](https://github.com/NewGuy012/srz/blob/master/src/ui/tui.rs#L192-L238) | **Hotel keycard light switch**: Restores normal terminal modes upon function exit or panic via panic hook + `TerminalSessionGuard`. | [Ch 15.3: Drop Trait](https://doc.rust-lang.org/book/ch15-03-drop.html) |
 | **Cycle-Free `Arc` + `Drop` Thread Join** | [`src/ui/terminal.rs#L24-L39`](https://github.com/NewGuy012/srz/blob/master/src/ui/terminal.rs#L24-L39) | **Kitchen timer on exit door**: Separates `Arc<SpinnerShared>` from `JoinHandle` and joins cleanly inside `Drop`. | [Ch 15.6: Reference Cycles](https://doc.rust-lang.org/book/ch15-06-reference-cycles.html) |
 | **`LazyLock<T>`** | [`src/system/hardware.rs#L48-L54`](https://github.com/NewGuy012/srz/blob/master/src/system/hardware.rs#L48-L54) | **Motion-sensor light**: Safe, one-time, thread-safe hardware specs detection cached across calls with zero ongoing lock cost. | [Ch 16.3: Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html) |
-| **Lazy `current_thread` Tokio** | [`src/commands/mod.rs#L157-L189`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L157-L189) | **Restaurant waiter on call**: Runs offline commands synchronously inside `execute` and builds a single-thread async executor (`block_on`) only when async network work runs. | [Ch 17: Async/Await](https://doc.rust-lang.org/book/ch17-00-async-await.html) |
+| **Lazy `current_thread` Tokio** | [`src/commands/mod.rs#L153-L185`](https://github.com/NewGuy012/srz/blob/master/src/commands/mod.rs#L153-L185) | **Restaurant waiter on call**: Runs offline commands synchronously inside `execute` and builds a single-thread async executor (`block_on`) only when async network work runs. | [Ch 17: Async/Await](https://doc.rust-lang.org/book/ch17-00-async-await.html) |
 | **`#[cfg(unix)]`** | [`src/system/fs_util.rs#L104-L115`](https://github.com/NewGuy012/srz/blob/master/src/system/fs_util.rs#L104-L115) | **Packing for the weather**: Zero-overhead platform-specific file permissions (`set_unix_mode`) compiled without runtime checks. | [Ch 14.1: Profiles](https://doc.rust-lang.org/book/ch14-01-release-profiles.html) |
 | **`#![forbid(unsafe_code)]`** | [`src/main.rs#L1`](https://github.com/NewGuy012/srz/blob/master/src/main.rs#L1), [`src/lib.rs#L1`](https://github.com/NewGuy012/srz/blob/master/src/lib.rs#L1) | **Sealed cockpit door**: Mathematical compile-time guarantee of zero memory corruption or segfaults. | [Ch 19.1: Unsafe Rust](https://doc.rust-lang.org/book/ch19-01-unsafe-rust.html) |
 | **Derive Macros** | [`src/config.rs#L24-L33`](https://github.com/NewGuy012/srz/blob/master/src/config.rs#L24-L33) | **3D architectural printer**: Generates hundreds of lines of type validation and `--help` CLI text at compile time. | [Ch 19.5: Macros](https://doc.rust-lang.org/book/ch19-06-macros.html#how-to-write-a-custom-derive-macro) |
 | **Safe Hardware Profiling** | [`src/system/hardware.rs#L150-L249`](https://github.com/NewGuy012/srz/blob/master/src/system/hardware.rs#L150-L249) | **Dashboard gauges**: Reads RAM/CPU metrics via `/usr/sbin/sysctl`, procfs, and PowerShell/CIM with zero `unsafe`. | [Ch 19.1: Unsafe Rust](https://doc.rust-lang.org/book/ch19-01-unsafe-rust.html) |
 | **Dynamic Budgeting** | [`src/engine/budget.rs#L14-L46`](https://github.com/NewGuy012/srz/blob/master/src/engine/budget.rs#L14-L46) | **Vessel weight balancing**: Invariant math sizing prompt thresholds and reserve headroom to eliminate OOMs. | [Ch 5.3: Method Syntax](https://doc.rust-lang.org/book/ch05-03-method-syntax.html) |
 | **Model Cache Invalidation** | [`src/storage/cache.rs#L599-L613`](https://github.com/NewGuy012/srz/blob/master/src/storage/cache.rs#L599-L613) | **Card catalog update**: Embedded storage invalidates cached context size when server switches models. | [Ch 16.3: Shared-State](https://doc.rust-lang.org/book/ch16-03-shared-state.html) |
-| **Streaming Pull Parsing (`XmlScanner<'a>`)** | [`src/system/text_util.rs#L397-L625`](https://github.com/NewGuy012/srz/blob/master/src/system/text_util.rs#L397-L625) | **Conveyor-belt scanner**: Yields borrowed `XmlEvent<'a>` tokens with zero DOM allocation or external XML crates. | [Ch 4.3: Slices](https://doc.rust-lang.org/book/ch04-03-slices.html) |
+| **Streaming Pull Parsing (`XmlScanner<'a>`)** | [`src/system/xml.rs#L97-L382`](https://github.com/NewGuy012/srz/blob/master/src/system/xml.rs#L97-L382) | **Conveyor-belt scanner**: Yields borrowed `XmlEvent<'a>` tokens with zero DOM allocation or external XML crates. | [Ch 4.3: Slices](https://doc.rust-lang.org/book/ch04-03-slices.html) |
 | **Bounded Binary & ZIP Parsing (`impl Iterator`)** | [`src/system/zip.rs#L185-L276`](https://github.com/NewGuy012/srz/blob/master/src/system/zip.rs#L185-L276) | **Baggage weight limit**: Decodes central directory slices lazily, verifies CRC-32, and bounds DEFLATE reads against zip bombs. | [Ch 10.2: `impl Trait`](https://doc.rust-lang.org/book/ch10-02-traits.html#returning-types-that-implement-traits) |
 | **Pure-Rust Hashing (`sha256_hex`)** | [`src/system/sha256.rs#L64-L89`](https://github.com/NewGuy012/srz/blob/master/src/system/sha256.rs#L64-L89) | **Benchtop serial stamp**: Computes FIPS 180-4 SHA-256 over `as_chunks::<64>()` with zero external crypto crates. | [Ch 4.3: Slices](https://doc.rust-lang.org/book/ch04-03-slices.html) |
 | **State-Machine Markdown & XSS Filter** | [`src/ui/markdown.rs#L9-L48`](https://github.com/NewGuy012/srz/blob/master/src/ui/markdown.rs#L9-L48) | **Dual-output checkpoint**: Renders HTML or ANSI from one parser while blocking `javascript:`/`data:` link schemes. | [Ch 8.2: Strings](https://doc.rust-lang.org/book/ch08-02-strings.html) |
@@ -1466,7 +1469,7 @@ serde_json = "1.0"
 >
 > 💡 **Why These Three Crates Simplify Everything:**
 > - **`clap`**: Replaces 60+ lines of manual `std::env::args()` loops with an annotated struct. (See `srz`'s CLI in [`src/config.rs`](https://github.com/NewGuy012/srz/blob/master/src/config.rs)).
-> - **`scraper`**: In `mini-srz`, eliminates custom regex and state machines for HTML parsing by querying the DOM with standard CSS selectors (`h1, h2, h3, p, li`). *(Note: In production `srz`, `scraper` was replaced by `dom_smoothie` Readability and zero-dependency streaming `text_util::XmlScanner` parsing — dropping `scraper` and `ego-tree` while `ui::markdown` also replaced `pulldown-cmark` and `termimad`; see Sections 12.7 and 15.13).*
+> - **`scraper`**: In `mini-srz`, eliminates custom regex and state machines for HTML parsing by querying the DOM with standard CSS selectors (`h1, h2, h3, p, li`). *(Note: In production `srz`, `scraper` was replaced by `dom_smoothie` Readability and zero-dependency streaming `system::xml::XmlScanner` parsing — dropping `scraper` and `ego-tree` while `ui::markdown` also replaced `pulldown-cmark` and `termimad`; see Sections 12.7 and 15.13).*
 > - **`anyhow`**: Replaces verbose `Box<dyn std::error::Error>` trait objects with a clean `Result<T>` and rich contextual failure messages. (See `srz`'s error handling in [`src/sources/scraper.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L1)).
 >
 > 📖 **The Rust Book Connection**: [Chapter 7.1: Packages and Crates](https://doc.rust-lang.org/book/ch07-01-packages-and-crates.html)
@@ -1575,7 +1578,7 @@ It provides memory safety without garbage collection.
 >    - `.collect::<Vec<_>>().join("\n\n")` joins paragraphs cleanly.
 >
 > 💡 **Looking Ahead to Production Systems:**
-> > While `scraper` is ideal for educational prototypes because it parses HTML with just 10 lines of declarative code, production systems like `srz` replace it with readability scoring (`dom_smoothie`) and a zero-dependency streaming pull-parser (`text_util::XmlScanner`) to avoid DOM tree heap allocations and eliminate external parser dependencies (see Section 15.13).
+> > While `scraper` is ideal for educational prototypes because it parses HTML with just 10 lines of declarative code, production systems like `srz` replace it with readability scoring (`dom_smoothie`) and a zero-dependency streaming pull-parser (`system::xml::XmlScanner`) to avoid DOM tree heap allocations and eliminate external parser dependencies (see Section 15.13).
 >
 > 📖 **The Rust Book Connection**: [Chapter 13.2: Processing a Series of Items with Iterators](https://doc.rust-lang.org/book/ch13-02-iterators.html)
 
@@ -2020,7 +2023,7 @@ Once your single-file `mini-srz` binary runs end-to-end, bridge the gap toward p
 | :--- | :--- | :--- | :--- |
 | **A. Safe Fetching & Byte Caps** | Defensive streaming & SSRF defense | Reject non-HTTP(S) schemes and private/loopback IPs (`IpAddr`) before connecting, then stream `response.chunk().await` up to `10 * 1024 * 1024` bytes instead of calling `.text().await`. | [`src/sources/scraper.rs#L210-L430`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L210-L430) |
 | **B. Live SSE Token Streaming** | `#[serde(borrow)]` & `Cow<'a, str>` | Set `"stream": true` on the request payload, iterate chunks splitting `data: ` lines, and deserialize into a borrowing struct `Delta<'a> { content: Option<Cow<'a, str>> }` to print tokens immediately as they arrive. | [`src/engine/sse.rs#L49-L72`](https://github.com/NewGuy012/srz/blob/master/src/engine/sse.rs#L49-L72) |
-| **C. Zero-DOM Extraction** | Pull parsing & Readability | Replace `scraper = "0.29"` with `dom_smoothie` or write a 40-line `XmlEvent<'a>` state scanner that yields `Text(&'a str)` slices straight into a pre-allocated `String`, then inspect `cargo tree` shrink. | [`src/system/text_util.rs#L397-L625`](https://github.com/NewGuy012/srz/blob/master/src/system/text_util.rs#L397-L625) |
+| **C. Zero-DOM Extraction** | Pull parsing & Readability | Replace `scraper = "0.29"` with `dom_smoothie` or write a 40-line `XmlEvent<'a>` state scanner that yields `Text(&'a str)` slices straight into a pre-allocated `String`, then inspect `cargo tree` shrink. | [`src/system/xml.rs#L97-L382`](https://github.com/NewGuy012/srz/blob/master/src/system/xml.rs#L97-L382) |
 
 ---
 
@@ -2041,7 +2044,7 @@ However, as software evolves from an educational prototype into a production too
 
 #### 2. The Multi-Stage Production Replacement
 
-To replace `scraper` with better extraction quality and zero-DOM conversion, `srz` restructured its HTML ingestion pipeline into five focused stages in [`src/sources/scraper.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L535-L578):
+To replace `scraper` with better extraction quality and zero-DOM conversion, `srz` restructured its HTML ingestion pipeline into five focused stages in [`src/sources/scraper.rs`](https://github.com/NewGuy012/srz/blob/master/src/sources/scraper.rs#L538-L580):
 
 ```mermaid
 flowchart TD
@@ -2059,7 +2062,7 @@ flowchart TD
    Instead of guessing CSS classes (`.article`, `.post-content`), `srz` delegates article extraction to `dom_smoothie` (`max_elements_to_parse: 50_000`, calling `.extract()`). Readability evaluates paragraph lengths, comma frequencies, and link-to-text density to extract the true content container while stripping advertisements, headers, and footers.
 3. **Zero-DOM Metadata Fallback (`extract_title_from_html`)**:
    When Readability returns no title, `srz` runs `XmlScanner::new(html).skip_boilerplate(false)` to find `<meta property="og:title">`, `<title>`, or `<h1>` without compiling CSS selectors or keeping static `LazyLock<Selector>` globals.
-4. **Zero-DOM Streaming Markdown (`html_to_markdown` via `text_util::XmlScanner`)**:
+4. **Zero-DOM Streaming Markdown (`html_to_markdown` via `system::xml::XmlScanner`)**:
    `srz` passes the extracted article HTML through `XmlScanner::new(html).skip_boilerplate(true)`, dropping `<script>`, `<style>`, `<svg>`, and `<noscript>` inline while translating headings (`#`), lists (`*`), tables, and code blocks straight into a `String`.
 5. **Fence-Aware Cleanup (`clean_text`) & Search Snippets (`src/sources/search.rs`)**:
    `clean_text` truncates at reference headings outside code fences, strips Markdown images/links/citations outside inline code, collapses blank lines, and counts words. DuckDuckGo HTML results in `search.rs` use cursor-based slice scanning (`html[cursor..].find("result__body")`) paired with `XmlScanner` instead of CSS selectors.
@@ -2089,13 +2092,13 @@ fn extract_page_text(html: &str) -> String {
 }
 ```
 
-##### Production (`srz` with `dom_smoothie` & `text_util::XmlScanner`)
+##### Production (`srz` with `dom_smoothie` & `system::xml::XmlScanner`)
 
 ```rust
 // - Mozilla Readability scores text density to drop ads & menus
-// - text_util::XmlScanner streams HTML events directly to Markdown with no extra DOM tree
+// - system::xml::XmlScanner streams HTML events directly to Markdown with no extra DOM tree
 
-pub fn normalize(&self, url: &str, raw_html: &str) -> Result<ScrapedPage> {
+pub fn normalize_html(url: &str, raw_html: &str) -> Result<ScrapedPage> {
     let is_wikipedia = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| {
@@ -2146,4 +2149,4 @@ pub fn normalize(&self, url: &str, raw_html: &str) -> Result<ScrapedPage> {
 When writing systems code in Rust:
 1. **Prototype with Rich Crates**: In early phases or educational prototypes like `mini-srz`, leverage crates like `scraper` to validate product architecture in hours rather than days.
 2. **Audit Your Dependency Tree Regularly**: Run `cargo tree` to see where crates overlap. Replacing `scraper` eliminated duplicate CSS-selection glue (`scraper`, `ego-tree`) while keeping Readability (`dom_smoothie`) for real-world extraction quality.
-3. **Favor Streaming Pull Parsers Over Full DOM Trees**: Whenever transforming structured data into another representation, an event-driven pull parser (such as `text_util::XmlScanner` in `srz`) avoids extra DOM trees and external XML parser crates while keeping latency and heap footprint minimal.
+3. **Favor Streaming Pull Parsers Over Full DOM Trees**: Whenever transforming structured data into another representation, an event-driven pull parser (such as `system::xml::XmlScanner` in `srz`) avoids extra DOM trees and external XML parser crates while keeping latency and heap footprint minimal.
