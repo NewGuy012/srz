@@ -160,7 +160,7 @@ pub(crate) fn render_html_document_with_reasoning(
             let r_rendered = markdown_to_html(r);
             format!(
                 r#"    <details class="thought-drawer" style="margin-bottom: 2rem; padding: 1rem 1.25rem; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;">
-      <summary style="cursor: pointer; font-weight: 600; color: var(--muted); user-select: none;">💭 Thought Process &amp; Model Reasoning &amp; Analytical Trace &rsaquo;</summary>
+      <summary style="cursor: pointer; font-weight: 600; color: var(--muted); user-select: none;">💭 Thought Process &amp; Model Reasoning &rsaquo;</summary>
       <div style="margin-top: 1rem; color: var(--text); font-size: 0.95rem; line-height: 1.6;">
         {r_rendered}
       </div>
@@ -282,7 +282,7 @@ pub(crate) fn target_badge(target_type: &str) -> &'static str {
         .map_or("📝 Doc", |&(_, _, badge, _)| badge)
 }
 
-fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
+fn render_index_html(views_dir: &Path, stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
     let mut cards_html = String::with_capacity(entries.len().max(1) * 640);
 
     if entries.is_empty() {
@@ -296,6 +296,35 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
         for entry in entries {
             let icon = target_icon(&entry.target_type);
             let slug = slugify_unique(&entry.title, entry.url.as_deref());
+            let has_html = views_dir.join(format!("{slug}.html")).is_file();
+            let has_md = views_dir.join(format!("{slug}.md")).is_file();
+            let title_html = if has_html {
+                format!(
+                    r#"<a class="entry-title" href="./{slug}.html">{icon} {}</a>"#,
+                    escape_html_cow(&entry.title)
+                )
+            } else {
+                format!(
+                    r#"<span class="entry-title">{icon} {}</span>"#,
+                    escape_html_cow(&entry.title)
+                )
+            };
+            let actions_html = match (has_html, has_md) {
+                (true, true) => format!(
+                    r#"<a class="action-link" href="./{slug}.html">Open Reader View &rarr;</a>
+        <a class="action-link" href="./{slug}.md">Markdown (.md)</a>"#
+                ),
+                (true, false) => format!(
+                    r#"<a class="action-link" href="./{slug}.html">Open Reader View &rarr;</a>"#
+                ),
+                (false, true) => {
+                    format!(r#"<a class="action-link" href="./{slug}.md">Markdown (.md)</a>"#)
+                }
+                (false, false) => {
+                    r#"<span class="entry-date">Run srz index to generate reader view</span>"#
+                        .to_string()
+                }
+            };
             let author_line = match entry
                 .author
                 .as_deref()
@@ -338,7 +367,7 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
                 cards_html,
                 r#"    <div class="entry-card" data-type="{target_type}" data-search="{search_data}">
       <div class="entry-header">
-        <a class="entry-title" href="./{slug}.html">{icon} {title}</a>
+        {title_html}
         <span class="entry-date">{date}</span>
       </div>
       {author_line}
@@ -352,14 +381,12 @@ fn render_index_html(stats: &LibraryStats, entries: &[HistoryEntry]) -> String {
         {tags_html}
       </div>
       <div class="actions">
-        <a class="action-link" href="./{slug}.html">Open Reader View &rarr;</a>
-        <a class="action-link" href="./{slug}.md">Markdown (.md)</a>
+        {actions_html}
       </div>
     </div>
 "#,
                 target_type = escape_html_cow(&entry.target_type),
                 search_data = escape_html_cow(&search_data),
-                title = escape_html_cow(&entry.title),
                 date = escape_html_cow(&entry.created_at),
                 style = escape_html_cow(&entry.style),
                 model = escape_html_cow(&entry.model),
@@ -488,7 +515,7 @@ pub(crate) fn ensure_index_file(
     entries: &[HistoryEntry],
 ) -> std::io::Result<PathBuf> {
     fs_util::create_private_dir_all(views_dir)?;
-    let html = render_index_html(stats, entries);
+    let html = render_index_html(views_dir, stats, entries);
     let index_path = views_dir.join("index.html");
     fs_util::write_private_file(&index_path, html)?;
     Ok(index_path)
@@ -626,14 +653,34 @@ mod tests {
             ),
         ];
 
-        let html = render_index_html(&stats, &entries);
-        assert!(html.contains("Dune") && html.contains("by Frank Herbert"));
-        assert!(!html.contains("by    "));
-        assert!(html.contains("data-filter=\"book\""));
-        let web_slug = slugify_unique("Rust 2026", Some("https://rust-lang.org"));
-        assert!(html.contains(&format!("href=\"./{web_slug}.html\"")));
-
         let tmp = crate::fs_util::tempdir().unwrap();
+        let dune_slug = slugify_unique("Dune", None);
+        let web_slug = slugify_unique("Rust 2026", Some("https://rust-lang.org"));
+
+        // Missing view files must not emit dead links.
+        let missing_html = render_index_html(tmp.path(), &stats, &entries);
+        assert!(missing_html.contains("Dune") && missing_html.contains("by Frank Herbert"));
+        assert!(!missing_html.contains("by    "));
+        assert!(missing_html.contains("data-filter=\"book\""));
+        assert!(!missing_html.contains(&format!("href=\"./{dune_slug}.html\"")));
+        assert!(!missing_html.contains(&format!("href=\"./{web_slug}.html\"")));
+        assert!(missing_html.contains("Run srz index to generate reader view"));
+
+        // Only emit links for files actually present on disk.
+        ensure_view_files_unique(
+            tmp.path(),
+            "Rust 2026",
+            "Body",
+            Some("https://rust-lang.org"),
+            None,
+            false,
+        )
+        .unwrap();
+        let html = render_index_html(tmp.path(), &stats, &entries);
+        assert!(html.contains(&format!("href=\"./{web_slug}.html\"")));
+        assert!(html.contains(&format!("href=\"./{web_slug}.md\"")));
+        assert!(!html.contains(&format!("href=\"./{dune_slug}.html\"")));
+
         let index_file = ensure_index_file(tmp.path(), &stats, &entries).unwrap();
         assert_eq!(std::fs::read_to_string(&index_file).unwrap(), html);
     }

@@ -70,6 +70,7 @@ struct AppState {
     target_filter: TargetFilter,
     is_filtering: bool,
     focus: FocusPane,
+    pending_delete: Option<i64>,
     status_message: Option<(String, Instant)>,
     views_dir: PathBuf,
     preview_cache: Option<PreviewCache>,
@@ -108,6 +109,7 @@ impl AppState {
             target_filter: TargetFilter::ALL,
             is_filtering: false,
             focus: FocusPane::List,
+            pending_delete: None,
             status_message: None,
             views_dir,
             preview_cache: None,
@@ -261,6 +263,30 @@ fn handle_key_event(
         return KeyOutcome::Continue;
     }
 
+    if let Some(target_id) = state.pending_delete.take() {
+        if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('d')) {
+            let title = state
+                .items
+                .iter()
+                .find(|it| it.id == target_id)
+                .map(|it| it.title.clone())
+                .unwrap_or_else(|| format!("#{target_id}"));
+            if delete_item(target_id) {
+                if let Some(pos) = state.items.iter().position(|it| it.id == target_id) {
+                    state.items.remove(pos);
+                }
+                state.preview_cache = None;
+                state.apply_filter();
+                state.set_status(format!("✓ Deleted '{title}'"));
+            } else {
+                state.set_status("⚠ Failed to delete item from database");
+            }
+        } else {
+            state.set_status("Delete cancelled");
+        }
+        return KeyOutcome::Continue;
+    }
+
     if state.is_filtering {
         match key.code {
             KeyCode::Esc | KeyCode::Enter => state.is_filtering = false,
@@ -363,19 +389,14 @@ fn handle_key_event(
             }
         }
         KeyCode::Char('d') => {
-            if let Some(item) = state.selected_item() {
-                let id = item.id;
-                let title = item.title.clone();
-                if delete_item(id) {
-                    if let Some(pos) = state.items.iter().position(|it| it.id == id) {
-                        state.items.remove(pos);
-                    }
-                    state.preview_cache = None;
-                    state.apply_filter();
-                    state.set_status(format!("✓ Deleted '{title}'"));
-                } else {
-                    state.set_status("⚠ Failed to delete item from database");
-                }
+            if let Some((id, title)) = state
+                .selected_item()
+                .map(|item| (item.id, item.title.clone()))
+            {
+                state.pending_delete = Some(id);
+                state.set_status(format!(
+                    "Delete '{title}'? Press [y]/[d] to confirm, any other key to cancel"
+                ));
             }
         }
         _ => {}
@@ -387,13 +408,6 @@ fn handle_key_event(
 fn run_loop(out: &mut Stdout, state: &mut AppState, db: &Database) -> Result<TuiAction> {
     let mut needs_redraw = true;
     loop {
-        if let Some((_, created)) = &state.status_message
-            && created.elapsed() > Duration::from_secs(3)
-        {
-            state.status_message = None;
-            needs_redraw = true;
-        }
-
         if needs_redraw {
             let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
             let frame = render_frame(cols as usize, rows as usize, state);
@@ -402,8 +416,28 @@ fn run_loop(out: &mut Stdout, state: &mut AppState, db: &Database) -> Result<Tui
             needs_redraw = false;
         }
 
-        if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
+        // Keep confirmation prompts visible indefinitely and block with zero CPU when idle.
+        let maybe_event = match (&state.status_message, state.pending_delete) {
+            (Some((_, created)), None) => {
+                let remaining = Duration::from_secs(3).saturating_sub(created.elapsed());
+                if remaining.is_zero() {
+                    state.status_message = None;
+                    needs_redraw = true;
+                    continue;
+                }
+                if event::poll(remaining)? {
+                    Some(event::read()?)
+                } else {
+                    state.status_message = None;
+                    needs_redraw = true;
+                    None
+                }
+            }
+            _ => Some(event::read()?),
+        };
+
+        if let Some(ev) = maybe_event {
+            match ev {
                 Event::Resize(_, _) => needs_redraw = true,
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     needs_redraw = true;
@@ -750,7 +784,12 @@ fn render_frame(cols: usize, rows: usize, state: &mut AppState) -> String {
     };
 
     let footer_raw = if let Some((msg, _)) = &state.status_message {
-        format!("\x1b[1;30;42m {msg} \x1b[0m")
+        let bg = if state.pending_delete.is_some() {
+            "43"
+        } else {
+            "42"
+        };
+        format!("\x1b[1;30;{bg}m {msg} \x1b[0m")
     } else {
         "\x1b[36m [↑/↓/j/k]\x1b[0m Nav \x1b[36m[/]\x1b[0m Search \x1b[36m[f]\x1b[0m Type \x1b[36m[Tab]\x1b[0m Focus \x1b[36m[a]\x1b[0m Ask \x1b[36m[Enter/b]\x1b[0m Open \x1b[36m[y]\x1b[0m Copy \x1b[36m[d]\x1b[0m Del \x1b[36m[q]\x1b[0m Quit ".to_string()
     };
@@ -922,5 +961,51 @@ mod tests {
         );
         assert!(state.preview_cache.as_ref().is_some_and(|c| c.item_id == 1));
         assert!(render_frame(20, 10, &mut state).contains("Terminal too small"));
+    }
+
+    #[test]
+    fn test_tui_two_step_delete_confirmation() {
+        let mut state = AppState::new(
+            vec![
+                make_item(1, "book", "Dune", "Arrakis"),
+                make_item(2, "web", "Rust", "Ownership"),
+            ],
+            PathBuf::from("/tmp"),
+        );
+        let deleted = std::cell::RefCell::new(Vec::new());
+        let mut del = |id| {
+            deleted.borrow_mut().push(id);
+            true
+        };
+
+        // First `d` only arms confirmation; Esc cancels without exiting or deleting.
+        assert!(matches!(
+            handle_key_event(KeyEvent::from(KeyCode::Char('d')), &mut state, &mut del),
+            KeyOutcome::Continue
+        ));
+        assert_eq!(state.pending_delete, Some(1));
+        assert!(deleted.borrow().is_empty());
+        assert!(matches!(
+            handle_key_event(KeyEvent::from(KeyCode::Esc), &mut state, &mut del),
+            KeyOutcome::Continue
+        ));
+        assert_eq!(state.pending_delete, None);
+        assert!(deleted.borrow().is_empty());
+        assert_eq!(state.items.len(), 2);
+
+        // `d` then `y` deletes the armed item.
+        handle_key_event(KeyEvent::from(KeyCode::Char('d')), &mut state, &mut del);
+        handle_key_event(KeyEvent::from(KeyCode::Char('y')), &mut state, &mut del);
+        assert_eq!(*deleted.borrow(), vec![1]);
+        assert_eq!(
+            state.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        // `d` then `d` also confirms deletion.
+        handle_key_event(KeyEvent::from(KeyCode::Char('d')), &mut state, &mut del);
+        handle_key_event(KeyEvent::from(KeyCode::Char('d')), &mut state, &mut del);
+        assert_eq!(*deleted.borrow(), vec![1, 2]);
+        assert!(state.items.is_empty());
     }
 }

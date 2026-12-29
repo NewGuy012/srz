@@ -249,6 +249,22 @@ pub(super) fn update_index_dashboard(db: &Database, cache: &Cache) -> Result<Pat
 }
 
 pub(super) fn handle_index(db: &Database, cache: &Cache, open_browser: bool) -> Result<()> {
+    let views_dir = cache.views_dir();
+    for item in db.get_all_library_items()? {
+        if let Err(err) = render::ensure_view_files_unique(
+            &views_dir,
+            &item.title,
+            &item.summary,
+            item.url.as_deref(),
+            item.reasoning.as_deref(),
+            false,
+        ) {
+            Ui::warn(&format!(
+                "Skipped view for '{}': {err}",
+                sanitize_title(&item.title)
+            ));
+        }
+    }
     let index_path = update_index_dashboard(db, cache)?;
     Ui::success(&format!(
         "Library dashboard generated: {}",
