@@ -1,13 +1,12 @@
 use crate::cache::Cache;
 use crate::chunker::{count_tokens, fits_within};
-use crate::commands::{print_execution_error, print_json, read_line_bounded};
+use crate::commands::{LazyScraper, join2, print_execution_error, print_json, read_line_bounded};
 use crate::config::{AskSource, Cli, PagingMode};
 use crate::db::Database;
 use crate::engine::compressor::{select_multi_source_context_bm25, select_relevant_context_bm25};
 use crate::engine::llm::{LlmClient, RequestMessage, StreamMode};
 use crate::engine::prompts::{build_ask_system_prompt, format_untrusted_section};
 use crate::render::{format_tags, target_icon};
-use crate::scraper::WebScraper;
 use crate::system::text_util::is_http_url;
 use crate::ui::{
     Ui, display_summary_full, render_markdown, sanitize_terminal_text, sanitize_title,
@@ -67,7 +66,7 @@ fn lookup_cached_page_offline(
 
 async fn resolve_library_item(
     item: crate::db::LibraryItem,
-    scraper: &WebScraper,
+    scraper: &mut LazyScraper,
     cache: &Cache,
 ) -> (String, AskCorpus, String, Option<String>) {
     let (title, content) = resolve_cached_page_or_fetch(
@@ -88,7 +87,7 @@ async fn resolve_library_item(
 }
 
 async fn resolve_cached_page_or_fetch(
-    scraper: &WebScraper,
+    scraper: &mut LazyScraper,
     cache: &Cache,
     target_type: &str,
     url: Option<&str>,
@@ -108,7 +107,8 @@ async fn resolve_cached_page_or_fetch(
             }
         } else if target_type != "news"
             && is_http_url(u)
-            && let Ok(page) = fetch_url_content(u, scraper, cache, false).await
+            && let Ok(scraper_ref) = scraper.get()
+            && let Ok(page) = fetch_url_content(u, scraper_ref, cache, false).await
         {
             return (page.title.unwrap_or(fallback_title), page.content);
         }
@@ -189,14 +189,15 @@ fn load_multi_library_corpus(
 
 async fn resolve_document_context(
     source: &AskSource,
-    scraper: &WebScraper,
+    scraper: &mut LazyScraper,
     cache: &Cache,
     args: &Cli,
     db_opt: Option<&Database>,
 ) -> Result<(String, AskCorpus, String, Option<String>)> {
     match source {
         AskSource::Web(url) => {
-            let page = fetch_url_content(url, scraper, cache, false).await?;
+            let scraper_ref = scraper.get()?;
+            let page = fetch_url_content(url, scraper_ref, cache, false).await?;
             let title = page.title.unwrap_or_else(|| url.clone());
             let target_type = target_type_for_url(url).to_string();
             Ok((
@@ -216,10 +217,11 @@ async fn resolve_document_context(
             ))
         }
         AskSource::Book { title, author } => {
-            let mut prep = prepare_book_query(title, author.as_deref(), scraper, cache).await;
+            let scraper_ref = scraper.get()?;
+            let mut prep = prepare_book_query(title, author.as_deref(), scraper_ref, cache).await;
             let resolved_title = prep.resolved_title.clone();
             let (url, page_title, content, _) =
-                resolve_book_reference_context(&mut prep, scraper, cache, args)
+                resolve_book_reference_context(&mut prep, scraper_ref, cache, args)
                     .await
                     .with_context(|| {
                         format!("Could not resolve online reference for book: '{title}'")
@@ -439,8 +441,8 @@ pub(super) async fn handle_ask(
     source: &AskSource,
     question: Option<&str>,
     interactive: bool,
-    scraper: &WebScraper,
-    llm: &LlmClient,
+    scraper: &mut LazyScraper,
+    llm: LlmClient,
     cache: &Cache,
     args: &Cli,
 ) -> Result<()> {
@@ -459,66 +461,75 @@ pub(super) async fn handle_ask(
         AskSource::Resume(id) => Some(*id),
         _ => None,
     };
-    let mut history: Vec<(String, String)> = Vec::new();
 
-    let (title, corpus, target_type, target_url) = if let AskSource::Resume(res_id) = *source {
-        let db_ref = db.as_ref().context("Database unavailable")?;
-        let (session, msgs) = db_ref
-            .get_chat_session(res_id)?
-            .context(format!("Chat session #{res_id} not found"))?;
+    let load_fut = async {
+        let mut history: Vec<(String, String)> = Vec::new();
+        let (title, corpus, target_type, target_url) = if let AskSource::Resume(res_id) = *source {
+            let db_ref = db.as_ref().context("Database unavailable")?;
+            let (session, msgs) = db_ref
+                .get_chat_session(res_id)?
+                .context(format!("Chat session #{res_id} not found"))?;
 
-        let mut user_msg: Option<String> = None;
-        for msg in msgs {
-            if msg.role == "user" {
-                user_msg = Some(msg.content);
-            } else if msg.role == "assistant"
-                && let Some(q) = user_msg.take()
-            {
-                history.push((q, msg.content));
+            let mut user_msg: Option<String> = None;
+            for msg in msgs {
+                if msg.role == "user" {
+                    user_msg = Some(msg.content);
+                } else if msg.role == "assistant"
+                    && let Some(q) = user_msg.take()
+                {
+                    history.push((q, msg.content));
+                }
             }
-        }
 
-        if session.target_type == "library"
-            && let Some(ids) = session
-                .target_url
-                .as_deref()
-                .and_then(parse_library_ids_url)
-        {
-            let sources = load_multi_library_corpus(db_ref, cache, &ids)?;
-            let resumed_corpus = if sources.is_empty() {
-                Ui::warn("Original library entries no longer exist; resuming from session title.");
-                AskCorpus::Single(session.title.clone())
+            if session.target_type == "library"
+                && let Some(ids) = session
+                    .target_url
+                    .as_deref()
+                    .and_then(parse_library_ids_url)
+            {
+                let sources = load_multi_library_corpus(db_ref, cache, &ids)?;
+                let resumed_corpus = if sources.is_empty() {
+                    Ui::warn(
+                        "Original library entries no longer exist; resuming from session title.",
+                    );
+                    AskCorpus::Single(session.title.clone())
+                } else {
+                    AskCorpus::Multi(sources)
+                };
+                (
+                    session.title,
+                    resumed_corpus,
+                    session.target_type,
+                    session.target_url,
+                )
             } else {
-                AskCorpus::Multi(sources)
-            };
-            (
-                session.title,
-                resumed_corpus,
-                session.target_type,
-                session.target_url,
-            )
-        } else {
-            let stored_summary = find_session_fallback_summary(db_ref, &session);
-            let (resolved_title, resolved_content) = resolve_cached_page_or_fetch(
-                scraper,
-                cache,
-                &session.target_type,
-                session.target_url.as_deref(),
-                session.title.clone(),
-                stored_summary,
-            )
-            .await;
+                let stored_summary = find_session_fallback_summary(db_ref, &session);
+                let (resolved_title, resolved_content) = resolve_cached_page_or_fetch(
+                    scraper,
+                    cache,
+                    &session.target_type,
+                    session.target_url.as_deref(),
+                    session.title.clone(),
+                    stored_summary,
+                )
+                .await;
 
-            (
-                resolved_title,
-                AskCorpus::Single(resolved_content),
-                session.target_type,
-                session.target_url,
-            )
-        }
-    } else {
-        resolve_document_context(source, scraper, cache, args, db.as_ref()).await?
+                (
+                    resolved_title,
+                    AskCorpus::Single(resolved_content),
+                    session.target_type,
+                    session.target_url,
+                )
+            }
+        } else {
+            resolve_document_context(source, scraper, cache, args, db.as_ref()).await?
+        };
+        Ok::<_, anyhow::Error>((title, corpus, target_type, target_url, history))
     };
+
+    let (llm, loaded) = join2(llm.init_with_capabilities(), load_fut).await;
+    let llm = &llm;
+    let (title, corpus, target_type, target_url, mut history) = loaded?;
 
     let safe_title = sanitize_title(&title);
     let budget = llm.budget();
@@ -670,7 +681,7 @@ pub(super) async fn handle_ask(
 
 fn build_chat_messages<'a>(
     system_prompt: &'a str,
-    initial_context: &'a str,
+    initial_context: Option<&'a str>,
     turn_context: &'a str,
     history_slice: &'a [(String, String)],
     question: &'a str,
@@ -684,10 +695,16 @@ fn build_chat_messages<'a>(
     });
 
     if let Some((first_q, first_ans)) = history_slice.first() {
-        *first_prompt_buf = format!("{initial_context}\n\nQuestion: {first_q}");
+        let first_content = match initial_context {
+            Some(ctx) => {
+                *first_prompt_buf = format!("{ctx}\n\nQuestion: {first_q}");
+                first_prompt_buf.as_str()
+            }
+            None => first_q.as_str(),
+        };
         messages.push(RequestMessage {
             role: "user",
-            content: first_prompt_buf.as_str(),
+            content: first_content,
         });
         messages.push(RequestMessage {
             role: "assistant",
@@ -705,7 +722,7 @@ fn build_chat_messages<'a>(
             });
         }
 
-        let current_content = if turn_context == initial_context {
+        let current_content = if initial_context == Some(turn_context) {
             question
         } else {
             *last_prompt_buf = format!("{turn_context}\n\nQuestion: {question}");
@@ -786,9 +803,41 @@ async fn ask_turn(
     if history.len().saturating_sub(start_idx) > MAX_ASK_HISTORY_TURNS {
         start_idx = history.len() - MAX_ASK_HISTORY_TURNS;
     }
-    if start_idx > 0 {
+    let trimmed_history = start_idx > 0;
+    let effective_turn_ctx: Cow<'_, str> = if trimmed_history {
         llm.warn_context_if_needed(Some(turn_tokens.iter().copied().sum()));
-    }
+        let refreshed = if ctx.corpus_fits_fully {
+            Cow::Borrowed(turn_context)
+        } else {
+            Cow::Owned(format_grounded_context(
+                ctx.title,
+                ctx.corpus,
+                Some(question),
+                ctx.doc_budget,
+            ))
+        };
+        // Evicted Turn 1 no longer anchors initial_context, so re-budget remaining history against refreshed context.
+        let trimmed_hist_budget = effective_history_budget(
+            budget.single_pass_threshold,
+            budget.ask_hist_budget,
+            "",
+            &refreshed,
+            question,
+        );
+        let mut h_sum = 0;
+        let mut clamped_start = history.len();
+        for (i, &tokens) in turn_tokens.iter().enumerate().rev() {
+            if i == 0 || h_sum + tokens > trimmed_hist_budget {
+                break;
+            }
+            h_sum += tokens;
+            clamped_start = i;
+        }
+        start_idx = start_idx.max(clamped_start);
+        refreshed
+    } else {
+        Cow::Borrowed(turn_context)
+    };
     let history_slice = &history[start_idx..];
 
     let system_prompt = build_ask_system_prompt(
@@ -799,8 +848,8 @@ async fn ask_turn(
     let mut last_buf = String::new();
     let messages = build_chat_messages(
         system_prompt.as_ref(),
-        initial_context,
-        turn_context,
+        (!trimmed_history).then_some(initial_context),
+        &effective_turn_ctx,
         history_slice,
         question,
         &mut first_buf,
@@ -996,8 +1045,15 @@ mod tests {
     #[test]
     fn test_build_chat_messages_preserves_kv_prefix_and_turn_context() {
         let (mut first, mut last) = (String::new(), String::new());
-        let single =
-            build_chat_messages(ASK_SYSTEM, "Ctx1", "Ctx1", &[], "Q1", &mut first, &mut last);
+        let single = build_chat_messages(
+            ASK_SYSTEM,
+            Some("Ctx1"),
+            "Ctx1",
+            &[],
+            "Q1",
+            &mut first,
+            &mut last,
+        );
         assert_eq!(
             single.iter().map(|m| m.role).collect::<Vec<_>>(),
             ["system", "user"]
@@ -1008,13 +1064,25 @@ mod tests {
         let history = vec![("Q1".into(), "A1".into())];
         assert_eq!(
             build_chat_messages(
-                ASK_SYSTEM, "Ctx1", "Ctx1", &history, "Q2", &mut first, &mut last
+                ASK_SYSTEM,
+                Some("Ctx1"),
+                "Ctx1",
+                &history,
+                "Q2",
+                &mut first,
+                &mut last
             )[3]
             .content,
             "Q2"
         );
         let diff_ctx = build_chat_messages(
-            ASK_SYSTEM, "Ctx1", "Ctx2", &history, "Q2", &mut first, &mut last,
+            ASK_SYSTEM,
+            Some("Ctx1"),
+            "Ctx2",
+            &history,
+            "Q2",
+            &mut first,
+            &mut last,
         );
         assert!(diff_ctx[1].content.starts_with("Ctx1"));
         assert!(
@@ -1024,9 +1092,22 @@ mod tests {
 
         // Multi-turn KV prefix reuse check (Turn 1 vs Turn 2).
         let turn2 = build_chat_messages(
-            ASK_SYSTEM, "Turn1Ctx", "Turn2Ctx", &history, "Q2", &mut first, &mut last,
+            ASK_SYSTEM,
+            Some("Turn1Ctx"),
+            "Turn2Ctx",
+            &history,
+            "Q2",
+            &mut first,
+            &mut last,
         );
         assert_eq!(turn2[1].content, "Turn1Ctx\n\nQuestion: Q1");
+
+        // Trimmed history drops evicted Turn 1 context from history[0] and attaches fresh context to current question.
+        let trimmed = build_chat_messages(
+            ASK_SYSTEM, None, "FreshCtx", &history, "Q3", &mut first, &mut last,
+        );
+        assert_eq!(trimmed[1].content, "Q1");
+        assert_eq!(trimmed[3].content, "FreshCtx\n\nQuestion: Q3");
 
         // Multi-turn follow-up on oversized doc must never overflow `single_pass_threshold`.
         let budget = crate::engine::budget::DynamicBudget::new(4096, None);
@@ -1074,7 +1155,7 @@ mod tests {
         }
         let msgs = build_chat_messages(
             ASK_SYSTEM,
-            &ctx1,
+            (start_idx == 0).then_some(ctx1.as_str()),
             &ctx2,
             &big_hist[start_idx..],
             q2,
@@ -1094,7 +1175,7 @@ mod tests {
         crate::commands::block_on(async {
             let tmp = crate::fs_util::tempdir().unwrap();
             let cache = Cache::with_dir(tmp.path().join("cache"), true);
-            let scraper = WebScraper::new().unwrap();
+            let mut scraper = LazyScraper::default();
             let file_path = tmp.path().join("notes.txt");
             std::fs::write(&file_path, "Disk file content.").unwrap();
 
@@ -1114,7 +1195,7 @@ mod tests {
             let path_str = file_path.display().to_string();
             assert_eq!(
                 resolve_cached_page_or_fetch(
-                    &scraper,
+                    &mut scraper,
                     &cache,
                     "file",
                     Some(&path_str),
@@ -1127,7 +1208,7 @@ mod tests {
 
             let args = <Cli as clap::Parser>::parse_from(["srz", "stats"]);
             let doc_src = AskSource::Document(file_path);
-            let res = resolve_document_context(&doc_src, &scraper, &cache, &args, None)
+            let res = resolve_document_context(&doc_src, &mut scraper, &cache, &args, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1143,7 +1224,7 @@ mod tests {
             );
             let miss = AskSource::Document(tmp.path().join("missing.txt"));
             assert!(
-                resolve_document_context(&miss, &scraper, &cache, &args, None)
+                resolve_document_context(&miss, &mut scraper, &cache, &args, None)
                     .await
                     .is_err()
             );
@@ -1172,7 +1253,7 @@ mod tests {
                 },
                 AskSource::Latest,
             ] {
-                let res = resolve_document_context(&src, &scraper, &cache, &args, Some(&db))
+                let res = resolve_document_context(&src, &mut scraper, &cache, &args, Some(&db))
                     .await
                     .unwrap();
                 assert_eq!(
@@ -1237,7 +1318,7 @@ mod tests {
                     tags: vec!["rust".into()],
                     max_sources: 5,
                 },
-                &scraper,
+                &mut scraper,
                 &cache,
                 &args,
                 Some(&db),

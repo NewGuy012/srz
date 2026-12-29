@@ -3,9 +3,9 @@
 pub mod commands;
 pub mod config;
 pub mod engine;
-pub mod sources;
-pub mod storage;
-pub mod system;
+pub(crate) mod sources;
+pub(crate) mod storage;
+pub(crate) mod system;
 pub mod ui;
 
 pub(crate) use engine::chunker;

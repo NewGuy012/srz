@@ -265,13 +265,14 @@ pub(super) async fn load_file_with_cache(
     Ok((doc, file_key, canonical_str))
 }
 
-pub(super) async fn handle_file(
+pub(super) async fn summarize_loaded_file(
     path: &Path,
+    doc: ScrapedPage,
+    file_key: Option<String>,
+    canonical_str: String,
     llm: &LlmClient,
-    cache: &Cache,
     args: &Cli,
 ) -> Result<SummaryOutcome> {
-    let (doc, file_key, canonical_str) = load_file_with_cache(path, cache).await?;
     let title = doc.title.unwrap_or_else(|| path.display().to_string());
 
     Ui::info(&format!(
@@ -303,13 +304,13 @@ pub(super) async fn handle_file(
     ))
 }
 
-pub(super) async fn handle_stdin(llm: &LlmClient, args: &Cli) -> Result<SummaryOutcome> {
+pub(super) async fn read_stdin_content() -> Result<(String, usize, String)> {
     if io::stdin().is_terminal() {
         anyhow::bail!(
             "Standard input is a terminal; pipe text into `srz stdin` (e.g. `cat file.txt | srz stdin`)."
         );
     }
-    let (content, word_count, title) = tokio::task::spawn_blocking(move || -> Result<_> {
+    tokio::task::spawn_blocking(move || -> Result<_> {
         let mut bytes = Vec::new();
         io::stdin()
             .take((MAX_STDIN_BYTES + 1) as u64)
@@ -335,8 +336,16 @@ pub(super) async fn handle_stdin(llm: &LlmClient, args: &Cli) -> Result<SummaryO
         ))
     })
     .await
-    .context("Stdin reader task failed")??;
+    .context("Stdin reader task failed")?
+}
 
+pub(super) async fn summarize_stdin(
+    content: String,
+    word_count: usize,
+    title: String,
+    llm: &LlmClient,
+    args: &Cli,
+) -> Result<SummaryOutcome> {
     Ui::info(&format!("Read {word_count} words from standard input"));
 
     let mode = args.stream_mode(&title);
@@ -436,17 +445,14 @@ impl ResolvedNewsTarget {
     }
 }
 
-pub(super) async fn handle_news(
+pub(super) async fn fetch_news_sources(
     resolved: &ResolvedNewsTarget,
     timeframe: NewsTimeframe,
     limit: usize,
     scraper: &WebScraper,
-    llm: &LlmClient,
     cache: &Cache,
-    args: &Cli,
-) -> Result<SummaryOutcome> {
+) -> Result<Vec<crate::sources::news::NewsDigestSource>> {
     let topic = resolved.display_topic.as_str();
-    let title_display = format!("News: {topic}");
     let news_client = GoogleNewsClient::from_scraper(scraper);
 
     match &resolved.sources {
@@ -498,6 +504,18 @@ pub(super) async fn handle_news(
             sources.len()
         ),
     );
+    Ok(sources)
+}
+
+pub(super) async fn summarize_fetched_news(
+    resolved: &ResolvedNewsTarget,
+    timeframe: NewsTimeframe,
+    sources: Vec<crate::sources::news::NewsDigestSource>,
+    llm: &LlmClient,
+    args: &Cli,
+) -> Result<SummaryOutcome> {
+    let topic = resolved.display_topic.as_str();
+    let title_display = format!("News: {topic}");
 
     let budget = llm.budget();
     let per_article_words =

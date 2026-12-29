@@ -1,14 +1,19 @@
 use clap::{CommandFactory, FromArgMatches, Parser};
 use srz::config::{
-    AskSource, CacheCommand, Cli, Commands, Config, NewsTarget, NewsTimeframe, PagingMode,
+    AskSource, CacheCommand, Cli, Config, ExportFormat, NewsTarget, NewsTimeframe, PagingMode,
     ResolvedAction, SummaryStyle,
 };
 use srz::engine::llm::StreamMode;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn check_action(argv: &[&str], expected: ResolvedAction<'_>) {
-    assert_eq!(Cli::parse_from(argv).resolve_action().unwrap(), expected);
+    assert_eq!(
+        Cli::parse_from(argv)
+            .resolve_action(&Config::default())
+            .unwrap(),
+        expected
+    );
 }
 
 #[test]
@@ -69,22 +74,35 @@ fn test_cli_action_resolution_and_validation() {
     );
     assert!(matches!(
         Cli::parse_from(["srz", "show", "42"])
-            .resolve_action()
+            .resolve_action(&Config::default())
             .unwrap(),
-        ResolvedAction::Subcommand(Commands::Show { id: 42 })
+        ResolvedAction::Show { id: 42 }
     ));
     assert!(matches!(
         Cli::parse_from(["srz", "find", "--tag", "rust"])
-            .resolve_action()
+            .resolve_action(&Config::default())
             .unwrap(),
-        ResolvedAction::Subcommand(Commands::Find { .. })
+        ResolvedAction::Find { .. }
     ));
+    assert_eq!(
+        Cli::parse_from(["srz", "export", "--format", "csv", "--output", "out.csv"])
+            .resolve_action(&Config::default())
+            .unwrap(),
+        ResolvedAction::Export {
+            format: ExportFormat::Csv,
+            output: Path::new("out.csv"),
+        }
+    );
     assert!(
         Cli::parse_from(["srz", "show", "0"])
-            .resolve_action()
+            .resolve_action(&Config::default())
             .is_err()
     );
-    assert!(Cli::parse_from(["srz", "find"]).resolve_action().is_err());
+    assert!(
+        Cli::parse_from(["srz", "find"])
+            .resolve_action(&Config::default())
+            .is_err()
+    );
 
     for (cmd, source, q, interactive) in [
         (
@@ -155,11 +173,9 @@ fn test_cli_action_resolution_and_validation() {
 
     assert!(matches!(
         Cli::parse_from(["srz", "cache", "clean", "--reset-db"])
-            .resolve_action()
+            .resolve_action(&Config::default())
             .unwrap(),
-        ResolvedAction::Subcommand(Commands::Cache {
-            action: CacheCommand::Clean { reset_db: true }
-        })
+        ResolvedAction::Cache(CacheCommand::Clean { reset_db: true })
     ));
 
     for bad in [
@@ -181,7 +197,7 @@ fn test_cli_action_resolution_and_validation() {
     ] {
         assert!(
             Cli::parse_from(bad_resolve.split_whitespace())
-                .resolve_action()
+                .resolve_action(&Config::default())
                 .is_err(),
             "{bad_resolve}"
         );

@@ -306,9 +306,6 @@ pub struct Cli {
     #[arg(skip)]
     resolved_style: Option<ResolvedStyle>,
 
-    #[arg(skip)]
-    configured_feeds: HashMap<String, FeedBundleConfig>,
-
     /// Maximum tokens to generate (defaults to the active `--style` preset)
     #[arg(long, global = true)]
     pub max_tokens: Option<u32>,
@@ -676,7 +673,37 @@ pub enum ResolvedAction<'a> {
         show_chat: Option<i64>,
         delete_chat: Option<i64>,
     },
-    Subcommand(&'a Commands),
+    Cache(&'a CacheCommand),
+    Config(ConfigSubcommand),
+    History {
+        limit: usize,
+        tags: Vec<String>,
+    },
+    Show {
+        id: i64,
+    },
+    Stats,
+    Find {
+        query: Option<&'a str>,
+        tags: Vec<String>,
+    },
+    Models,
+    Doctor,
+    Recommend,
+    Index,
+    Browse,
+    Export {
+        format: ExportFormat,
+        output: &'a Path,
+    },
+    Completions {
+        shell: Shell,
+    },
+    Upgrade {
+        check: bool,
+        force: bool,
+        version: Option<&'a str>,
+    },
 }
 
 fn validate_http_url<'a>(label: &str, url: &'a str) -> Result<&'a str> {
@@ -773,13 +800,10 @@ impl Cli {
         }
     }
 
-    pub fn resolve_action(&self) -> Result<ResolvedAction<'_>> {
+    fn validate_global_options(&self) -> Result<()> {
         validate_non_empty("--base-url", &self.base_url)?;
         if let Some(ref model) = self.model {
             validate_non_empty("--model", model)?;
-        }
-        if self.resolved_style.is_none() {
-            ResolvedStyle::resolve(&self.style, &HashMap::new())?;
         }
         if let Some(lang) = self.lang.as_deref() {
             validate_inline_option("--lang", lang, MAX_LANG_CHARS)?;
@@ -792,6 +816,14 @@ impl Cli {
         }
         if self.context_window == Some(0) {
             anyhow::bail!("--context-window must be greater than 0");
+        }
+        Ok(())
+    }
+
+    pub fn resolve_action(&self, config: &Config) -> Result<ResolvedAction<'_>> {
+        if self.resolved_style.is_none() {
+            self.validate_global_options()?;
+            ResolvedStyle::resolve(&self.style, &config.styles)?;
         }
         match &self.command {
             Commands::Web { url, tags } => Ok(ResolvedAction::Web {
@@ -814,28 +846,57 @@ impl Cli {
             Commands::Stdin { tags } => Ok(ResolvedAction::Stdin {
                 tags: crate::db::normalize_tags(tags)?,
             }),
+            Commands::Cache { action } => Ok(ResolvedAction::Cache(action)),
+            Commands::Config { action } => Ok(ResolvedAction::Config(*action)),
             Commands::History { limit, tags } => {
                 if *limit == 0 {
                     anyhow::bail!("--limit must be greater than 0");
                 }
-                crate::db::normalize_tags(tags)?;
-                Ok(ResolvedAction::Subcommand(&self.command))
+                Ok(ResolvedAction::History {
+                    limit: *limit,
+                    tags: crate::db::normalize_tags(tags)?,
+                })
             }
             Commands::Show { id } => {
                 if *id <= 0 {
                     anyhow::bail!("Summary ID must be greater than 0");
                 }
-                Ok(ResolvedAction::Subcommand(&self.command))
+                Ok(ResolvedAction::Show { id: *id })
             }
+            Commands::Stats => Ok(ResolvedAction::Stats),
             Commands::Find { query, tags } => {
                 let norm_tags = crate::db::normalize_tags(tags)?;
-                if let Some(q) = query.as_deref() {
-                    validate_non_empty("Search query", q)?;
-                } else if norm_tags.is_empty() {
-                    anyhow::bail!("Provide a search query or at least one `--tag`");
-                }
-                Ok(ResolvedAction::Subcommand(&self.command))
+                let clean_query = match query.as_deref() {
+                    Some(q) => Some(validate_non_empty("Search query", q)?),
+                    None if norm_tags.is_empty() => {
+                        anyhow::bail!("Provide a search query or at least one `--tag`");
+                    }
+                    None => None,
+                };
+                Ok(ResolvedAction::Find {
+                    query: clean_query,
+                    tags: norm_tags,
+                })
             }
+            Commands::Models => Ok(ResolvedAction::Models),
+            Commands::Doctor => Ok(ResolvedAction::Doctor),
+            Commands::Recommend => Ok(ResolvedAction::Recommend),
+            Commands::Index => Ok(ResolvedAction::Index),
+            Commands::Browse => Ok(ResolvedAction::Browse),
+            Commands::Export { format, output } => Ok(ResolvedAction::Export {
+                format: *format,
+                output: output.as_path(),
+            }),
+            Commands::Completions { shell } => Ok(ResolvedAction::Completions { shell: *shell }),
+            Commands::Upgrade {
+                check,
+                force,
+                version,
+            } => Ok(ResolvedAction::Upgrade {
+                check: *check,
+                force: *force,
+                version: version.as_deref(),
+            }),
             Commands::Ask {
                 question,
                 web,
@@ -953,16 +1014,16 @@ impl Cli {
                 if let Some(raw_bundle) = trimmed.strip_prefix('@') {
                     let bundle_name = validate_inline_option("@bundle", raw_bundle, 64)?;
                     let (matched_name, bundle) =
-                        lookup_ci(&self.configured_feeds, bundle_name).ok_or_else(|| {
+                        lookup_ci(&config.feeds, bundle_name).ok_or_else(|| {
                             let safe = crate::ui::sanitize_title(bundle_name);
-                            if self.configured_feeds.is_empty() {
+                            if config.feeds.is_empty() {
                                 anyhow::anyhow!(
                                     "Unknown feed bundle '@{safe}'. Define bundles under `[feeds.<name>]` in config.toml."
                                 )
                             } else {
                                 anyhow::anyhow!(
                                     "Unknown feed bundle '@{safe}'. Configured bundles: {}",
-                                    sorted_keys(&self.configured_feeds).join(", ")
+                                    sorted_keys(&config.feeds).join(", ")
                                 )
                             }
                         })?;
@@ -998,7 +1059,6 @@ impl Cli {
                     tags: norm_tags,
                 })
             }
-            cmd => Ok(ResolvedAction::Subcommand(cmd)),
         }
     }
 
@@ -1101,21 +1161,14 @@ impl Cli {
         apply_cfg!(show_thinking);
         apply_cfg!(opt context_window);
 
-        self.base_url = validate_non_empty("base_url", &self.base_url)?.to_string();
-        if let Some(model) = self.model.as_deref() {
-            self.model = Some(validate_non_empty("model", model)?.to_string());
-        }
-        if let Some(lang) = self.lang.as_deref() {
-            self.lang = Some(validate_inline_option("--lang", lang, MAX_LANG_CHARS)?.to_string());
-        }
-        if let Some(focus) = self.focus.as_deref() {
-            self.focus =
-                Some(validate_inline_option("--focus", focus, MAX_FOCUS_CHARS)?.to_string());
-        }
+        self.validate_global_options()?;
+        self.base_url = self.base_url.trim().to_string();
+        self.model = self.model.as_deref().map(|m| m.trim().to_string());
+        self.lang = self.lang.as_deref().map(|l| l.trim().to_string());
+        self.focus = self.focus.as_deref().map(|f| f.trim().to_string());
         let resolved = ResolvedStyle::resolve(&self.style, &config.styles)?;
         self.style = resolved.name.clone();
         self.resolved_style = Some(resolved);
-        self.configured_feeds = config.feeds.clone();
         Ok(())
     }
 }
@@ -1535,7 +1588,7 @@ mod tests {
         .to_string();
         assert!(!missing_profile.contains('\x1b'));
         let bad_url_err = Cli::parse_from(["srz", "web", "bad\x1b[31murl"])
-            .resolve_action()
+            .resolve_action(&Config::default())
             .unwrap_err()
             .to_string();
         assert!(!bad_url_err.contains('\x1b'));
@@ -1565,7 +1618,9 @@ mod tests {
             &["srz", "book", "Dune", "--style", "nonexistent"][..],
         ] {
             assert!(
-                Cli::parse_from(invalid).resolve_action().is_err(),
+                Cli::parse_from(invalid)
+                    .resolve_action(&Config::default())
+                    .is_err(),
                 "{invalid:?}"
             );
         }
@@ -1665,7 +1720,7 @@ mod tests {
         };
 
         let cli_morning = apply(&["srz", "news", "@morning"]).unwrap();
-        let resolved_morning = cli_morning.resolve_action().unwrap();
+        let resolved_morning = cli_morning.resolve_action(&config).unwrap();
         assert_eq!(
             resolved_morning,
             ResolvedAction::News {
@@ -1680,7 +1735,7 @@ mod tests {
         );
 
         let cli_override = apply(&["srz", "news", "@morning", "-t", "month", "-l", "4"]).unwrap();
-        let resolved_override = cli_override.resolve_action().unwrap();
+        let resolved_override = cli_override.resolve_action(&config).unwrap();
         assert!(matches!(
             resolved_override,
             ResolvedAction::News {
@@ -1700,7 +1755,7 @@ mod tests {
             &["srz", "news", "--opml", "   "][..],
         ] {
             let cli = apply(bad);
-            let succeeded = matches!(cli, Ok(ref c) if c.resolve_action().is_ok());
+            let succeeded = matches!(cli, Ok(ref c) if c.resolve_action(&config).is_ok());
             assert!(!succeeded, "expected error for {bad:?}");
         }
     }
