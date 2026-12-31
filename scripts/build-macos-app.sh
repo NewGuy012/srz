@@ -52,10 +52,16 @@ fi
 
 echo "==> Assembling ${APP_DIR}..."
 rm -rf "${APP_DIR}"
-mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Helpers"
+mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Helpers" "${APP_DIR}/Contents/Resources"
 cp "${SWIFT_BIN}" "${APP_DIR}/Contents/MacOS/srz-app"
 cp "${RUST_BIN}" "${APP_DIR}/Contents/Helpers/srz"
 chmod +x "${APP_DIR}/Contents/MacOS/srz-app" "${APP_DIR}/Contents/Helpers/srz"
+
+ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/srz-iconset.XXXXXX")"
+trap 'rm -rf "${ICON_TMP}"' EXIT
+echo "==> Generating AppIcon.icns..."
+swift "${ROOT_DIR}/scripts/generate-app-icon.swift" "${ICON_TMP}/AppIcon.iconset"
+/usr/bin/iconutil -c icns "${ICON_TMP}/AppIcon.iconset" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,6 +74,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
     <string>srz</string>
     <key>CFBundleExecutable</key>
     <string>srz-app</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.newguy012.srz</string>
     <key>CFBundlePackageType</key>

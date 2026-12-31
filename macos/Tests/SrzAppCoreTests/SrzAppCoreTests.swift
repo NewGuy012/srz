@@ -147,4 +147,33 @@ import Testing
         isExecutable: { $0 == "/custom/bin/srz" }
     )
     #expect(fallback == .init(url: URL(fileURLWithPath: "/custom/bin/srz"), source: .systemFallback))
+    #expect(BinaryLocator.Source.customOverride.displayName == "Custom")
+    #expect(BinaryLocator.Source.appBundle.displayName == "Bundled")
+    #expect(BinaryLocator.Source.systemFallback.displayName == "System")
+}
+
+@Test func formatsFriendlyModelNames() {
+    let qwen = ModelInfo.formatDisplayName("unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M")
+    #expect(qwen.name == "Qwen3 4B")
+    #expect(qwen.detail == "Q4_K_M · unsloth")
+
+    let gemma = ModelInfo.formatDisplayName("unsloth/gemma-4-26B-A4B-it-GGUF:IQ4_XS")
+    #expect(gemma.name == "Gemma 4 26B A4B")
+    #expect(gemma.detail == "IQ4_XS · unsloth")
+
+    let cohere = ModelInfo.formatDisplayName("ggml-org/cohere-transcribe-2.0-nano-GGUF:Q8_0")
+    #expect(cohere.name == "Cohere Transcribe 2.0 Nano")
+    #expect(cohere.detail == "Q8_0 · ggml-org")
+
+    let ollama = ModelInfo.formatDisplayName("llama3.2:3b")
+    #expect(ollama.name == "llama3.2")
+    #expect(ollama.detail == "3b")
+
+    let plain = ModelInfo.formatDisplayName("gpt-4o-mini")
+    #expect(plain.name == "gpt-4o-mini")
+    #expect(plain.detail == nil)
+
+    let mistral = ModelInfo.formatDisplayName("mistral")
+    #expect(mistral.name == "mistral")
+    #expect(mistral.detail == nil)
 }

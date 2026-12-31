@@ -5,6 +5,14 @@ public enum BinaryLocator {
         case customOverride
         case appBundle
         case systemFallback
+
+        public var displayName: String {
+            switch self {
+            case .customOverride: "Custom"
+            case .appBundle: "Bundled"
+            case .systemFallback: "System"
+            }
+        }
     }
 
     public struct Resolution: Sendable, Equatable {

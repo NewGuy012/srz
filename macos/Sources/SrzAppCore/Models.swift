@@ -236,6 +236,82 @@ public struct ModelInfo: Codable, Sendable, Equatable, Identifiable {
         return nil
     }
 
+    public var displayName: String {
+        Self.formatDisplayName(id).name
+    }
+
+    public var displayDetail: String? {
+        Self.formatDisplayName(id).detail
+    }
+
+    public static func formatDisplayName(_ rawId: String) -> (name: String, detail: String?) {
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (rawId, nil) }
+
+        let quant: String?
+        let withoutQuant: String
+        if let colon = trimmed.lastIndex(of: ":"),
+           colon > trimmed.startIndex,
+           trimmed.index(after: colon) < trimmed.endIndex
+        {
+            withoutQuant = String(trimmed[..<colon])
+            let tag = String(trimmed[trimmed.index(after: colon)...])
+            quant = tag.isEmpty ? nil : tag
+        } else {
+            withoutQuant = trimmed
+            quant = nil
+        }
+
+        let owner: String?
+        let repoName: String
+        if let slash = withoutQuant.lastIndex(of: "/") {
+            let prefix = String(withoutQuant[..<slash])
+            owner = prefix.isEmpty ? nil : prefix
+            repoName = String(withoutQuant[withoutQuant.index(after: slash)...])
+        } else {
+            owner = nil
+            repoName = withoutQuant
+        }
+
+        let isGGUF = repoName.lowercased().hasSuffix("-gguf") || repoName.lowercased().hasSuffix("_gguf")
+        let displayStem: String
+        if owner != nil || isGGUF {
+            var tokens = repoName
+                .split(whereSeparator: { $0 == "-" || $0 == "_" })
+                .map(String.init)
+            if tokens.last?.lowercased() == "gguf" {
+                tokens.removeLast()
+            }
+            var filtered: [String] = []
+            var skipDateAfterInstruct = false
+            for token in tokens {
+                let lower = token.lowercased()
+                if lower == "instruct" {
+                    skipDateAfterInstruct = true
+                    continue
+                }
+                if skipDateAfterInstruct && token.count == 4 && token.allSatisfy(\.isNumber) {
+                    skipDateAfterInstruct = false
+                    continue
+                }
+                skipDateAfterInstruct = false
+                if lower == "it" { continue }
+                if token.allSatisfy({ $0.isLetter && $0.isLowercase }) {
+                    filtered.append(token.prefix(1).uppercased() + token.dropFirst())
+                } else {
+                    filtered.append(token)
+                }
+            }
+            displayStem = filtered.isEmpty ? repoName : filtered.joined(separator: " ")
+        } else {
+            displayStem = repoName
+        }
+
+        let detailParts = [quant, owner].compactMap { $0 }.filter { !$0.isEmpty }
+        let detail = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
+        return (displayStem, detail)
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
