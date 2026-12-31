@@ -33,9 +33,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         popover = NSPopover()
-        popover.contentSize = NSSize(width: PopoverView.popoverWidth, height: 320)
+        popover.contentSize = NSSize(width: PopoverView.popoverWidth, height: PopoverView.preferredHeight(for: state))
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: PopoverView(state: state))
+        popover.animates = true
+        let hosting = NSHostingController(rootView: PopoverView(state: state))
+        // Prevent NSHostingController from fighting manual NSPopover sizing on initial anchor.
+        hosting.sizingOptions = []
+        popover.contentViewController = hosting
 
         contextMenu = NSMenu()
         contextMenu.addItem(makeMenuItem("Open srz", action: #selector(openPopoverFromMenu)))
@@ -88,15 +92,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.image = BrandIcon.menuBarImage(busy: busy)
     }
 
-    private func resizePopover(height: CGFloat) {
+    private func clampedPopoverHeight(_ height: CGFloat) -> CGFloat {
         let maxVisible = (statusItem?.button?.window?.screen?.visibleFrame.height ?? 800) - 60
-        let clamped = min(max(height, PopoverView.minHeight), min(PopoverView.maxHeight, maxVisible))
-        let current = popover.contentSize.height
-        guard abs(current - clamped) > 2 else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            ctx.allowsImplicitAnimation = true
-            popover.contentSize = NSSize(width: PopoverView.popoverWidth, height: clamped)
+        return min(max(height, PopoverView.minHeight), min(PopoverView.maxHeight, maxVisible))
+    }
+
+    private func resizePopover(height: CGFloat) {
+        guard popover.isShown, popover.contentViewController?.view.window != nil else { return }
+        let clamped = clampedPopoverHeight(height)
+        guard abs(popover.contentSize.height - clamped) > 2 else { return }
+        // Update directly on the next run-loop turn so NSPopover keeps its menu bar anchor.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover.isShown else { return }
+            self.popover.contentSize = NSSize(width: PopoverView.popoverWidth, height: clamped)
         }
     }
 
@@ -141,6 +149,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPopover(focusInput: Bool) {
         guard let button = statusItem.button else { return }
+        if !popover.isShown {
+            let target = clampedPopoverHeight(PopoverView.preferredHeight(for: state))
+            popover.contentSize = NSSize(width: PopoverView.popoverWidth, height: target)
+        }
         NSApp.activate(ignoringOtherApps: true)
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)

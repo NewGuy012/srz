@@ -16,6 +16,20 @@ struct PopoverView: View {
     @State private var copiedSummary = false
     @State private var hoveredHistoryId: Int64?
 
+    static func preferredHeight(for state: AppState) -> CGFloat {
+        switch state.route {
+        case .history:
+            return 460
+        case .home:
+            if state.hasAnyActiveContent {
+                return 560
+            }
+            let rowCount = min(state.historyItems.count, 3)
+            let target = rowCount == 0 ? minHeight : (232 + CGFloat(rowCount) * 44)
+            return min(max(target, minHeight), maxHeight)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -28,22 +42,12 @@ struct PopoverView: View {
                     historyContent
                 }
             }
+            Spacer(minLength: 0)
         }
         .frame(width: Self.popoverWidth)
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .preference(key: PopoverHeightKey.self, value: geo.size.height)
-            }
-        )
-        .onPreferenceChange(PopoverHeightKey.self) { height in
-            let clamped = min(max(ceil(height), Self.minHeight), Self.maxHeight)
-            state.onPreferredHeightChange?(clamped)
-        }
         .onAppear {
             state.bootstrap()
             inputFocused = true
-            pushTargetHeight()
         }
         .onChange(of: state.inputFocusToken) { _, _ in
             state.route = .home
@@ -60,19 +64,7 @@ struct PopoverView: View {
     }
 
     private func pushTargetHeight() {
-        let target: CGFloat
-        switch state.route {
-        case .history:
-            target = 460
-        case .home:
-            if state.hasAnyActiveContent {
-                target = 560
-            } else {
-                let rowCount = min(state.historyItems.count, 3)
-                target = rowCount == 0 ? 260 : (240 + CGFloat(rowCount) * 44)
-            }
-        }
-        state.onPreferredHeightChange?(min(max(target, Self.minHeight), Self.maxHeight))
+        state.onPreferredHeightChange?(Self.preferredHeight(for: state))
     }
 
     // MARK: - Header
@@ -244,8 +236,10 @@ struct PopoverView: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .srzGlassCapsule(interactive: true)
+                .contentShape(Capsule())
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize(horizontal: true, vertical: true)
             .help("Connected to \(state.effectiveEndpoint) (\(models.count) model\(models.count == 1 ? "" : "s"))")
@@ -473,8 +467,10 @@ struct PopoverView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(state.inputMode == .auto ? "Auto-detect mode (\(state.detectedInputKind.label))" : "Input mode: \(state.inputMode.title)")
@@ -502,8 +498,10 @@ struct PopoverView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Summary style")
@@ -1029,12 +1027,5 @@ struct PopoverView: View {
             return true
         }
         return false
-    }
-}
-
-private struct PopoverHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 300
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
     }
 }
