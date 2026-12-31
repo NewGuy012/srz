@@ -20,7 +20,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var readerWindow: NSWindow?
-    private var settingsWindow: NSWindow?
     private var contextMenu: NSMenu!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -53,9 +52,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         state.onRequestPopOut = { [weak self] in
             self?.openReaderWindow()
-        }
-        state.onRequestSettings = { [weak self] in
-            self?.openSettingsWindow()
         }
         state.onPreferredHeightChange = { [weak self] height in
             self?.resizePopover(height: height)
@@ -182,19 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettingsWindow() {
-        popover.performClose(nil)
-        if settingsWindow == nil {
-            let hosting = NSHostingController(rootView: SettingsWindowView(state: state))
-            let window = NSWindow(contentViewController: hosting)
-            window.title = "srz Settings"
-            window.setContentSize(NSSize(width: 480, height: 470))
-            window.styleMask = [.titled, .closable, .miniaturizable]
-            window.toolbarStyle = .unified
-            window.isReleasedWhenClosed = false
-            window.center()
-            settingsWindow = window
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        state.route = .settings
+        showPopover(focusInput: false)
     }
 }

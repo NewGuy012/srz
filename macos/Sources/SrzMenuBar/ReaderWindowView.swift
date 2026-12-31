@@ -8,77 +8,81 @@ struct ReaderWindowView: View {
     @State private var copied = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                documentHeader
+        Group {
+            if !state.hasAnyActiveContent && state.qaMessages.isEmpty && !state.isAsking {
+                ContentUnavailableView(
+                    "No Summary Open",
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text("Summarize a link, file, or text from the menu bar popover, or open an entry from History.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        documentHeader
 
-                if let error = state.activeError {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-
-                let thinkingText = state.streamingThinking.isEmpty
-                    ? (state.activeSummary?.reasoning ?? "")
-                    : state.streamingThinking
-                if !thinkingText.isEmpty {
-                    DisclosureGroup(
-                        state.isStreaming && state.streamingMarkdown.isEmpty ? "Thinking…" : "Thinking Trace",
-                        isExpanded: $showThinking
-                    ) {
-                        ScrollView {
-                            Text(thinkingText)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                        if let error = state.activeError {
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                                .padding(12)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
+                                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .frame(maxHeight: 160)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                }
 
-                let displayText = state.activeSummary?.summary ?? state.streamingMarkdown
-                if !displayText.isEmpty {
-                    MarkdownView(text: displayText, fontSize: 14)
-                } else if state.isStreaming {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Waiting for tokens…")
+                        let thinkingText = state.streamingThinking.isEmpty
+                            ? (state.activeSummary?.reasoning ?? "")
+                            : state.streamingThinking
+                        if !thinkingText.isEmpty {
+                            DisclosureGroup(
+                                state.isStreaming && state.streamingMarkdown.isEmpty ? "Thinking…" : "Thinking Trace",
+                                isExpanded: $showThinking
+                            ) {
+                                ScrollView {
+                                    Text(thinkingText)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                }
+                                .frame(maxHeight: 160)
+                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 24)
-                } else {
-                    ContentUnavailableView(
-                        "No Summary Open",
-                        systemImage: "doc.text.magnifyingglass",
-                        description: Text("Summarize a link, file, or text from the menu bar popover, or open an entry from History.")
-                    )
-                    .padding(.vertical, 52)
-                }
+                        }
 
-                if state.activeSummary != nil || !state.qaMessages.isEmpty || state.isAsking {
-                    Divider()
-                        .opacity(0.45)
-                        .padding(.top, 8)
-                    qaSection
+                        let displayText = state.activeSummary?.summary ?? state.streamingMarkdown
+                        if !displayText.isEmpty {
+                            MarkdownView(text: displayText, fontSize: 14)
+                        } else if state.isStreaming {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Waiting for tokens…")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 24)
+                        }
+
+                        if state.activeSummary != nil || !state.qaMessages.isEmpty || state.isAsking {
+                            Divider()
+                                .opacity(0.45)
+                                .padding(.top, 8)
+                            qaSection
+                        }
+                    }
+                    .frame(maxWidth: 680, alignment: .leading)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 24)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
-            }
-            .frame(maxWidth: 680, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.top, 28)
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if state.activeSummary != nil || !state.qaMessages.isEmpty {
-                qaComposer
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if state.activeSummary != nil || !state.qaMessages.isEmpty {
+                        qaComposer
+                    }
+                }
             }
         }
         .frame(minWidth: 540, minHeight: 520)

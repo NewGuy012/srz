@@ -5,8 +5,8 @@ import UniformTypeIdentifiers
 
 struct PopoverView: View {
     static let popoverWidth: CGFloat = 380
-    static let minHeight: CGFloat = 260
-    static let maxHeight: CGFloat = 580
+    static let minHeight: CGFloat = 292
+    static let maxHeight: CGFloat = 612
 
     @Bindable var state: AppState
     @FocusState private var inputFocused: Bool
@@ -15,17 +15,20 @@ struct PopoverView: View {
     @State private var isDropTargeted = false
     @State private var copiedSummary = false
     @State private var hoveredHistoryId: Int64?
+    @State private var quitHovered = false
 
     static func preferredHeight(for state: AppState) -> CGFloat {
         switch state.route {
         case .history:
-            return 460
+            return 492
+        case .settings:
+            return state.doctorReport == nil ? 520 : 596
         case .home:
             if state.hasAnyActiveContent {
-                return 560
+                return 592
             }
             let rowCount = min(state.historyItems.count, 3)
-            let target = rowCount == 0 ? minHeight : (232 + CGFloat(rowCount) * 44)
+            let target = rowCount == 0 ? minHeight : (264 + CGFloat(rowCount) * 44)
             return min(max(target, minHeight), maxHeight)
         }
     }
@@ -40,9 +43,12 @@ struct PopoverView: View {
                     homeContent
                 case .history:
                     historyContent
+                case .settings:
+                    SettingsWindowView(state: state)
                 }
             }
             Spacer(minLength: 0)
+            footerBar
         }
         .frame(width: Self.popoverWidth)
         .onAppear {
@@ -61,6 +67,7 @@ struct PopoverView: View {
         }
         .onChange(of: state.hasAnyActiveContent) { _, _ in pushTargetHeight() }
         .onChange(of: state.historyItems.count) { _, _ in pushTargetHeight() }
+        .onChange(of: state.doctorReport != nil) { _, _ in pushTargetHeight() }
     }
 
     private func pushTargetHeight() {
@@ -75,7 +82,24 @@ struct PopoverView: View {
         case .home:
             homeHeader
         case .history:
-            historyHeader
+            pushedHeader(title: "History") {
+                Button {
+                    Task { await state.loadHistory() }
+                } label: {
+                    if state.isLoadingHistory {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                }
+                .buttonStyle(SrzSubtleIconButtonStyle())
+                .help("Reload history")
+            }
+        case .settings:
+            pushedHeader(title: "Settings") {
+                Color.clear.frame(width: 26, height: 26)
+            }
         }
     }
 
@@ -124,19 +148,56 @@ struct PopoverView: View {
             .help("Pop out Reader window")
 
             Button {
-                state.onRequestSettings?()
+                state.route = .settings
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 12.5, weight: .medium))
             }
             .buttonStyle(SrzSubtleIconButtonStyle())
+            .keyboardShortcut(",", modifiers: .command)
             .help("Settings (⌘,)")
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
     }
 
-    private var historyHeader: some View {
+    private var footerBar: some View {
+        VStack(spacing: 0) {
+            Divider().opacity(0.35)
+            HStack {
+                Text(state.srzVersion ?? "srz")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button {
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "power")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Quit")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.red)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.red.opacity(quitHovered ? 0.22 : 0.11))
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("q", modifiers: .command)
+                .onHover { quitHovered = $0 }
+                .help("Quit srz (⌘Q)")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+        }
+    }
+
+    private func pushedHeader<Trailing: View>(title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
         HStack(spacing: 6) {
             Button {
                 state.route = .home
@@ -156,23 +217,12 @@ struct PopoverView: View {
 
             Spacer()
 
-            Text("History")
+            Text(title)
                 .font(.system(size: 12.5, weight: .semibold))
 
             Spacer()
 
-            Button {
-                Task { await state.loadHistory() }
-            } label: {
-                if state.isLoadingHistory {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-            }
-            .buttonStyle(SrzSubtleIconButtonStyle())
-            .help("Reload history")
+            trailing()
         }
         .padding(.horizontal, 10)
         .frame(height: 44)

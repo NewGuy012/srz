@@ -18,6 +18,7 @@ struct QAMessage: Identifiable, Sendable, Equatable {
 enum PopoverRoute: Equatable {
     case home
     case history
+    case settings
 }
 
 enum ServerState: Equatable {
@@ -42,7 +43,6 @@ final class AppState {
 
     let runner = SrzRunner()
     var onRequestPopOut: (() -> Void)?
-    var onRequestSettings: (() -> Void)?
     var onPreferredHeightChange: ((CGFloat) -> Void)?
     var onStatusIconChange: ((Bool) -> Void)?
     var onHotKeyChange: ((Bool, HotKeyPreset) -> Void)?
