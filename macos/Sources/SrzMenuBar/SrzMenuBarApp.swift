@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var readerWindow: NSWindow?
+    private var settingsWindow: NSWindow?
     private var contextMenu: NSMenu!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -32,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         popover = NSPopover()
-        popover.contentSize = NSSize(width: 430, height: 580)
+        popover.contentSize = NSSize(width: PopoverView.popoverWidth, height: 320)
         popover.behavior = .transient
         popover.contentViewController = NSHostingController(rootView: PopoverView(state: state))
 
@@ -42,10 +43,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         contextMenu.addItem(makeMenuItem("Pop Out Reader Window", action: #selector(openReaderWindow)))
         contextMenu.addItem(makeMenuItem("Open Library Dashboard", action: #selector(openDashboardFromMenu)))
         contextMenu.addItem(.separator())
+        contextMenu.addItem(makeMenuItem("Settings…", action: #selector(openSettingsWindow), keyEquivalent: ","))
+        contextMenu.addItem(.separator())
         contextMenu.addItem(makeMenuItem("Quit srz", action: #selector(quitApp), keyEquivalent: "q"))
 
         state.onRequestPopOut = { [weak self] in
             self?.openReaderWindow()
+        }
+        state.onRequestSettings = { [weak self] in
+            self?.openSettingsWindow()
+        }
+        state.onPreferredHeightChange = { [weak self] height in
+            self?.resizePopover(height: height)
         }
         state.onStatusIconChange = { [weak self] busy in
             self?.updateStatusIcon(busy: busy)
@@ -76,10 +85,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusIcon(busy: Bool) {
         guard let button = statusItem?.button else { return }
-        let symbol = busy ? "sparkles" : "text.justify.left"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "srz")
-        image?.isTemplate = true
-        button.image = image
+        button.image = BrandIcon.menuBarImage(busy: busy)
+    }
+
+    private func resizePopover(height: CGFloat) {
+        let maxVisible = (statusItem?.button?.window?.screen?.visibleFrame.height ?? 800) - 60
+        let clamped = min(max(height, PopoverView.minHeight), min(PopoverView.maxHeight, maxVisible))
+        let current = popover.contentSize.height
+        guard abs(current - clamped) > 2 else { return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            ctx.allowsImplicitAnimation = true
+            popover.contentSize = NSSize(width: PopoverView.popoverWidth, height: clamped)
+        }
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -138,14 +156,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let hosting = NSHostingController(rootView: ReaderWindowView(state: state))
             let window = NSWindow(contentViewController: hosting)
             window.title = "srz Reader"
-            window.setContentSize(NSSize(width: 640, height: 720))
-            window.minSize = NSSize(width: 500, height: 520)
-            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.setContentSize(NSSize(width: 720, height: 760))
+            window.minSize = NSSize(width: 540, height: 520)
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            window.titlebarAppearsTransparent = true
+            window.toolbarStyle = .unified
             window.isReleasedWhenClosed = false
             window.center()
             readerWindow = window
         }
         NSApp.activate(ignoringOtherApps: true)
         readerWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func openSettingsWindow() {
+        popover.performClose(nil)
+        if settingsWindow == nil {
+            let hosting = NSHostingController(rootView: SettingsWindowView(state: state))
+            let window = NSWindow(contentViewController: hosting)
+            window.title = "srz Settings"
+            window.setContentSize(NSSize(width: 480, height: 470))
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.toolbarStyle = .unified
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 }

@@ -8,7 +8,7 @@ struct MarkdownView: View {
 
     var body: some View {
         let blocks = MarkdownParser.parse(text)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
@@ -21,73 +21,76 @@ struct MarkdownView: View {
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let content):
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(inlineAttributed(content))
                     .font(.system(size: headingSize(level), weight: level <= 2 ? .semibold : .medium))
                     .fixedSize(horizontal: false, vertical: true)
                 if level <= 2 {
                     Divider()
-                        .opacity(0.45)
+                        .opacity(0.28)
                 }
             }
-            .padding(.top, level == 1 ? 6 : 4)
+            .padding(.top, level == 1 ? 10 : (level == 2 ? 8 : 5))
 
         case .paragraph(let content):
             Text(inlineAttributed(content))
                 .font(.system(size: fontSize))
-                .lineSpacing(2)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
 
         case .bulletList(let items):
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•")
-                            .font(.system(size: fontSize, weight: .bold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: fontSize, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 8, alignment: .center)
                         Text(inlineAttributed(item))
                             .font(.system(size: fontSize))
-                            .lineSpacing(2)
+                            .lineSpacing(2.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.leading, 4)
+                    .padding(.leading, 2)
                 }
             }
 
         case .orderedList(let items):
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text("\(item.number).")
                             .font(.system(size: fontSize, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
                             .frame(minWidth: 18, alignment: .trailing)
                         Text(inlineAttributed(item.text))
                             .font(.system(size: fontSize))
-                            .lineSpacing(2)
+                            .lineSpacing(2.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
 
         case .blockquote(let content):
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.accentColor.opacity(0.65))
-                    .frame(width: 3)
+                    .fill(Color.accentColor.opacity(0.55))
+                    .frame(width: 2.5)
                 Text(inlineAttributed(content))
                     .font(.system(size: fontSize))
+                    .lineSpacing(2.5)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, 3)
 
         case .codeBlock(let language, let code):
-            CodeBlockView(language: language, code: code, fontSize: max(11, fontSize - 1))
+            CodeBlockView(language: language, code: code, fontSize: max(11, fontSize - 1.5))
 
         case .divider:
             Divider()
-                .padding(.vertical, 3)
+                .opacity(0.5)
+                .padding(.vertical, 4)
         }
     }
 
@@ -118,11 +121,12 @@ private struct CodeBlockView: View {
     @State private var copied = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(language?.isEmpty == false ? language! : "code")
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.tertiary)
                 Spacer()
                 Button {
                     NSPasteboard.general.clearContents()
@@ -140,22 +144,19 @@ private struct CodeBlockView: View {
                 .foregroundStyle(copied ? .green : .secondary)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.05))
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.035))
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(code)
                     .font(.system(size: fontSize, design: .monospaced))
                     .textSelection(.enabled)
-                    .padding(10)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Color.primary.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        )
+        .background(.ultraThinMaterial, in: shape)
+        .overlay(shape.stroke(Color.primary.opacity(0.09), lineWidth: 0.5))
     }
 }

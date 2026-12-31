@@ -8,125 +8,135 @@ struct ReaderWindowView: View {
     @State private var copied = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Divider()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                documentHeader
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let error = state.activeError {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                    }
-
-                    let thinkingText = state.streamingThinking.isEmpty
-                        ? (state.activeSummary?.reasoning ?? "")
-                        : state.streamingThinking
-                    if !thinkingText.isEmpty {
-                        DisclosureGroup(
-                            state.isStreaming && state.streamingMarkdown.isEmpty ? "Thinking…" : "Thinking Trace",
-                            isExpanded: $showThinking
-                        ) {
-                            ScrollView {
-                                Text(thinkingText)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(8)
-                            }
-                            .frame(maxHeight: 160)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    }
-
-                    let displayText = state.activeSummary?.summary ?? state.streamingMarkdown
-                    if !displayText.isEmpty {
-                        MarkdownView(text: displayText, fontSize: 13.5)
-                    } else if state.isStreaming {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Waiting for tokens…")
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 24)
-                    } else {
-                        ContentUnavailableView(
-                            "No Summary Open",
-                            systemImage: "doc.text.magnifyingglass",
-                            description: Text("Summarize a link, file, or text from the menu bar popover, or open an entry from History.")
-                        )
-                        .padding(.vertical, 40)
-                    }
-
-                    if state.activeSummary != nil || !state.qaMessages.isEmpty || state.isAsking {
-                        Divider()
-                            .padding(.top, 6)
-                        qaSection
-                    }
+                if let error = state.activeError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .padding(18)
-            }
 
+                let thinkingText = state.streamingThinking.isEmpty
+                    ? (state.activeSummary?.reasoning ?? "")
+                    : state.streamingThinking
+                if !thinkingText.isEmpty {
+                    DisclosureGroup(
+                        state.isStreaming && state.streamingMarkdown.isEmpty ? "Thinking…" : "Thinking Trace",
+                        isExpanded: $showThinking
+                    ) {
+                        ScrollView {
+                            Text(thinkingText)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                        }
+                        .frame(maxHeight: 160)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+
+                let displayText = state.activeSummary?.summary ?? state.streamingMarkdown
+                if !displayText.isEmpty {
+                    MarkdownView(text: displayText, fontSize: 14)
+                } else if state.isStreaming {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Waiting for tokens…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 24)
+                } else {
+                    ContentUnavailableView(
+                        "No Summary Open",
+                        systemImage: "doc.text.magnifyingglass",
+                        description: Text("Summarize a link, file, or text from the menu bar popover, or open an entry from History.")
+                    )
+                    .padding(.vertical, 52)
+                }
+
+                if state.activeSummary != nil || !state.qaMessages.isEmpty || state.isAsking {
+                    Divider()
+                        .opacity(0.45)
+                        .padding(.top, 8)
+                    qaSection
+                }
+            }
+            .frame(maxWidth: 680, alignment: .leading)
+            .padding(.horizontal, 28)
+            .padding(.top, 28)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if state.activeSummary != nil || !state.qaMessages.isEmpty {
-                Divider()
                 qaComposer
             }
         }
-        .frame(minWidth: 500, minHeight: 520)
+        .frame(minWidth: 540, minHeight: 520)
     }
 
-    private var headerBar: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(state.activeSummary?.title ?? (state.isStreaming ? "Summarizing…" : "srz Reader"))
-                    .font(.title3.weight(.semibold))
-                    .lineLimit(2)
+    private var documentHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(state.activeSummary?.title ?? (state.isStreaming ? "Summarizing…" : "srz Reader"))
+                .font(.system(size: 22, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
 
-                if let summary = state.activeSummary {
-                    HStack(spacing: 8) {
-                        badge(summary.targetType.uppercased())
-                        if summary.cached { badge("CACHED", tint: .blue) }
-                        if summary.wordCount > 0 {
-                            Text("\(summary.wordCount) words")
-                        }
-                        if let tps = summary.tokensPerSecond, tps > 0 {
-                            Text(String(format: "%.1f tok/s", tps))
-                        }
-                        if summary.durationMs > 0 {
-                            Text(String(format: "%.1fs", Double(summary.durationMs) / 1000.0))
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if let summary = state.activeSummary {
+                HStack(spacing: 8) {
+                    Image(systemName: SrzFormat.targetSymbol(summary.targetType))
+                        .foregroundStyle(SrzFormat.targetTint(summary.targetType))
+                    Text(summary.targetType.capitalized)
+                        .foregroundStyle(.secondary)
 
-                    if let urlString = summary.url, let url = URL(string: urlString), InputClassifier.isHTTPURL(urlString) {
-                        Link(urlString, destination: url)
-                            .font(.caption)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else if let path = summary.url, !path.isEmpty {
-                        Text(path)
-                            .font(.caption)
+                    let meta = SrzFormat.summaryMetaLine(summary)
+                    if !meta.isEmpty {
+                        Text("· \(meta)")
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
                     }
+
+                    if summary.cached {
+                        Text("Cached")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.blue)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.12), in: Capsule())
+                    }
+                }
+                .font(.system(size: 12))
+
+                if let urlString = summary.url, let url = URL(string: urlString), InputClassifier.isHTTPURL(urlString) {
+                    Link(urlString, destination: url)
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if let path = summary.url, !path.isEmpty {
+                    Text(path)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
 
-            Spacer()
-
             HStack(spacing: 6) {
                 if state.isStreaming {
-                    Button("Cancel") { state.cancelSummarize() }
-                        .controlSize(.small)
+                    Button {
+                        state.cancelSummarize()
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
                 } else if let summary = state.activeSummary {
                     Button {
                         state.copy(summary.summary)
@@ -139,6 +149,7 @@ struct ReaderWindowView: View {
                         Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
                     }
                     .controlSize(.small)
+                    .buttonStyle(.bordered)
 
                     if let id = summary.id {
                         Button {
@@ -147,55 +158,54 @@ struct ReaderWindowView: View {
                             Label("HTML", systemImage: "safari")
                         }
                         .controlSize(.small)
+                        .buttonStyle(.bordered)
                     }
 
                     Button {
                         state.resummarizeCurrent()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Label("Refresh", systemImage: "arrow.clockwise")
                     }
-                    .help("Re-summarize (bypass cache)")
                     .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .help("Re-summarize (bypass cache)")
                 }
             }
+            .padding(.top, 2)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.bar)
+        .padding(.bottom, 6)
     }
 
     private var qaSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Follow-up Q&A", systemImage: "bubble.left.and.bubble.right")
-                    .font(.headline)
+                Text("Follow-up Q&A")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary)
                 Spacer()
                 if state.chatId != nil || !state.qaMessages.isEmpty {
                     Button("New Chat") { state.resetQA() }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
                         .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
             ForEach(state.qaMessages) { msg in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(msg.role == .user ? "You" : "srz")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(msg.role == .user ? Color.accentColor : .secondary)
-                    if msg.role == .assistant {
-                        MarkdownView(text: msg.content, fontSize: 13)
-                    } else {
+                if msg.role == .user {
+                    HStack {
+                        Spacer(minLength: 80)
                         Text(msg.content)
-                            .font(.system(size: 13))
+                            .font(.system(size: 13.5))
                             .textSelection(.enabled)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
+                } else {
+                    MarkdownView(text: msg.content, fontSize: 13.5)
+                        .padding(.trailing, 32)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    msg.role == .user ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 8)
-                )
             }
 
             if state.isAsking {
@@ -207,12 +217,9 @@ struct ReaderWindowView: View {
                             .foregroundStyle(.secondary)
                     }
                     if !state.streamingAnswer.isEmpty {
-                        MarkdownView(text: state.streamingAnswer, fontSize: 13)
+                        MarkdownView(text: state.streamingAnswer, fontSize: 13.5)
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
             }
 
             if let qaError = state.qaError {
@@ -224,32 +231,50 @@ struct ReaderWindowView: View {
     }
 
     private var qaComposer: some View {
-        HStack(spacing: 8) {
-            TextField("Ask a grounded follow-up question…", text: $state.qaDraft)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { state.sendQuestion() }
-                .disabled(state.isAsking || state.isStreaming)
+        let ready = !state.qaDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.isStreaming
+        return HStack {
+            HStack(spacing: 8) {
+                TextField("Ask a grounded follow-up question…", text: $state.qaDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.leading, 14)
+                    .padding(.vertical, 9)
+                    .onSubmit { state.sendQuestion() }
+                    .disabled(state.isAsking || state.isStreaming)
 
-            if state.isAsking {
-                Button("Stop") { state.cancelAsk() }
-                    .controlSize(.small)
-            } else {
-                Button("Ask") { state.sendQuestion() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(state.qaDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || state.isStreaming)
+                if state.isAsking {
+                    Button {
+                        state.cancelAsk()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 5)
+                } else {
+                    Button {
+                        state.sendQuestion()
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(ready ? .white : .secondary)
+                            .frame(width: 28, height: 28)
+                            .background(ready ? Color.accentColor : Color.primary.opacity(0.10), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!ready)
+                    .padding(.trailing, 5)
+                }
             }
+            .srzGlassCapsule()
+            .frame(maxWidth: 680)
         }
-        .padding(12)
-        .background(.bar)
-    }
-
-    private func badge(_ text: String, tint: Color = .secondary) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(tint.opacity(0.12), in: Capsule())
+        .padding(.horizontal, 24)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
     }
 }

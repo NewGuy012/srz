@@ -4,135 +4,218 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct PopoverView: View {
+    static let popoverWidth: CGFloat = 380
+    static let minHeight: CGFloat = 260
+    static let maxHeight: CGFloat = 580
+
     @Bindable var state: AppState
     @FocusState private var inputFocused: Bool
-    @State private var showAdvanced = false
+    @State private var showOptions = false
+    @State private var showThinking = false
     @State private var isDropTargeted = false
     @State private var copiedSummary = false
+    @State private var hoveredHistoryId: Int64?
 
     var body: some View {
         VStack(spacing: 0) {
-            topStatusBar
-            Divider()
-
-            Picker("", selection: $state.selectedTab) {
-                ForEach(PopoverTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            Divider()
+            headerBar
 
             Group {
-                switch state.selectedTab {
-                case .summarize:
-                    summarizeTab
+                switch state.route {
+                case .home:
+                    homeContent
                 case .history:
-                    historyTab
-                case .settings:
-                    settingsTab
+                    historyContent
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .frame(width: 430, height: 580)
+        .frame(width: Self.popoverWidth)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .preference(key: PopoverHeightKey.self, value: geo.size.height)
+            }
+        )
+        .onPreferenceChange(PopoverHeightKey.self) { height in
+            let clamped = min(max(ceil(height), Self.minHeight), Self.maxHeight)
+            state.onPreferredHeightChange?(clamped)
+        }
         .onAppear {
             state.bootstrap()
             inputFocused = true
+            pushTargetHeight()
         }
         .onChange(of: state.inputFocusToken) { _, _ in
-            state.selectedTab = .summarize
+            state.route = .home
             inputFocused = true
+        }
+        .onChange(of: state.route) { _, newRoute in
+            if newRoute == .history {
+                Task { await state.loadHistory() }
+            }
+            pushTargetHeight()
+        }
+        .onChange(of: state.hasAnyActiveContent) { _, _ in pushTargetHeight() }
+        .onChange(of: state.historyItems.count) { _, _ in pushTargetHeight() }
+    }
+
+    private func pushTargetHeight() {
+        let target: CGFloat
+        switch state.route {
+        case .history:
+            target = 460
+        case .home:
+            if state.hasAnyActiveContent {
+                target = 560
+            } else {
+                let rowCount = min(state.historyItems.count, 3)
+                target = rowCount == 0 ? 260 : (240 + CGFloat(rowCount) * 44)
+            }
+        }
+        state.onPreferredHeightChange?(min(max(target, Self.minHeight), Self.maxHeight))
+    }
+
+    // MARK: - Header
+
+    @ViewBuilder
+    private var headerBar: some View {
+        switch state.route {
+        case .home:
+            homeHeader
+        case .history:
+            historyHeader
         }
     }
 
-    // MARK: - Top Bar
-
-    private var topStatusBar: some View {
-        HStack(spacing: 8) {
-            statusDot
-                .frame(width: 8, height: 8)
-
-            modelMenu
-
-            Spacer()
+    private var homeHeader: some View {
+        HStack(spacing: 6) {
+            modelSelector
 
             if case .unreachable = state.serverState, state.llamaAppInstalled {
                 Button("Open Llama") { state.openLlamaApp() }
-                    .controlSize(.mini)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .srzGlassCapsule(interactive: true)
+            }
+
+            Spacer(minLength: 4)
+
+            if case .unreachable = state.serverState {
+                Button {
+                    Task { await state.refreshBackend() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(SrzSubtleIconButtonStyle())
+                .help("Retry connection")
             }
 
             Button {
-                Task { await state.refreshBackend() }
+                state.route = .history
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11))
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 12.5, weight: .medium))
             }
-            .buttonStyle(.borderless)
-            .help("Refresh LLM backend status")
+            .buttonStyle(SrzSubtleIconButtonStyle())
+            .help("History")
 
             Button {
                 state.onRequestPopOut?()
             } label: {
-                Image(systemName: "uiwindow.split.2x1")
-                    .font(.system(size: 11.5))
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11.5, weight: .medium))
             }
-            .buttonStyle(.borderless)
-            .help("Open Pop-Out Reader Window")
+            .buttonStyle(SrzSubtleIconButtonStyle())
+            .help("Pop out Reader window")
+
+            Button {
+                state.onRequestSettings?()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            .buttonStyle(SrzSubtleIconButtonStyle())
+            .help("Settings (⌘,)")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(.bar)
+        .frame(height: 44)
     }
 
-    private var statusDot: some View {
-        Circle()
-            .fill(statusColor)
-            .help(statusTooltip)
-    }
+    private var historyHeader: some View {
+        HStack(spacing: 6) {
+            Button {
+                state.route = .home
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Back")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-    private var statusColor: Color {
-        switch state.serverState {
-        case .checking: .orange
-        case .connected: .green
-        case .unreachable: .red
+            Spacer()
+
+            Text("History")
+                .font(.system(size: 12.5, weight: .semibold))
+
+            Spacer()
+
+            Button {
+                Task { await state.loadHistory() }
+            } label: {
+                if state.isLoadingHistory {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .buttonStyle(SrzSubtleIconButtonStyle())
+            .help("Reload history")
         }
-    }
-
-    private var statusTooltip: String {
-        switch state.serverState {
-        case .checking: "Checking \(state.effectiveEndpoint)…"
-        case .connected(let models, _): "Connected to \(state.effectiveEndpoint) (\(models.count) model(s))"
-        case .unreachable(let msg): "Unreachable: \(msg)"
-        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
     }
 
     @ViewBuilder
-    private var modelMenu: some View {
+    private var modelSelector: some View {
         switch state.serverState {
         case .checking:
-            Text("Connecting…")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-        case .unreachable:
-            Text("Backend offline")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.red)
-                .lineLimit(1)
-        case .connected(let models, let active):
+            HStack(spacing: 6) {
+                Circle().fill(.orange).frame(width: 6.5, height: 6.5)
+                Text("Connecting…")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 6)
+        case .unreachable(let msg):
+            HStack(spacing: 6) {
+                Circle().fill(.red).frame(width: 6.5, height: 6.5)
+                Text("Offline")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.red)
+            }
+            .padding(.horizontal, 6)
+            .help("Unreachable: \(msg)")
+        case .connected(let models, _):
             Menu {
                 Button {
                     state.modelOverride = ""
                     Task { await state.refreshBackend() }
                 } label: {
-                    let isSelected = InputClassifier.trimmedNonEmpty(state.modelOverride) == nil
-                    Label("Auto-detect", systemImage: isSelected ? "checkmark" : "sparkles")
+                    let isAuto = InputClassifier.trimmedNonEmpty(state.modelOverride) == nil
+                    Label("Auto-detect", systemImage: isAuto ? "checkmark" : "wand.and.stars")
                 }
+
                 if !models.isEmpty {
                     Divider()
                     ForEach(models) { model in
@@ -140,258 +223,433 @@ struct PopoverView: View {
                             state.modelOverride = model.id
                             Task { await state.refreshBackend() }
                         } label: {
-                            let loadedTag = model.isLoaded ? " [loaded]" : ""
                             let selected = state.modelOverride == model.id
-                            Label("\(model.id)\(loadedTag)", systemImage: selected ? "checkmark" : "cpu")
+                            Label(modelMenuTitle(model), systemImage: selected ? "checkmark" : (model.isLoaded ? "circle.fill" : "cpu"))
                         }
                     }
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Text(active ?? "Auto model")
-                        .font(.caption.weight(.medium))
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(.green)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(state.preferredModelLabel)
+                        .font(.system(size: 12.5, weight: .semibold))
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.tail)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .srzGlassCapsule(interactive: true)
             }
             .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: false, vertical: true)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: true)
+            .help("Connected to \(state.effectiveEndpoint) (\(models.count) model\(models.count == 1 ? "" : "s"))")
         }
     }
 
-    // MARK: - Summarize Tab
+    private func modelMenuTitle(_ model: ModelInfo) -> String {
+        var meta: [String] = []
+        if let detail = model.displayDetail { meta.append(detail) }
+        if let ctx = model.contextWindow { meta.append(SrzFormat.contextBadge(ctx)) }
+        if model.isLoaded { meta.append("Loaded") }
+        return meta.isEmpty ? model.displayName : "\(model.displayName)  ·  \(meta.joined(separator: " · "))"
+    }
 
-    private var summarizeTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                modeBar
+    // MARK: - Home Route
 
-                ZStack(alignment: .topLeading) {
-                    TextEditor(text: $state.inputText)
-                        .font(.system(size: 12.5))
-                        .focused($inputFocused)
-                        .scrollContentBackground(.hidden)
-                        .padding(6)
-                        .frame(height: 82)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(isDropTargeted ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: isDropTargeted ? 2 : 1)
-                        )
-                        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted, perform: handleDrop)
+    private var homeContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            composerCard
 
-                    if state.inputText.isEmpty {
-                        Text("Paste URL, drop a file (PDF, EPUB, DOCX, TXT), or enter text…")
+            if let error = state.activeError {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .padding(.top, 1)
+                    Text(error)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        state.activeError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if state.isStreaming || state.activeSummary != nil || !state.streamingMarkdown.isEmpty {
+                resultSection
+            } else {
+                recentSection
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
+    }
+
+    private var composerCard: some View {
+        let canSubmit = !state.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                TextField(state.inputPlaceholder, text: $state.inputText, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .lineLimit(2...5)
+                    .focused($inputFocused)
+                    .padding(.leading, 12)
+                    .padding(.trailing, state.inputText.isEmpty ? 12 : 28)
+                    .padding(.top, 11)
+                    .padding(.bottom, 8)
+
+                if !state.inputText.isEmpty {
+                    Button {
+                        state.inputText = ""
+                        state.activeError = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 10)
-                            .allowsHitTesting(false)
                     }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                    .padding(.trailing, 9)
+                    .help("Clear input")
                 }
+            }
 
-                quickInputActions
+            if state.inputMode == .book {
+                Divider().opacity(0.45).padding(.horizontal, 12)
+                TextField("Author (optional, e.g. Frank Herbert)", text: $state.bookAuthor)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+            }
 
-                if state.inputMode == .book {
-                    TextField("Optional author (e.g. Frank Herbert)", text: $state.bookAuthor)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
+            if state.inputMode == .news, let bundles = state.configSnapshot?.feedBundles, !bundles.isEmpty {
+                Divider().opacity(0.45).padding(.horizontal, 12)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(bundles, id: \.self) { bundle in
+                            Button("@\(bundle)") { state.inputText = "@\(bundle)" }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                 }
+            }
 
-                if state.inputMode == .news, let bundles = state.configSnapshot?.feedBundles, !bundles.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(bundles, id: \.self) { bundle in
-                                Button("@\(bundle)") {
-                                    state.inputText = "@\(bundle)"
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
+            Divider().opacity(0.35).padding(.horizontal, 10)
+
+            HStack(spacing: 3) {
+                modeMenu
+
+                Button {
+                    state.summarizeClipboard()
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(SrzSubtleIconButtonStyle(size: 24))
+                .help("Summarize clipboard")
+
+                Button {
+                    state.chooseLocalFile()
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(SrzSubtleIconButtonStyle(size: 24))
+                .help("Attach local file")
+
+                styleMenu
+
+                Button {
+                    showOptions.toggle()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11.5))
+                        if state.hasActiveOptions {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 5, height: 5)
+                                .offset(x: 2, y: -2)
                         }
                     }
                 }
-
-                controlsRow
-
-                if showAdvanced {
-                    advancedOptionsBox
+                .buttonStyle(SrzSubtleIconButtonStyle(size: 24))
+                .help("Options (focus, language, tags, cache)")
+                .popover(isPresented: $showOptions, arrowEdge: .bottom) {
+                    optionsPopover
                 }
 
-                actionButtonRow
+                Spacer(minLength: 4)
 
-                if let error = state.activeError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                }
-
-                if state.isStreaming || state.activeSummary != nil || !state.streamingMarkdown.isEmpty {
-                    resultCard
+                if state.isStreaming {
+                    Button {
+                        state.cancelSummarize()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop generating")
+                } else {
+                    Button {
+                        state.summarize()
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(canSubmit ? .white : .secondary)
+                            .frame(width: 28, height: 28)
+                            .background(canSubmit ? Color.accentColor : Color.primary.opacity(0.10), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!canSubmit)
+                    .help("Summarize (⌘↩)")
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
         }
+        .srzGlassSurface(cornerRadius: 14)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted, perform: handleDrop)
     }
 
-    private var modeBar: some View {
-        HStack(spacing: 4) {
+    private var modeMenu: some View {
+        let icon: String = {
+            if state.inputMode == .auto && !state.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return state.detectedInputKind.symbolName
+            }
+            return state.inputMode.symbolName
+        }()
+        return Menu {
             ForEach(InputMode.allCases) { mode in
-                let selected = state.inputMode == mode
                 Button {
                     state.inputMode = mode
                 } label: {
-                    Text(mode.title)
-                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            selected ? Color.accentColor.opacity(0.16) : Color.clear,
-                            in: Capsule()
-                        )
-                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    Label(mode.title, systemImage: state.inputMode == mode ? "checkmark" : mode.symbolName)
                 }
-                .buttonStyle(.plain)
             }
-            Spacer()
-            if state.inputMode == .auto && !state.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Label(state.detectedInputKind.label, systemImage: state.detectedInputKind.symbolName)
-                    .font(.system(size: 10, weight: .medium))
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5))
+                Text(state.inputMode.title)
+                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(state.inputMode == .auto ? "Auto-detect mode (\(state.detectedInputKind.label))" : "Input mode: \(state.inputMode.title)")
+    }
+
+    private var styleMenu: some View {
+        Menu {
+            ForEach(state.availableStyles, id: \.self) { style in
+                Button {
+                    state.styleOverride = style
+                } label: {
+                    let selected = state.selectedStyleValue.caseInsensitiveCompare(style) == .orderedSame
+                    Label(style.capitalized, systemImage: selected ? "checkmark" : "text.alignleft")
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(state.selectedStyleValue.capitalized)
+                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Summary style")
+    }
+
+    private var optionsPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Summary Options")
+                .font(.system(size: 12, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Focus").font(.caption2).foregroundStyle(.secondary)
+                TextField("e.g. key benchmarks & caveats", text: $state.focusText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+            }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Language").font(.caption2).foregroundStyle(.secondary)
+                    TextField("English", text: $state.langOverride)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tags").font(.caption2).foregroundStyle(.secondary)
+                    TextField("rust, swift", text: $state.tagsText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                }
+            }
+
+            Divider()
+
+            Toggle(isOn: $state.noCache) {
+                Text("Bypass cache (fresh)")
+                    .font(.system(size: 12))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+        }
+        .padding(14)
+        .frame(width: 260)
+    }
+
+    // MARK: - Idle Recent Items
+
+    private var recentSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("RECENT")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var quickInputActions: some View {
-        HStack(spacing: 8) {
-            Button {
-                state.summarizeClipboard()
-            } label: {
-                Label("Clipboard", systemImage: "doc.on.clipboard")
-            }
-            .controlSize(.small)
-
-            Button {
-                state.chooseLocalFile()
-            } label: {
-                Label("File…", systemImage: "folder")
-            }
-            .controlSize(.small)
-
-            Spacer()
-
-            if !state.inputText.isEmpty {
-                Button("Clear") {
-                    state.inputText = ""
-                    state.activeError = nil
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var controlsRow: some View {
-        HStack(spacing: 8) {
-            Picker("Style", selection: Binding(
-                get: { state.selectedStyleValue },
-                set: { state.styleOverride = $0 }
-            )) {
-                ForEach(state.availableStyles, id: \.self) { style in
-                    Text(style.capitalized).tag(style)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(maxWidth: 140)
-
-            Toggle("Fresh", isOn: $state.noCache)
-                .toggleStyle(.checkbox)
-                .font(.caption)
-                .help("Bypass summary cache (--no-cache)")
-
-            Spacer()
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    showAdvanced.toggle()
-                }
-            } label: {
-                Label("Options", systemImage: showAdvanced ? "chevron.up" : "slider.horizontal.3")
-                    .font(.caption)
-            }
-            .buttonStyle(.borderless)
-        }
-    }
-
-    private var advancedOptionsBox: some View {
-        VStack(spacing: 6) {
-            TextField("Focus instruction (optional)", text: $state.focusText)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption)
-            HStack(spacing: 6) {
-                TextField("Language (e.g. English)", text: $state.langOverride)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                TextField("Tags (comma-sep)", text: $state.tagsText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-            }
-        }
-        .padding(8)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var actionButtonRow: some View {
-        HStack(spacing: 8) {
-            if state.isStreaming {
-                Button {
-                    state.cancelSummarize()
-                } label: {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("Cancel")
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .controlSize(.regular)
-            } else {
-                Button {
-                    state.summarize()
-                } label: {
-                    Text("Summarize")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(state.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-    }
-
-    private var resultCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center) {
-                Text(state.activeSummary?.title ?? "Generating…")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+                    .tracking(0.6)
                 Spacer()
-                if let summary = state.activeSummary {
-                    if summary.cached {
-                        Text("CACHED")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.blue)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.blue.opacity(0.12), in: Capsule())
+                if state.historyItems.count > 3 {
+                    Button("View all history") {
+                        state.route = .history
                     }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if state.historyItems.isEmpty {
+                Text(state.isLoadingHistory ? "Loading recent summaries…" : "Drop a link, PDF, or text above to start.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 6)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(state.historyItems.prefix(3)) { item in
+                        recentRow(item)
+                    }
+                }
+            }
+        }
+    }
+
+    private func recentRow(_ item: HistoryEntry) -> some View {
+        let hovered = hoveredHistoryId == item.id
+        return HStack(spacing: 9) {
+            Image(systemName: SrzFormat.targetSymbol(item.targetType))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(SrzFormat.targetTint(item.targetType))
+                .frame(width: 24, height: 24)
+                .background(SrzFormat.targetTint(item.targetType).opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                Text("\(item.style.capitalized) · \(SrzFormat.relativeDate(item.createdAt))")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if hovered {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(hovered ? Color.primary.opacity(0.06) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { hoveredHistoryId = $0 ? item.id : (hoveredHistoryId == item.id ? nil : hoveredHistoryId) }
+        .onTapGesture {
+            Task { await state.openHistoryItem(id: item.id, popOut: false) }
+        }
+    }
+
+    // MARK: - Streaming / Result View
+
+    private var resultSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().opacity(0.45)
+
+            HStack(spacing: 6) {
+                Text(state.activeSummary?.title ?? "Generating…")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+
+                if state.activeSummary?.cached == true {
+                    Text("Cached")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.blue.opacity(0.12), in: Capsule())
+                }
+
+                Spacer()
+
+                if let summary = state.activeSummary {
                     Button {
                         state.copy(summary.summary)
                         copiedSummary = true
@@ -401,8 +659,9 @@ struct PopoverView: View {
                         }
                     } label: {
                         Image(systemName: copiedSummary ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(SrzSubtleIconButtonStyle(size: 23))
                     .help("Copy summary Markdown")
 
                     if let id = summary.id {
@@ -410,8 +669,9 @@ struct PopoverView: View {
                             state.openHTMLView(id: id)
                         } label: {
                             Image(systemName: "safari")
+                                .font(.system(size: 11))
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(SrzSubtleIconButtonStyle(size: 23))
                         .help("Open styled HTML view")
                     }
 
@@ -419,149 +679,227 @@ struct PopoverView: View {
                         state.onRequestPopOut?()
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10.5))
                     }
-                    .buttonStyle(.borderless)
-                    .help("Pop out reader window")
+                    .buttonStyle(SrzSubtleIconButtonStyle(size: 23))
+                    .help("Expand to Reader window")
+                }
+
+                Button {
+                    state.clearActiveSummary()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .buttonStyle(SrzSubtleIconButtonStyle(size: 23))
+                .help("Dismiss summary")
+            }
+
+            let thinkingText = state.streamingThinking.isEmpty
+                ? (state.activeSummary?.reasoning ?? "")
+                : state.streamingThinking
+            if !thinkingText.isEmpty {
+                DisclosureGroup(
+                    state.isStreaming && state.streamingMarkdown.isEmpty ? "Thinking…" : "Thinking",
+                    isExpanded: $showThinking
+                ) {
+                    ScrollView {
+                        Text(thinkingText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(maxHeight: 90)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            }
+
+            ScrollView {
+                let previewText = state.activeSummary?.summary ?? state.streamingMarkdown
+                if !previewText.isEmpty {
+                    MarkdownView(text: previewText, fontSize: 12.5)
+                        .padding(.trailing, 4)
+                } else if state.isStreaming {
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.mini)
+                        Text("Waiting for tokens…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
                 }
             }
-
-            if !state.streamingThinking.isEmpty && state.streamingMarkdown.isEmpty {
-                Label("Thinking…", systemImage: "brain")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            let previewText = state.activeSummary?.summary ?? state.streamingMarkdown
-            if !previewText.isEmpty {
-                MarkdownView(text: previewText, fontSize: 12.5)
-            }
+            .frame(maxHeight: 245)
 
             if let summary = state.activeSummary {
-                HStack(spacing: 8) {
-                    if summary.wordCount > 0 { Text("\(summary.wordCount) words") }
-                    if let tps = summary.tokensPerSecond, tps > 0 {
-                        Text(String(format: "%.1f tok/s", tps))
-                    }
-                    if summary.durationMs > 0 {
-                        Text(String(format: "%.1fs", Double(summary.durationMs) / 1000.0))
-                    }
+                let meta = SrzFormat.summaryMetaLine(summary)
+                if !meta.isEmpty {
+                    Text(meta)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-                Divider()
 
                 if !state.qaMessages.isEmpty || state.isAsking {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 5) {
                         ForEach(state.qaMessages.suffix(2)) { msg in
                             HStack(alignment: .top, spacing: 5) {
-                                Text(msg.role == .user ? "Q:" : "A:")
-                                    .font(.caption.weight(.bold))
+                                Text(msg.role == .user ? "You" : "srz")
+                                    .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(msg.role == .user ? Color.accentColor : .secondary)
+                                    .frame(width: 24, alignment: .leading)
                                 Text(msg.content)
-                                    .font(.caption)
-                                    .lineLimit(msg.role == .user ? 2 : 6)
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(msg.role == .user ? 2 : 4)
                                     .textSelection(.enabled)
                             }
                         }
                         if state.isAsking {
                             Text(state.streamingAnswer.isEmpty ? "Thinking…" : state.streamingAnswer)
-                                .font(.caption)
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(5)
+                                .lineLimit(4)
                         }
                     }
+                    .padding(.vertical, 2)
                 }
 
                 HStack(spacing: 6) {
                     TextField("Ask a follow-up…", text: $state.qaDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .padding(.leading, 11)
+                        .padding(.vertical, 6)
                         .onSubmit { state.sendQuestion() }
                         .disabled(state.isAsking)
-                    Button("Ask") { state.sendQuestion() }
-                        .controlSize(.small)
-                        .disabled(state.qaDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || state.isAsking)
+
+                    if state.isAsking {
+                        Button {
+                            state.cancelAsk()
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 22, height: 22)
+                                .background(Color.primary.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 4)
+                    } else {
+                        let ready = !state.qaDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button {
+                            state.sendQuestion()
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(ready ? .white : .secondary)
+                                .frame(width: 22, height: 22)
+                                .background(ready ? Color.accentColor : Color.primary.opacity(0.10), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!ready)
+                        .padding(.trailing, 4)
+                    }
                 }
+                .srzGlassCapsule()
 
                 if let qaError = state.qaError {
-                    Text(qaError).font(.caption2).foregroundStyle(.red)
+                    Text(qaError)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
                 }
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        )
     }
 
-    // MARK: - History Tab
+    // MARK: - History Route
 
-    private var historyTab: some View {
-        VStack(spacing: 0) {
+    private var historyContent: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 6) {
-                TextField("Search saved summaries…", text: $state.searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                TextField("Search summaries…", text: $state.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
                     .onChange(of: state.searchQuery) { _, _ in
                         state.scheduleSearch()
                     }
-                Button {
-                    Task { await state.loadHistory() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+                if !state.searchQuery.isEmpty {
+                    Button {
+                        state.searchQuery = ""
+                        state.searchResults = []
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.borderless)
-                .help("Reload history")
             }
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .srzGlassCapsule()
+            .padding(.horizontal, 12)
 
             if let err = state.historyError {
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(.red)
-                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
             }
 
-            List {
-                let query = state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !query.isEmpty {
-                    if state.searchResults.isEmpty {
-                        Text("No matches for \"\(query)\".")
-                            .font(.caption)
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    let query = state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !query.isEmpty {
+                        if state.searchResults.isEmpty {
+                            Text("No matches for \"\(query)\".")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 24)
+                        } else {
+                            ForEach(state.searchResults) { res in
+                                historyRow(
+                                    id: res.id,
+                                    title: res.title,
+                                    targetType: res.targetType,
+                                    subtitle: res.snippet,
+                                    meta: SrzFormat.relativeDate(res.createdAt),
+                                    tags: res.tags
+                                )
+                            }
+                        }
+                    } else if state.historyItems.isEmpty {
+                        Text(state.isLoadingHistory ? "Loading history…" : "No summaries yet.")
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
+                            .padding(.vertical, 24)
                     } else {
-                        ForEach(state.searchResults) { res in
+                        ForEach(state.historyItems) { item in
+                            let modelName = ModelInfo.formatDisplayName(item.model).name
+                            let subtitle = "\(modelName) · \(item.style.capitalized) · \(item.wordCount)w"
                             historyRow(
-                                id: res.id,
-                                title: res.title,
-                                targetType: res.targetType,
-                                subtitle: res.snippet,
-                                meta: res.createdAt,
-                                tags: res.tags
+                                id: item.id,
+                                title: item.title,
+                                targetType: item.targetType,
+                                subtitle: subtitle,
+                                meta: SrzFormat.relativeDate(item.createdAt),
+                                tags: item.tags
                             )
                         }
                     }
-                } else if state.historyItems.isEmpty {
-                    Text(state.isLoadingHistory ? "Loading history…" : "No summaries yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(state.historyItems) { item in
-                        historyRow(
-                            id: item.id,
-                            title: item.title,
-                            targetType: item.targetType,
-                            subtitle: "\(item.style) · \(item.model) · \(item.wordCount) words",
-                            meta: item.createdAt,
-                            tags: item.tags
-                        )
-                    }
                 }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 12)
             }
-            .listStyle(.plain)
+            .frame(height: 365)
         }
     }
 
@@ -573,22 +911,24 @@ struct PopoverView: View {
         meta: String,
         tags: [String]
     ) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: targetSymbol(targetType))
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-                .padding(.top, 2)
+        let hovered = hoveredHistoryId == id
+        return HStack(alignment: .center, spacing: 9) {
+            Image(systemName: SrzFormat.targetSymbol(targetType))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(SrzFormat.targetTint(targetType))
+                .frame(width: 26, height: 26)
+                .background(SrzFormat.targetTint(targetType).opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 12.5, weight: .medium))
                     .lineLimit(1)
                 Text(subtitle)
-                    .font(.caption2)
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 HStack(spacing: 5) {
-                    Text("#\(id) · \(meta)")
+                    Text(meta)
                     ForEach(tags.prefix(3), id: \.self) { tag in
                         Text("#\(tag)")
                             .foregroundStyle(Color.accentColor)
@@ -598,167 +938,44 @@ struct PopoverView: View {
                 .foregroundStyle(.tertiary)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            HStack(spacing: 4) {
-                Button {
-                    Task { await state.openHistoryItem(id: id, popOut: true) }
-                } label: {
-                    Image(systemName: "uiwindow.split.2x1")
-                }
-                .buttonStyle(.borderless)
-                .help("Open in Reader Window")
+            if hovered {
+                HStack(spacing: 2) {
+                    Button {
+                        Task { await state.openHistoryItem(id: id, popOut: true) }
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10.5))
+                    }
+                    .buttonStyle(SrzSubtleIconButtonStyle(size: 24))
+                    .help("Open in Reader window")
 
-                Button {
-                    state.openHTMLView(id: id)
-                } label: {
-                    Image(systemName: "safari")
+                    Button {
+                        state.openHTMLView(id: id)
+                    } label: {
+                        Image(systemName: "safari")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(SrzSubtleIconButtonStyle(size: 24))
+                    .help("Open styled HTML view")
                 }
-                .buttonStyle(.borderless)
-                .help("Open HTML view")
             }
-            .foregroundStyle(.secondary)
         }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(hovered ? Color.primary.opacity(0.06) : Color.clear)
+        )
         .contentShape(Rectangle())
+        .onHover { hoveredHistoryId = $0 ? id : (hoveredHistoryId == id ? nil : hoveredHistoryId) }
         .onTapGesture {
             Task { await state.openHistoryItem(id: id, popOut: false) }
         }
-        .padding(.vertical, 2)
     }
 
-    // MARK: - Settings Tab
-
-    private var settingsTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                GroupBox("LLM Backend Overrides") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        TextField("Endpoint (default: \(state.configSnapshot?.baseUrl ?? "http://localhost:9931/v1"))", text: $state.endpointOverride)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-
-                        if let profiles = state.configSnapshot?.profiles, !profiles.isEmpty {
-                            Picker("Profile", selection: $state.profileOverride) {
-                                Text("Default").tag("")
-                                ForEach(profiles, id: \.self) { profile in
-                                    Text(profile).tag(profile)
-                                }
-                            }
-                            .font(.caption)
-                        }
-
-                        Picker("Default Style", selection: $state.styleOverride) {
-                            Text("Config default (\(state.configSnapshot?.style ?? "concise"))").tag("")
-                            ForEach(state.availableStyles, id: \.self) { style in
-                                Text(style.capitalized).tag(style)
-                            }
-                        }
-                        .font(.caption)
-
-                        TextField("Default language (optional)", text: $state.langOverride)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-
-                        HStack {
-                            Spacer()
-                            Button("Apply & Reconnect") {
-                                Task {
-                                    await state.loadConfig()
-                                    await state.refreshBackend()
-                                }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(4)
-                }
-
-                GroupBox("Shortcut") {
-                    HStack {
-                        Toggle("Global Hotkey", isOn: $state.hotkeyEnabled)
-                            .font(.caption)
-                        Spacer()
-                        Picker("", selection: $state.hotkeyPreset) {
-                            ForEach(HotKeyPreset.allCases) { preset in
-                                Text(preset.displayTitle).tag(preset)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 90)
-                        .disabled(!state.hotkeyEnabled)
-                    }
-                    .padding(4)
-                }
-
-                GroupBox("srz CLI & Diagnostics") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        TextField("Custom srz path (optional)", text: $state.customSrzPath)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                            .onSubmit { state.refreshBinaryInfo() }
-
-                        HStack {
-                            Text(state.srzVersion ?? "srz not found")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(state.srzVersion == nil ? .red : .secondary)
-                            Spacer()
-                            if let src = state.srzBinarySource {
-                                Text(src.rawValue)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            Button(state.isRunningDoctor ? "Checking…" : "Run Doctor") {
-                                state.refreshBinaryInfo()
-                                Task { await state.runDoctor() }
-                            }
-                            .controlSize(.small)
-                            .disabled(state.isRunningDoctor)
-
-                            Button(state.configSnapshot?.configExists == true ? "Open config.toml" : "Init Config") {
-                                state.openOrInitConfig()
-                            }
-                            .controlSize(.small)
-
-                            Button("Dashboard") {
-                                state.openDashboard()
-                            }
-                            .controlSize(.small)
-                        }
-
-                        if let report = state.doctorReport {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("• LLM: \(report.llm.reachable ? "OK" : "Offline") · \(report.llm.capabilities.map { "\($0.backendKind), n_ctx=\($0.nCtx)" } ?? report.llm.endpoint)")
-                                Text("• Hardware: \(report.hardware.device) (\(String(format: "%.0f GB", report.hardware.totalMemoryGb)), rec \(report.hardware.recommendedContextDisplay))")
-                                Text("• Database: \(report.database.healthy ? "Healthy" : "Error") (\(report.database.totalSummaries) summaries)")
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 2)
-                        }
-
-                        if let notice = state.statusNotice {
-                            Text(notice).font(.caption2).foregroundStyle(.red)
-                        }
-                    }
-                    .padding(4)
-                }
-
-                HStack {
-                    Spacer()
-                    Button("Quit srz") {
-                        NSApplication.shared.terminate(nil)
-                    }
-                    .controlSize(.small)
-                }
-            }
-            .padding(12)
-        }
-    }
-
-    // MARK: - Helpers
+    // MARK: - Drop Handling
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
@@ -813,15 +1030,11 @@ struct PopoverView: View {
         }
         return false
     }
+}
 
-    private func targetSymbol(_ type: String) -> String {
-        switch type {
-        case "youtube": "play.rectangle"
-        case "web": "globe"
-        case "file": "doc.text"
-        case "book": "book"
-        case "news": "newspaper"
-        default: "text.alignleft"
-        }
+private struct PopoverHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 300
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }

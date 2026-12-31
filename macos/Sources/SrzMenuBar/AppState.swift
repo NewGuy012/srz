@@ -15,12 +15,9 @@ struct QAMessage: Identifiable, Sendable, Equatable {
     let reasoning: String?
 }
 
-enum PopoverTab: String, CaseIterable, Identifiable {
-    case summarize = "Summarize"
-    case history = "History"
-    case settings = "Settings"
-
-    var id: String { rawValue }
+enum PopoverRoute: Equatable {
+    case home
+    case history
 }
 
 enum ServerState: Equatable {
@@ -45,11 +42,13 @@ final class AppState {
 
     let runner = SrzRunner()
     var onRequestPopOut: (() -> Void)?
+    var onRequestSettings: (() -> Void)?
+    var onPreferredHeightChange: ((CGFloat) -> Void)?
     var onStatusIconChange: ((Bool) -> Void)?
     var onHotKeyChange: ((Bool, HotKeyPreset) -> Void)?
 
     // Navigation
-    var selectedTab: PopoverTab = .summarize
+    var route: PopoverRoute = .home
     var inputFocusToken = 0
 
     // Persisted overrides (UserDefaults; never writes config.toml)
@@ -160,6 +159,23 @@ final class AppState {
             ?? "http://localhost:9931/v1"
     }
 
+    var preferredModelLabel: String {
+        switch serverState {
+        case .checking:
+            "Connecting…"
+        case .unreachable:
+            "Offline"
+        case .connected(let models, let active):
+            if let active, let match = models.first(where: { $0.id == active }) {
+                match.displayName
+            } else if let active {
+                ModelInfo.formatDisplayName(active).name
+            } else {
+                "Auto"
+            }
+        }
+    }
+
     var availableStyles: [String] {
         var list = ["concise", "bullets", "detailed"]
         for custom in configSnapshot?.customStyles ?? [] {
@@ -182,6 +198,28 @@ final class AppState {
 
     var detectedInputKind: InputClassifier.DetectedKind {
         InputClassifier.classify(rawInput: inputText, mode: inputMode)
+    }
+
+    var hasActiveOptions: Bool {
+        InputClassifier.trimmedNonEmpty(focusText) != nil
+            || InputClassifier.trimmedNonEmpty(langOverride) != nil
+            || InputClassifier.trimmedNonEmpty(tagsText) != nil
+            || noCache
+    }
+
+    var hasAnyActiveContent: Bool {
+        isStreaming || activeSummary != nil || !streamingMarkdown.isEmpty || activeError != nil
+    }
+
+    var inputPlaceholder: String {
+        switch inputMode {
+        case .auto: "Paste URL, text, or drop a file…"
+        case .web: "Paste a webpage or YouTube URL…"
+        case .document: "Drop or choose a file path…"
+        case .book: "Enter a book title…"
+        case .news: "Enter a topic or pick @bundle…"
+        case .stdin: "Paste or type text to summarize…"
+        }
     }
 
     var summarizeOptions: SummarizeOptions {
@@ -291,7 +329,7 @@ final class AppState {
         }
         inputText = text
         inputMode = .auto
-        selectedTab = .summarize
+        route = .home
         summarize()
     }
 
@@ -385,6 +423,15 @@ final class AppState {
             }
         }
         summarize(forceNoCache: true)
+    }
+
+    func clearActiveSummary() {
+        cancelSummarize()
+        resetQA()
+        activeSummary = nil
+        streamingMarkdown = ""
+        streamingThinking = ""
+        activeError = nil
     }
 
     func cancelSummarize() {
@@ -545,7 +592,7 @@ final class AppState {
             if popOut {
                 onRequestPopOut?()
             } else {
-                selectedTab = .summarize
+                route = .home
             }
         } catch {
             historyError = error.localizedDescription
@@ -628,6 +675,17 @@ final class AppState {
         if panel.runModal() == .OK, let url = panel.url {
             inputText = url.path
             inputMode = .document
+        }
+    }
+
+    func chooseCustomBinary() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            customSrzPath = url.path
+            refreshBinaryInfo()
         }
     }
 
