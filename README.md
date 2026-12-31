@@ -93,13 +93,27 @@ brew install NewGuy012/tap/srz
 cargo install --path .
 ```
 
-**macOS Menu Bar App** (macOS 14+, Swift 6 / Xcode):
+## 🍎 macOS Menu Bar App
+
+A lightweight, native SwiftUI menu bar companion (`srz.app`, zero external Swift dependencies) inspired by [Llama-macOS](https://github.com/ggml-org/Llama-macOS) that bundles `srz` and connects to your local LLM server out of the box.
+
+<p align="center">
+  <img src="assets/macos-menubar.png" alt="srz macOS menu bar app showing quick input, recent history, live Markdown summary, and follow-up Q&A" width="760">
+</p>
+
+- ⚡ **Instant access**: Lives quietly in your menu bar (no Dock icon) with a zero-permission global shortcut (`⌥⌘S`) and drag-and-drop for URLs, PDFs, or text.
+- 🧭 **Smart Auto mode**: Detects webpages, YouTube videos, files, or text—and asks inline when a short phrase, bare domain, or missing path is ambiguous.
+- 💬 **Live streaming & grounded Q&A**: Renders Markdown and collapsible thinking traces as tokens arrive, with inline follow-up Q&A and a pop-out **Reader** window.
+- 📚 **Inline History & Settings**: Search saved summaries, switch loaded models on the fly, run `srz doctor`, or open your `config.toml` and HTML dashboard directly from the popover.
+
+**Build & install locally** (macOS 14+, Swift 6 / Xcode):
 
 ```bash
 ./scripts/build-macos-app.sh --install --open
 ```
 
-Bundles `srz` into a lightweight ad-hoc signed `/Applications/srz.app` (`⌥⌘S` global shortcut, live streaming, history search, and grounded follow-up Q&A) that connects to [Llama-macOS](https://github.com/ggml-org/Llama-macOS) or any configured endpoint.
+> [!TIP]
+> Pass `--skip-rust` on Swift-only rebuilds to reuse `target/release/srz`. The app stores UI overrides in `UserDefaults` and never modifies `~/.config/srz/config.toml`.
 
 ## ⚙️ Configure an LLM Backend
 
