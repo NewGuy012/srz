@@ -177,3 +177,20 @@ import Testing
     #expect(mistral.name == "mistral")
     #expect(mistral.detail == nil)
 }
+
+@Test func detectsAmbiguousAutoInputs() {
+    let exists: (String) -> Bool = { $0 == "/tmp/notes.pdf" }
+
+    #expect(InputClassifier.detectAmbiguity(rawInput: "https://example.com/post", mode: .auto, fileExists: exists) == nil)
+    #expect(InputClassifier.detectAmbiguity(rawInput: "/tmp/notes.pdf", mode: .auto, fileExists: exists) == nil)
+    #expect(InputClassifier.detectAmbiguity(rawInput: "Dune", mode: .book, fileExists: exists) == nil)
+    #expect(InputClassifier.detectAmbiguity(rawInput: "This is a complete sentence describing something clearly.", mode: .auto, fileExists: exists) == nil)
+    #expect(InputClassifier.detectAmbiguity(rawInput: "Line one\nLine two", mode: .auto, fileExists: exists) == nil)
+
+    #expect(InputClassifier.detectAmbiguity(rawInput: "example.com/post", mode: .auto, fileExists: exists) == .bareDomain(suggestedURL: "https://example.com/post"))
+    #expect(InputClassifier.detectAmbiguity(rawInput: "~/missing.pdf", mode: .auto, fileExists: exists) == .missingFile(path: InputClassifier.expandTilde("~/missing.pdf")))
+    #expect(InputClassifier.detectAmbiguity(rawInput: "file:///tmp/nope.pdf", mode: .auto, fileExists: exists) == .missingFile(path: "/tmp/nope.pdf"))
+    #expect(InputClassifier.detectAmbiguity(rawInput: "Dune", mode: .auto, fileExists: exists) == .shortPhrase)
+    #expect(InputClassifier.detectAmbiguity(rawInput: "rust", mode: .auto, fileExists: exists) == .shortPhrase)
+    #expect(InputClassifier.detectAmbiguity(rawInput: "paper.pdf", mode: .auto, fileExists: exists) != .bareDomain(suggestedURL: "https://paper.pdf"))
+}

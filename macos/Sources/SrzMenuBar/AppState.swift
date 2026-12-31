@@ -107,6 +107,7 @@ final class AppState {
     var streamingThinking = ""
     var activeSummary: SummaryOutcome?
     var activeError: String?
+    var pendingClarification: InputClassifier.Ambiguity?
 
     // Follow-up Q&A state
     var chatId: Int64?
@@ -333,12 +334,28 @@ final class AppState {
         summarize()
     }
 
-    func summarize(forceNoCache: Bool = false) {
+    func resolveClarification(as mode: InputMode, rewrittenInput: String? = nil) {
+        pendingClarification = nil
+        if let rewrittenInput {
+            inputText = rewrittenInput
+        }
+        inputMode = mode
+        summarize(forceNoCache: false, bypassClarification: true)
+    }
+
+    func summarize(forceNoCache: Bool = false, bypassClarification: Bool = false) {
         let raw = inputText
         guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             activeError = "Paste a URL, file path, book title, news topic, or text to summarize."
             return
         }
+
+        if !bypassClarification, let ambiguity = InputClassifier.detectAmbiguity(rawInput: raw, mode: inputMode) {
+            pendingClarification = ambiguity
+            activeError = nil
+            return
+        }
+        pendingClarification = nil
 
         cancelSummarize()
         cancelAsk()
@@ -432,6 +449,7 @@ final class AppState {
         streamingMarkdown = ""
         streamingThinking = ""
         activeError = nil
+        pendingClarification = nil
     }
 
     func cancelSummarize() {

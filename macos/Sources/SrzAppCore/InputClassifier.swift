@@ -118,6 +118,70 @@ public enum InputClassifier {
         }
     }
 
+    public enum Ambiguity: Sendable, Equatable {
+        case bareDomain(suggestedURL: String)
+        case missingFile(path: String)
+        case shortPhrase
+    }
+
+    private static let documentExtensions: Set<String> = [
+        "pdf", "epub", "docx", "doc", "txt", "md", "markdown", "rtf", "csv", "html", "htm", "json", "xml",
+    ]
+
+    public static func detectAmbiguity(
+        rawInput: String,
+        mode: InputMode,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> Ambiguity? {
+        guard mode == .auto else { return nil }
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isHTTPURL(trimmed) else { return nil }
+
+        let singleLine = !trimmed.contains("\n") && !trimmed.contains("\r")
+        if singleLine {
+            let lower = trimmed.lowercased()
+            let looksLikePath = lower.hasPrefix("file://")
+                || trimmed.hasPrefix("/")
+                || trimmed.hasPrefix("~/")
+                || trimmed.hasPrefix("./")
+                || trimmed.hasPrefix("../")
+            if looksLikePath {
+                if let path = normalizeFilePath(trimmed), !fileExists(path) {
+                    return .missingFile(path: path)
+                }
+                return nil
+            }
+        }
+
+        if let path = normalizeFilePath(trimmed), fileExists(path) {
+            return nil
+        }
+
+        if singleLine && !trimmed.contains(where: \.isWhitespace) && trimmed.contains(".") {
+            let hostPart = trimmed.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first.map(String.init) ?? trimmed
+            let labels = hostPart.split(separator: ".", omittingEmptySubsequences: false)
+            if labels.count >= 2,
+               let tld = labels.last?.lowercased(),
+               !documentExtensions.contains(tld),
+               tld.count >= 2,
+               tld.allSatisfy(\.isLetter),
+               labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" } })
+            {
+                return .bareDomain(suggestedURL: "https://\(trimmed)")
+            }
+        }
+
+        if singleLine && trimmed.count <= 80 {
+            let words = trimmed.split(whereSeparator: \.isWhitespace)
+            let endsSentence = trimmed.last.map { ".!?".contains($0) } ?? false
+            if (1...6).contains(words.count) && !endsSentence {
+                return .shortPhrase
+            }
+        }
+
+        return nil
+    }
+
     public static func appendGlobalFlags(to args: inout [String], options: SummarizeOptions) {
         if let baseURL = trimmedNonEmpty(options.baseURL) {
             args.append(contentsOf: ["--base-url", baseURL])

@@ -10,15 +10,30 @@ struct ReaderWindowView: View {
     var body: some View {
         Group {
             if !state.hasAnyActiveContent && state.qaMessages.isEmpty && !state.isAsking {
-                ContentUnavailableView(
-                    "No Summary Open",
-                    systemImage: "doc.text.magnifyingglass",
-                    description: Text("Summarize a link, file, or text from the menu bar popover, or open an entry from History.")
-                )
+                VStack(spacing: 18) {
+                    VStack(spacing: 8) {
+                        BrandMark(size: 28)
+                            .foregroundStyle(.secondary)
+                        Text("Summarize Anything")
+                            .font(.system(size: 20, weight: .semibold))
+                        Text("Paste a URL, text, or drop a file to read and ask follow-up questions.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    SummarizeComposerView(state: state, autoFocus: true)
+                }
+                .frame(maxWidth: 620)
+                .padding(.horizontal, 28)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
+                        SummarizeComposerView(state: state)
+
+                        Divider().opacity(0.35)
+
                         documentHeader
 
                         if let error = state.activeError {
