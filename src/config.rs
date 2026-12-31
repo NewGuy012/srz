@@ -513,6 +513,10 @@ pub enum Commands {
         #[arg(long, value_name = "QUERY", group = "ask_source")]
         library: Option<String>,
 
+        /// Ground Q&A on a specific saved summary by library entry ID
+        #[arg(long, value_name = "ID", group = "ask_source")]
+        id: Option<i64>,
+
         /// Filter or ground Q&A on library summaries matching tag(s)
         #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
         tags: Vec<String>,
@@ -793,8 +797,12 @@ impl Cli {
     }
 
     pub fn stream_mode<'a>(&self, header_title: &'a str) -> crate::llm::StreamMode<'a> {
-        if self.stream && self.output.is_none() && !self.json {
-            crate::llm::StreamMode::Stdout { header_title }
+        if self.stream && self.output.is_none() {
+            if self.json {
+                crate::llm::StreamMode::JsonLines
+            } else {
+                crate::llm::StreamMode::Stdout { header_title }
+            }
         } else {
             crate::llm::StreamMode::Buffered
         }
@@ -904,6 +912,7 @@ impl Cli {
                 book,
                 author,
                 library,
+                id,
                 tags,
                 sources,
                 interactive,
@@ -925,7 +934,8 @@ impl Cli {
                     anyhow::bail!("--sources must be between 1 and {MAX_ASK_SOURCES}");
                 }
                 let norm_tags = crate::db::normalize_tags(tags)?;
-                if !norm_tags.is_empty() && (web.is_some() || document.is_some() || book.is_some())
+                if !norm_tags.is_empty()
+                    && (web.is_some() || document.is_some() || book.is_some() || id.is_some())
                 {
                     anyhow::bail!("--tag can only be used alone or with --library");
                 }
@@ -933,10 +943,11 @@ impl Cli {
                     || document.is_some()
                     || book.is_some()
                     || library.is_some()
+                    || id.is_some()
                     || !norm_tags.is_empty();
                 if has_source && (mgmt_count > 0 || resume.is_some()) {
                     anyhow::bail!(
-                        "Source flags (--web, --document, --book, --library, --tag) cannot be combined with session management flags"
+                        "Source flags (--web, --document, --book, --library, --id, --tag) cannot be combined with session management flags"
                     );
                 }
                 let clean_question = trim_non_empty(question.as_deref()).map(str::to_string);
@@ -946,8 +957,13 @@ impl Cli {
                     );
                 }
 
-                let source = if let Some(id) = resume {
-                    AskSource::Resume(*id)
+                let source = if let Some(res_id) = resume {
+                    AskSource::Resume(*res_id)
+                } else if let Some(lib_id) = id {
+                    if *lib_id <= 0 {
+                        anyhow::bail!("--id must be greater than 0");
+                    }
+                    AskSource::LibraryId(*lib_id)
                 } else if let Some(url) = web {
                     AskSource::Web(validate_http_url("`--web`", url)?.to_string())
                 } else if let Some(path) = document {
@@ -971,10 +987,11 @@ impl Cli {
                     AskSource::Latest
                 };
 
+                let is_interactive = *interactive || (resume.is_some() && clean_question.is_none());
                 Ok(ResolvedAction::Ask {
                     source,
                     question: clean_question,
-                    interactive: *interactive || resume.is_some(),
+                    interactive: is_interactive,
                     list_chats: *chats,
                     show_chat: *show_chat,
                     delete_chat: *delete_chat,

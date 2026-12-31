@@ -106,7 +106,23 @@ struct ResponseMessage {
 #[derive(Clone, Copy)]
 pub enum StreamMode<'a> {
     Stdout { header_title: &'a str },
+    JsonLines,
     Buffered,
+}
+
+#[derive(Serialize)]
+struct JsonStreamEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    text: &'a str,
+}
+
+fn emit_json_stream_event(kind: &str, text: &str) {
+    if let Ok(line) = serde_json::to_string(&JsonStreamEvent { kind, text }) {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
 }
 
 pub struct LlmOutput {
@@ -319,7 +335,7 @@ impl SseStreamState {
         if let Some(reasoning) = reasoning_delta
             && !reasoning.is_empty()
             && !self.started_visible
-            && self.append_reasoning_delta(reasoning, false, pb)
+            && self.append_reasoning_delta(reasoning, false, pb, mode)
         {
             return true;
         }
@@ -370,7 +386,7 @@ impl SseStreamState {
             if matches!(self.thinking, ThinkingState::Thinking { in_tag: true }) {
                 if let Some(end_idx) = rest.find("</think>") {
                     if !rest[..end_idx].is_empty()
-                        && self.append_reasoning_delta(&rest[..end_idx], true, pb)
+                        && self.append_reasoning_delta(&rest[..end_idx], true, pb, mode)
                     {
                         return true;
                     }
@@ -379,7 +395,7 @@ impl SseStreamState {
                     continue;
                 }
                 let emit = self.hold_trailing_tag(rest, "</think>");
-                if !emit.is_empty() && self.append_reasoning_delta(emit, true, pb) {
+                if !emit.is_empty() && self.append_reasoning_delta(emit, true, pb, mode) {
                     return true;
                 }
                 break;
@@ -431,7 +447,7 @@ impl SseStreamState {
         if !self.pending_tag.is_empty() {
             let leftover = std::mem::take(&mut self.pending_tag);
             if matches!(self.thinking, ThinkingState::Thinking { in_tag: true }) {
-                let _ = self.append_reasoning_delta(&leftover, true, pb);
+                let _ = self.append_reasoning_delta(&leftover, true, pb, mode);
             } else {
                 let _ = self.try_append_content_delta(&leftover, pb, spinner_label, mode);
             }
@@ -459,6 +475,7 @@ impl SseStreamState {
         text: &str,
         in_tag: bool,
         pb: &crate::ui::ProgressBar,
+        mode: StreamMode<'_>,
     ) -> bool {
         if self.reasoning_buf.len().saturating_add(text.len()) > MAX_CONTENT_BUFFER_BYTES {
             self.truncated = true;
@@ -473,6 +490,11 @@ impl SseStreamState {
             self.thinking_start = Some(now);
         }
         self.reasoning_buf.push_str(text);
+
+        if matches!(mode, StreamMode::JsonLines) {
+            emit_json_stream_event("thinking", text);
+            return false;
+        }
 
         if (!pb.is_hidden() || self.show_thinking_stream) && !Ui::is_quiet() {
             if self.show_thinking_stream {
@@ -531,7 +553,7 @@ impl SseStreamState {
                 format_duration_short(started.elapsed())
             );
             match mode {
-                StreamMode::Buffered => pb.println(thought_line),
+                StreamMode::Buffered | StreamMode::JsonLines => pb.println(thought_line),
                 StreamMode::Stdout { .. } => {
                     pb.finish_and_clear();
                     eprintln!("{thought_line}");
@@ -584,6 +606,9 @@ impl SseStreamState {
                     renderer.feed(text_to_emit);
                 }
                 self.needs_stdout_flush = true;
+            }
+            StreamMode::JsonLines => {
+                emit_json_stream_event("delta", text_to_emit);
             }
             StreamMode::Buffered => {
                 if is_first && !spinner_label.trim().is_empty() {
@@ -903,6 +928,27 @@ mod tests {
         mid.finish_stream(&pb, "T", StreamMode::Buffered);
         assert_eq!(mid.content_buf, "Say <think>x</think>");
         assert!(mid.reasoning_buf.is_empty());
+
+        let event = serde_json::to_value(JsonStreamEvent {
+            kind: "thinking",
+            text: "plan",
+        })
+        .unwrap();
+        assert_eq!(
+            event,
+            serde_json::json!({"type": "thinking", "text": "plan"})
+        );
+
+        let mut js_state = SseStreamState::default();
+        assert!(!js_state.process_line(
+            br#"data: {"choices":[{"delta":{"reasoning":"r","content":"hi"}}]}"#,
+            &pb,
+            "",
+            StreamMode::JsonLines,
+        ));
+        js_state.finish_stream(&pb, "", StreamMode::JsonLines);
+        assert_eq!(js_state.reasoning_buf, "r");
+        assert_eq!(js_state.content_buf, "hi");
 
         let mut err_state = SseStreamState::default();
         assert!(feed(

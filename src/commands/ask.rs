@@ -1,6 +1,8 @@
 use crate::cache::Cache;
 use crate::chunker::{count_tokens, fits_within};
-use crate::commands::{LazyScraper, join2, print_execution_error, print_json, read_line_bounded};
+use crate::commands::{
+    LazyScraper, join2, print_execution_error, print_json, print_json_line, read_line_bounded,
+};
 use crate::config::{AskSource, Cli, PagingMode};
 use crate::db::Database;
 use crate::engine::compressor::{select_multi_source_context_bm25, select_relevant_context_bm25};
@@ -549,7 +551,7 @@ pub(super) async fn handle_ask(
         )
     });
 
-    let is_interactive = interactive || question.is_none() || is_resume;
+    let is_interactive = interactive || question.is_none();
     let mut session_ctx = AskSessionContext {
         title: &title,
         safe_title: &safe_title,
@@ -878,16 +880,26 @@ async fn ask_turn(
             "answer": output.content,
             "chat_id": ctx.chat_id,
         });
-        if let AskCorpus::Multi(sources) = ctx.corpus
-            && let Some(obj) = payload.as_object_mut()
-        {
-            let source_refs: Vec<serde_json::Value> = sources
-                .iter()
-                .map(|(id, title, _)| serde_json::json!({"id": id, "title": title}))
-                .collect();
-            obj.insert("sources".into(), serde_json::Value::Array(source_refs));
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(reasoning) = &output.reasoning {
+                obj.insert(
+                    "reasoning".into(),
+                    serde_json::Value::String(reasoning.clone()),
+                );
+            }
+            if let AskCorpus::Multi(sources) = ctx.corpus {
+                let source_refs: Vec<serde_json::Value> = sources
+                    .iter()
+                    .map(|(id, title, _)| serde_json::json!({"id": id, "title": title}))
+                    .collect();
+                obj.insert("sources".into(), serde_json::Value::Array(source_refs));
+            }
         }
-        print_json(&payload)?;
+        if ctx.args.stream && ctx.args.output.is_none() {
+            print_json_line(&serde_json::json!({ "type": "result", "data": payload }))?;
+        } else {
+            print_json(&payload)?;
+        }
     } else if ctx.single_turn_paging.is_some()
         && let Some(output_path) = &ctx.args.output
     {

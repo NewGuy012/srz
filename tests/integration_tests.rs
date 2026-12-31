@@ -157,6 +157,24 @@ fn test_cli_action_resolution_and_validation() {
             false,
         ),
         ("srz ask --resume 42", AskSource::Resume(42), None, true),
+        (
+            "srz ask --resume 42 Follow-up?",
+            AskSource::Resume(42),
+            Some("Follow-up?"),
+            false,
+        ),
+        (
+            "srz ask --resume 42 -i Follow-up?",
+            AskSource::Resume(42),
+            Some("Follow-up?"),
+            true,
+        ),
+        (
+            "srz ask --id 7 Summary?",
+            AskSource::LibraryId(7),
+            Some("Summary?"),
+            false,
+        ),
     ] {
         check_cmd(
             cmd,
@@ -193,6 +211,8 @@ fn test_cli_action_resolution_and_validation() {
     for bad_resolve in [
         "srz book Dune --style super-long",
         "srz ask --web https://a.com --tag rust",
+        "srz ask --id 0 Summary?",
+        "srz ask --id 7 --tag rust",
         "srz ask --tag rust --resume 1",
     ] {
         assert!(
@@ -222,6 +242,11 @@ fn test_cli_global_flags_and_stream_mode() {
     ));
     assert!(matches!(
         Cli::parse_from(["srz", "book", "Dune", "--stream", "--json"]).stream_mode("Dune"),
+        StreamMode::JsonLines
+    ));
+    assert!(matches!(
+        Cli::parse_from(["srz", "book", "Dune", "--stream", "--json", "-o", "out.md"])
+            .stream_mode("Dune"),
         StreamMode::Buffered
     ));
 }

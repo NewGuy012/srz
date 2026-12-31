@@ -1,5 +1,7 @@
 use crate::cache::{Cache, CachedSummary};
-use crate::commands::{open_db_or_warn, print_json, read_line_bounded, update_index_dashboard};
+use crate::commands::{
+    open_db_or_warn, print_json, print_json_line, read_line_bounded, update_index_dashboard,
+};
 use crate::config::{Cli, NewsTarget, NewsTimeframe};
 use crate::db::NewSummaryRecord;
 use crate::engine::prompts::truncate_words_preserving_lines;
@@ -27,6 +29,8 @@ const MAX_STDIN_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub(super) struct SummaryOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
     pub title: String,
     pub author: Option<String>,
     pub url: Option<String>,
@@ -62,6 +66,7 @@ impl SummaryOutcome {
         }
         let cache_key = cache_key.filter(|_| !output.truncated);
         Self {
+            id: None,
             title,
             author,
             url,
@@ -86,6 +91,7 @@ impl SummaryOutcome {
         fallback_url: Option<String>,
     ) -> Self {
         Self {
+            id: (cached.id > 0).then_some(cached.id),
             title: cached.title,
             author: cached.author,
             url: cached.url.or(fallback_url),
@@ -106,6 +112,7 @@ impl SummaryOutcome {
 
     pub(super) fn from_library_item(item: crate::db::LibraryItem) -> Self {
         Self {
+            id: Some(item.meta.id),
             title: item.meta.title,
             author: item.meta.author,
             url: item.meta.url,
@@ -904,7 +911,7 @@ pub(super) fn save_output_file(path: &Path, label: &str, bytes: &[u8]) -> Result
 }
 
 pub(super) fn present_summary_outcome(
-    outcome: SummaryOutcome,
+    mut outcome: SummaryOutcome,
     args: &Cli,
     cache: &Cache,
     model: &str,
@@ -931,10 +938,9 @@ pub(super) fn present_summary_outcome(
             reasoning: outcome.reasoning.as_deref(),
             tags: &outcome.tags,
         };
-        if let Err(err) =
-            db.record_summary(&record, outcome.cache_key.as_deref(), opts_fp.as_deref())
-        {
-            Ui::warn(&format!("Failed to save summary to database: {err:#}"));
+        match db.record_summary(&record, outcome.cache_key.as_deref(), opts_fp.as_deref()) {
+            Ok(id) => outcome.id = Some(id),
+            Err(err) => Ui::warn(&format!("Failed to save summary to database: {err:#}")),
         }
         if args.open
             && let Err(err) = update_index_dashboard(&db, cache)
@@ -944,7 +950,11 @@ pub(super) fn present_summary_outcome(
     }
 
     if args.json {
-        print_json(&outcome)?;
+        if args.stream && args.output.is_none() {
+            print_json_line(&serde_json::json!({ "type": "result", "data": &outcome }))?;
+        } else {
+            print_json(&outcome)?;
+        }
     } else if let Some(output_path) = &args.output {
         let content = if is_html_path(output_path) {
             std::borrow::Cow::Owned(render_html_document_with_reasoning(
@@ -1034,6 +1044,7 @@ mod tests {
         args.model = Some("gemma-4".to_string());
 
         let outcome = SummaryOutcome {
+            id: None,
             target_type: "web".to_string(),
             title: "Example JSON Summary".to_string(),
             author: None,
@@ -1067,6 +1078,13 @@ mod tests {
         let db = cache.open_database().unwrap();
         let stats = db.get_stats().unwrap();
         assert_eq!(stats.total_summaries, 1);
+        assert_eq!(cached.id, 1);
+        let lib_item = db.get_library_item_by_id(cached.id).unwrap().unwrap();
+        assert_eq!(SummaryOutcome::from_library_item(lib_item).id, Some(1));
+        assert_eq!(
+            SummaryOutcome::from_cached("web", cached.clone(), None).id,
+            Some(1)
+        );
         drop(db);
 
         // Fresh summary must still be persisted even if `--output` write fails.
@@ -1080,6 +1098,7 @@ mod tests {
         .unwrap();
         fail_args.model = Some("gemma-4".to_string());
         let outcome2 = SummaryOutcome {
+            id: None,
             target_type: "web".to_string(),
             title: "Persisted On Write Error".to_string(),
             author: None,

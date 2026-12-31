@@ -44,6 +44,13 @@ pub(super) fn print_json<T: Serialize>(val: &T) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn print_json_line<T: Serialize>(val: &T) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", serde_json::to_string(val)?)?;
+    out.flush()?;
+    Ok(())
+}
+
 pub(super) fn init_llm(args: &Cli) -> Result<crate::llm::LlmClient> {
     crate::llm::LlmClient::from_cli(args).context("Failed to initialize LLM client")
 }
@@ -284,6 +291,27 @@ fn handle_config(
             }
         }
         ConfigSubcommand::Show => {
+            if args.json {
+                let path = config_path
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(Config::default_config_path);
+                let opts = args.prompt_options();
+                return print_json(&serde_json::json!({
+                    "base_url": args.base_url,
+                    "model": args.model,
+                    "style": args.style,
+                    "lang": opts.lang,
+                    "focus": opts.focus,
+                    "max_tokens": args.effective_max_tokens(),
+                    "context_window": args.context_window,
+                    "active_profile": args.profile,
+                    "config_path": path,
+                    "config_exists": path.exists(),
+                    "profiles": crate::config::sorted_keys(&config.profiles),
+                    "custom_styles": crate::config::sorted_keys(&config.styles),
+                    "feed_bundles": crate::config::sorted_keys(&config.feeds),
+                }));
+            }
             println!("# Active srz Configuration");
             println!("base_url = {:?}", args.base_url);
             println!(
