@@ -511,7 +511,6 @@ final class AppState {
         askTask = Task {
             do {
                 var finalAnswer: String?
-                var finalReasoning: String?
                 let stream = runner.streamEvents(
                     args: args,
                     stdin: nil,
@@ -527,7 +526,6 @@ final class AppState {
                     case .result(let outcome):
                         if let cid = outcome.chatId { chatId = cid }
                         finalAnswer = outcome.answer
-                        finalReasoning = outcome.reasoning
                     }
                 }
                 let answerText = finalAnswer ?? streamingAnswer
@@ -535,7 +533,7 @@ final class AppState {
                     qaMessages.append(QAMessage(
                         role: .assistant,
                         content: answerText,
-                        reasoning: finalReasoning ?? (streamingAskThinking.isEmpty ? nil : streamingAskThinking)
+                        reasoning: streamingAskThinking.isEmpty ? nil : streamingAskThinking
                     ))
                 }
                 streamingAnswer = ""

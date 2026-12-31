@@ -67,7 +67,7 @@ public struct SummarizeOptions: Sendable, Equatable {
     }
 }
 
-public struct SummaryOutcome: Codable, Sendable, Equatable, Identifiable {
+public struct SummaryOutcome: Decodable, Sendable, Equatable, Identifiable {
     public let id: Int64?
     public let title: String
     public let author: String?
@@ -76,150 +76,49 @@ public struct SummaryOutcome: Codable, Sendable, Equatable, Identifiable {
     public let summary: String
     public let reasoning: String?
     public let wordCount: Int
-    public let promptTokens: Int?
-    public let completionTokens: Int?
     public let durationMs: UInt64
     public let tokensPerSecond: Double?
-    public let cached: Bool
-    public let tags: [String]
+    public let cached: Bool?
 
-    public init(
-        id: Int64? = nil,
-        title: String,
-        author: String? = nil,
-        url: String? = nil,
-        targetType: String,
-        summary: String,
-        reasoning: String? = nil,
-        wordCount: Int = 0,
-        promptTokens: Int? = nil,
-        completionTokens: Int? = nil,
-        durationMs: UInt64 = 0,
-        tokensPerSecond: Double? = nil,
-        cached: Bool = false,
-        tags: [String] = []
-    ) {
-        self.id = id
-        self.title = title
-        self.author = author
-        self.url = url
-        self.targetType = targetType
-        self.summary = summary
-        self.reasoning = reasoning
-        self.wordCount = wordCount
-        self.promptTokens = promptTokens
-        self.completionTokens = completionTokens
-        self.durationMs = durationMs
-        self.tokensPerSecond = tokensPerSecond
-        self.cached = cached
-        self.tags = tags
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(Int64.self, forKey: .id)
-        title = try c.decode(String.self, forKey: .title)
-        author = try c.decodeIfPresent(String.self, forKey: .author)
-        url = try c.decodeIfPresent(String.self, forKey: .url)
-        targetType = try c.decode(String.self, forKey: .targetType)
-        summary = try c.decode(String.self, forKey: .summary)
-        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
-        wordCount = try c.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
-        promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens)
-        completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens)
-        durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs) ?? 0
-        tokensPerSecond = try c.decodeIfPresent(Double.self, forKey: .tokensPerSecond)
-        cached = try c.decodeIfPresent(Bool.self, forKey: .cached) ?? false
-        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
-    }
+    // `srz --json show` omits `cached` because LibraryItem only carries saved metadata.
+    public var isCached: Bool { cached ?? false }
 }
 
-public struct AskSourceRef: Codable, Sendable, Equatable, Identifiable {
-    public let id: Int64
-    public let title: String
-}
-
-public struct AskOutcome: Codable, Sendable, Equatable {
-    public let title: String
-    public let question: String
+public struct AskOutcome: Decodable, Sendable, Equatable {
     public let answer: String
-    public let reasoning: String?
     public let chatId: Int64?
-    public let sources: [AskSourceRef]?
 }
 
-public struct HistoryEntry: Codable, Sendable, Equatable, Identifiable {
+public struct HistoryEntry: Decodable, Sendable, Equatable, Identifiable {
     public let id: Int64
     public let targetType: String
     public let title: String
-    public let author: String?
-    public let url: String?
     public let style: String
     public let model: String
     public let wordCount: Int
-    public let promptTokens: Int?
-    public let completionTokens: Int?
-    public let durationMs: UInt64
-    public let tokensPerSecond: Double?
     public let createdAt: String
-    public let tags: [String]
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(Int64.self, forKey: .id)
-        targetType = try c.decode(String.self, forKey: .targetType)
-        title = try c.decode(String.self, forKey: .title)
-        author = try c.decodeIfPresent(String.self, forKey: .author)
-        url = try c.decodeIfPresent(String.self, forKey: .url)
-        style = try c.decode(String.self, forKey: .style)
-        model = try c.decode(String.self, forKey: .model)
-        wordCount = try c.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
-        promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens)
-        completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens)
-        durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs) ?? 0
-        tokensPerSecond = try c.decodeIfPresent(Double.self, forKey: .tokensPerSecond)
-        createdAt = try c.decode(String.self, forKey: .createdAt)
-        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
-    }
+    public let tags: [String]?
 }
 
-public struct SearchResult: Codable, Sendable, Equatable, Identifiable {
+public struct SearchResult: Decodable, Sendable, Equatable, Identifiable {
     public let id: Int64
     public let targetType: String
     public let title: String
-    public let author: String?
-    public let url: String?
     public let snippet: String
     public let createdAt: String
-    public let tags: [String]
-    public let score: Double?
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(Int64.self, forKey: .id)
-        targetType = try c.decode(String.self, forKey: .targetType)
-        title = try c.decode(String.self, forKey: .title)
-        author = try c.decodeIfPresent(String.self, forKey: .author)
-        url = try c.decodeIfPresent(String.self, forKey: .url)
-        snippet = try c.decode(String.self, forKey: .snippet)
-        createdAt = try c.decode(String.self, forKey: .createdAt)
-        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
-        score = try c.decodeIfPresent(Double.self, forKey: .score)
-    }
+    public let tags: [String]?
 }
 
-public struct ModelInfo: Codable, Sendable, Equatable, Identifiable {
-    public struct Status: Codable, Sendable, Equatable {
+public struct ModelInfo: Decodable, Sendable, Equatable, Identifiable {
+    public struct Status: Decodable, Sendable, Equatable {
         public let value: String?
     }
 
-    public struct Meta: Codable, Sendable, Equatable {
+    public struct Meta: Decodable, Sendable, Equatable {
         public let nCtx: Int?
     }
 
     public let id: String
-    public let ownedBy: String?
-    public let aliases: [String]
     public let status: Status?
     public let meta: Meta?
     public let contextLength: Int?
@@ -311,28 +210,12 @@ public struct ModelInfo: Codable, Sendable, Equatable, Identifiable {
         let detail = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
         return (displayStem, detail)
     }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        ownedBy = try c.decodeIfPresent(String.self, forKey: .ownedBy)
-        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
-        status = try c.decodeIfPresent(Status.self, forKey: .status)
-        meta = try c.decodeIfPresent(Meta.self, forKey: .meta)
-        contextLength = try c.decodeIfPresent(Int.self, forKey: .contextLength)
-        maxModelLen = try c.decodeIfPresent(Int.self, forKey: .maxModelLen)
-    }
 }
 
-public struct ConfigSnapshot: Codable, Sendable, Equatable {
+public struct ConfigSnapshot: Decodable, Sendable, Equatable {
     public let baseUrl: String
     public let model: String?
     public let style: String
-    public let lang: String?
-    public let focus: String?
-    public let maxTokens: Int
-    public let contextWindow: Int?
-    public let activeProfile: String?
     public let configPath: String
     public let configExists: Bool
     public let profiles: [String]
@@ -340,52 +223,32 @@ public struct ConfigSnapshot: Codable, Sendable, Equatable {
     public let feedBundles: [String]
 }
 
-public struct DoctorReport: Codable, Sendable, Equatable {
-    public struct Hardware: Codable, Sendable, Equatable {
+public struct DoctorReport: Decodable, Sendable, Equatable {
+    public struct Hardware: Decodable, Sendable, Equatable {
         public let device: String
         public let totalMemoryGb: Double
-        public let tier: String
-        public let recommendedContext: Int
         public let recommendedContextDisplay: String
     }
 
-    public struct Capabilities: Codable, Sendable, Equatable {
-        public let endpoint: String
-        public let modelId: String
+    public struct Capabilities: Decodable, Sendable, Equatable {
         public let nCtx: Int
         public let backendKind: String
     }
 
-    public struct LLM: Codable, Sendable, Equatable {
+    public struct LLM: Decodable, Sendable, Equatable {
         public let endpoint: String
         public let reachable: Bool
-        public let latencyMs: UInt64?
-        public let configuredModel: String?
-        public let resolvedModel: String?
-        public let modelAvailable: Bool
-        public let availableModels: [String]
         public let capabilities: Capabilities?
-        public let error: String?
     }
 
-    public struct Database: Codable, Sendable, Equatable {
-        public let path: String
+    public struct Database: Decodable, Sendable, Equatable {
         public let healthy: Bool
         public let totalSummaries: Int
-        public let error: String?
-    }
-
-    public struct CacheInfo: Codable, Sendable, Equatable {
-        public let dir: String
-        public let healthy: Bool
-        public let filesCount: Int
-        public let sizeBytes: UInt64
     }
 
     public let hardware: Hardware
     public let llm: LLM
     public let database: Database
-    public let cache: CacheInfo
 }
 
 public enum StreamEvent<ResultValue: Decodable & Sendable>: Sendable {

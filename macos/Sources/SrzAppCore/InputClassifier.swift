@@ -1,6 +1,9 @@
 import Foundation
 
 public enum InputClassifier {
+    private static let maxURLLength = 8192
+    private static let maxPathLength = 4096
+
     public enum DetectedKind: String, Sendable, Equatable {
         case web
         case youtube
@@ -34,7 +37,7 @@ public enum InputClassifier {
             }
         }
 
-        public var subcommand: String {
+        var subcommand: String {
             switch self {
             case .web, .youtube, .remotePDF: "web"
             case .document: "document"
@@ -45,34 +48,69 @@ public enum InputClassifier {
         }
     }
 
+    public static func isRegularFile(at path: String, fileManager: FileManager = .default) -> Bool {
+        var isDir: ObjCBool = false
+        return fileManager.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
     public static func expandTilde(_ path: String) -> String {
         guard path.hasPrefix("~") else { return path }
         return (path as NSString).expandingTildeInPath
     }
 
-    public static func normalizeFilePath(_ raw: String) -> String? {
+    static func looksLikeFilePath(_ trimmed: String) -> Bool {
+        guard !trimmed.isEmpty,
+              trimmed.count <= maxPathLength,
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r")
+        else { return false }
+        return trimmed.hasPrefix("/")
+            || trimmed.hasPrefix("~/")
+            || trimmed.hasPrefix("./")
+            || trimmed.hasPrefix("../")
+            || trimmed.range(of: "file://", options: [.anchored, .caseInsensitive]) != nil
+    }
+
+    static func normalizeFilePath(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.lowercased().hasPrefix("file://"), let url = URL(string: trimmed), url.isFileURL {
+        guard !trimmed.isEmpty, trimmed.count <= maxPathLength, !trimmed.contains("\n"), !trimmed.contains("\r") else {
+            return nil
+        }
+        if trimmed.range(of: "file://", options: [.anchored, .caseInsensitive]) != nil,
+           let url = URL(string: trimmed),
+           url.isFileURL
+        {
             return url.path
         }
-        if trimmed.contains("\n") { return nil }
         return expandTilde(trimmed)
+    }
+
+    public static func isSafeExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else { return false }
+        return true
     }
 
     public static func isHTTPURL(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return false }
-        let lower = trimmed.lowercased()
-        guard lower.hasPrefix("http://") || lower.hasPrefix("https://"),
+        guard !trimmed.isEmpty,
+              trimmed.count <= maxURLLength,
+              trimmed.range(of: "http://", options: [.anchored, .caseInsensitive]) != nil
+                || trimmed.range(of: "https://", options: [.anchored, .caseInsensitive]) != nil,
+              !trimmed.contains(where: \.isWhitespace),
               let components = URLComponents(string: trimmed),
               let host = components.host, !host.isEmpty
         else { return false }
         return true
     }
 
-    public static func isYouTubeURL(_ raw: String) -> Bool {
-        guard let components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+    static func isYouTubeURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= maxURLLength,
+              let components = URLComponents(string: trimmed),
               let host = components.host?.lowercased()
         else { return false }
         return host == "youtu.be"
@@ -80,16 +118,17 @@ public enum InputClassifier {
             || host.hasSuffix(".youtube.com")
     }
 
-    public static func isPDFURL(_ raw: String) -> Bool {
+    static func isPDFURL(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clean = trimmed.split(whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? trimmed
-        return clean.lowercased().hasSuffix(".pdf")
+        guard trimmed.count <= maxURLLength else { return false }
+        let clean = trimmed.split(whereSeparator: { $0 == "?" || $0 == "#" }).first ?? trimmed[...]
+        return clean.range(of: ".pdf", options: [.anchored, .backwards, .caseInsensitive]) != nil
     }
 
     public static func classify(
         rawInput: String,
         mode: InputMode,
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        fileExists: (String) -> Bool = { isRegularFile(at: $0) }
     ) -> DetectedKind {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         switch mode {
@@ -111,7 +150,8 @@ public enum InputClassifier {
                 if isPDFURL(trimmed) { return .remotePDF }
                 return .web
             }
-            if let path = normalizeFilePath(trimmed), fileExists(path) {
+            // Only stat path-like strings so typing regular prose never touches the filesystem.
+            if looksLikeFilePath(trimmed), let path = normalizeFilePath(trimmed), fileExists(path) {
                 return .document
             }
             return .stdin
@@ -131,33 +171,21 @@ public enum InputClassifier {
     public static func detectAmbiguity(
         rawInput: String,
         mode: InputMode,
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        fileExists: (String) -> Bool = { isRegularFile(at: $0) }
     ) -> Ambiguity? {
         guard mode == .auto else { return nil }
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isHTTPURL(trimmed) else { return nil }
 
-        let singleLine = !trimmed.contains("\n") && !trimmed.contains("\r")
-        if singleLine {
-            let lower = trimmed.lowercased()
-            let looksLikePath = lower.hasPrefix("file://")
-                || trimmed.hasPrefix("/")
-                || trimmed.hasPrefix("~/")
-                || trimmed.hasPrefix("./")
-                || trimmed.hasPrefix("../")
-            if looksLikePath {
-                if let path = normalizeFilePath(trimmed), !fileExists(path) {
-                    return .missingFile(path: path)
-                }
-                return nil
+        if looksLikeFilePath(trimmed) {
+            if let path = normalizeFilePath(trimmed), !fileExists(path) {
+                return .missingFile(path: path)
             }
-        }
-
-        if let path = normalizeFilePath(trimmed), fileExists(path) {
             return nil
         }
 
-        if singleLine && !trimmed.contains(where: \.isWhitespace) && trimmed.contains(".") {
+        let singleLine = !trimmed.contains("\n") && !trimmed.contains("\r")
+        if singleLine && trimmed.count <= maxURLLength && !trimmed.contains(where: \.isWhitespace) && trimmed.contains(".") {
             let hostPart = trimmed.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first.map(String.init) ?? trimmed
             let labels = hostPart.split(separator: ".", omittingEmptySubsequences: false)
             if labels.count >= 2,
@@ -182,24 +210,25 @@ public enum InputClassifier {
         return nil
     }
 
+    // Use --flag=value equals syntax throughout so leading-dash user values cannot inject CLI flags.
     public static func appendGlobalFlags(to args: inout [String], options: SummarizeOptions) {
         if let baseURL = trimmedNonEmpty(options.baseURL) {
-            args.append(contentsOf: ["--base-url", baseURL])
+            args.append("--base-url=\(baseURL)")
         }
         if let profile = trimmedNonEmpty(options.profile) {
-            args.append(contentsOf: ["--profile", profile])
+            args.append("--profile=\(profile)")
         }
         if let model = trimmedNonEmpty(options.model) {
-            args.append(contentsOf: ["--model", model])
+            args.append("--model=\(model)")
         }
         if let style = trimmedNonEmpty(options.style) {
-            args.append(contentsOf: ["--style", style])
+            args.append("--style=\(style)")
         }
         if let lang = trimmedNonEmpty(options.lang) {
-            args.append(contentsOf: ["--lang", lang])
+            args.append("--lang=\(lang)")
         }
         if let focus = trimmedNonEmpty(options.focus) {
-            args.append(contentsOf: ["--focus", focus])
+            args.append("--focus=\(focus)")
         }
         if options.noCache {
             args.append("--no-cache")
@@ -211,7 +240,7 @@ public enum InputClassifier {
         mode: InputMode,
         options: SummarizeOptions,
         stream: Bool = true,
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        fileExists: (String) -> Bool = { isRegularFile(at: $0) }
     ) -> (args: [String], stdinData: Data?, detected: DetectedKind) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let detected = classify(rawInput: rawInput, mode: mode, fileExists: fileExists)
@@ -222,7 +251,7 @@ public enum InputClassifier {
         let tags = parseTags(options.tags)
         args.append(detected.subcommand)
         for tag in tags {
-            args.append(contentsOf: ["--tag", tag])
+            args.append("--tag=\(tag)")
         }
 
         switch detected {
@@ -230,7 +259,7 @@ public enum InputClassifier {
             return (args, Data(rawInput.utf8), detected)
         case .book:
             if let author = trimmedNonEmpty(options.author) {
-                args.append(contentsOf: ["--author", author])
+                args.append("--author=\(author)")
             }
             args.append(contentsOf: ["--", trimmed])
             return (args, nil, detected)
@@ -270,17 +299,17 @@ public enum InputClassifier {
 
         switch target {
         case .resume(let id):
-            args.append(contentsOf: ["--resume", String(id)])
+            args.append("--resume=\(id)")
         case .libraryID(let id):
-            args.append(contentsOf: ["--id", String(id)])
+            args.append("--id=\(id)")
         case .web(let url):
-            args.append(contentsOf: ["--web", url])
+            args.append("--web=\(url)")
         case .document(let path):
-            args.append(contentsOf: ["--document", normalizeFilePath(path) ?? path])
+            args.append("--document=\(normalizeFilePath(path) ?? path)")
         case .book(let title, let author):
-            args.append(contentsOf: ["--book", title])
+            args.append("--book=\(title)")
             if let author = trimmedNonEmpty(author) {
-                args.append(contentsOf: ["--author", author])
+                args.append("--author=\(author)")
             }
         case .latest:
             break
@@ -290,7 +319,7 @@ public enum InputClassifier {
         return args
     }
 
-    public static func parseTags(_ raw: String) -> [String] {
+    static func parseTags(_ raw: String) -> [String] {
         raw.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }

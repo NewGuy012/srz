@@ -5,7 +5,6 @@ let package = Package(
     name: "SrzMenuBar",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "SrzAppCore", targets: ["SrzAppCore"]),
         .executable(name: "srz-app", targets: ["SrzMenuBar"]),
     ],
     targets: [

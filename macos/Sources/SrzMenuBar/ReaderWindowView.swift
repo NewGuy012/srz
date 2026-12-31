@@ -122,7 +122,7 @@ struct ReaderWindowView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if summary.cached {
+                    if summary.isCached {
                         Text("Cached")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.blue)

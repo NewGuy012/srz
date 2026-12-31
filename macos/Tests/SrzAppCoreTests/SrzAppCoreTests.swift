@@ -24,7 +24,7 @@ import Testing
         #expect(outcome.id == 7)
         #expect(outcome.title == "Example")
         #expect(outcome.targetType == "web")
-        #expect(outcome.tags.isEmpty)
+        #expect(!outcome.isCached)
         #expect(outcome.wordCount == 12)
     } else {
         Issue.record("Expected summary result event")
@@ -35,7 +35,6 @@ import Testing
     """#.utf8)
     if case .result(let ask) = try StreamEventDecoder.decode(line: askLine, as: AskOutcome.self) {
         #expect(ask.chatId == 3)
-        #expect(ask.sources?.first?.id == 7)
         #expect(ask.answer == "Because.")
     } else {
         Issue.record("Expected ask result event")
@@ -63,7 +62,7 @@ import Testing
     #expect(bookCall.stdinData == nil)
     #expect(bookCall.args.contains("--stream"))
     #expect(bookCall.args.contains("--no-cache"))
-    #expect(bookCall.args.contains("--author"))
+    #expect(bookCall.args.contains("--author=Herbert"))
     #expect(bookCall.args.suffix(2) == ["--", "--weird-title"])
 
     let stdinCall = InputClassifier.buildSummarizeArgs(rawInput: "Hello world", mode: .auto, options: SummarizeOptions(), fileExists: exists)
@@ -71,15 +70,13 @@ import Testing
     #expect(stdinCall.stdinData == Data("Hello world".utf8))
 
     let askID = InputClassifier.buildAskArgs(question: "-q?", target: .libraryID(9), options: opts)
-    #expect(askID.contains("--id"))
-    #expect(askID.contains("9"))
-    #expect(!askID.contains("--focus"))
-    #expect(!askID.contains("--style"))
+    #expect(askID.contains("--id=9"))
+    #expect(!askID.contains(where: { $0.hasPrefix("--focus") }))
+    #expect(!askID.contains(where: { $0.hasPrefix("--style") }))
     #expect(askID.suffix(2) == ["--", "-q?"])
 
     let askResume = InputClassifier.buildAskArgs(question: "More?", target: .resume(42), options: SummarizeOptions())
-    #expect(askResume.contains("--resume"))
-    #expect(askResume.contains("42"))
+    #expect(askResume.contains("--resume=42"))
 }
 
 @Test func parsesMarkdownBlocksAndUnclosedStreamingFence() {

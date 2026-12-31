@@ -427,7 +427,7 @@ struct PopoverView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .lineLimit(1)
 
-                if state.activeSummary?.cached == true {
+                if state.activeSummary?.isCached == true {
                     Text("Cached")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.blue)
@@ -663,7 +663,7 @@ struct PopoverView: View {
                                     targetType: res.targetType,
                                     subtitle: res.snippet,
                                     meta: SrzFormat.relativeDate(res.createdAt),
-                                    tags: res.tags
+                                    tags: res.tags ?? []
                                 )
                             }
                         }
@@ -682,7 +682,7 @@ struct PopoverView: View {
                                 targetType: item.targetType,
                                 subtitle: subtitle,
                                 meta: SrzFormat.relativeDate(item.createdAt),
-                                tags: item.tags
+                                tags: item.tags ?? []
                             )
                         }
                     }

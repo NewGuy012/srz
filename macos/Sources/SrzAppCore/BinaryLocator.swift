@@ -25,7 +25,7 @@ public enum BinaryLocator {
         }
     }
 
-    public static func isUsableExecutable(
+    static func isUsableExecutable(
         at path: String,
         fileManager: FileManager = .default
     ) -> Bool {
@@ -41,11 +41,13 @@ public enum BinaryLocator {
         bundleURL: URL? = Bundle.main.bundleURL,
         homeDirectory: String = NSHomeDirectory(),
         environmentPATH: String? = ProcessInfo.processInfo.environment["PATH"],
-        isExecutable: (String) -> Bool = { isUsableExecutable(at: $0) }
+        isExecutable: ((String) -> Bool)? = nil
     ) -> Resolution? {
+        let checkExecutable = isExecutable ?? { isUsableExecutable(at: $0) }
         if let raw = customPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let expanded = InputClassifier.expandTilde(raw)
-            if isExecutable(expanded) {
+            // Require absolute path to prevent CWD binary planting.
+            if expanded.hasPrefix("/"), checkExecutable(expanded) {
                 return Resolution(url: URL(fileURLWithPath: expanded), source: .customOverride)
             }
             return nil
@@ -55,7 +57,7 @@ public enum BinaryLocator {
             let bundled = bundleURL
                 .appendingPathComponent("Contents/Helpers/srz")
                 .path
-            if isExecutable(bundled) {
+            if checkExecutable(bundled) {
                 return Resolution(url: URL(fileURLWithPath: bundled), source: .appBundle)
             }
         }
@@ -67,7 +69,7 @@ public enum BinaryLocator {
             "/usr/local/bin/srz",
         ]
         if let envPATH = environmentPATH {
-            for dir in envPATH.split(separator: ":") where !dir.isEmpty {
+            for dir in envPATH.split(separator: ":") where dir.hasPrefix("/") {
                 let candidate = "\(dir)/srz"
                 if !fallbacks.contains(candidate) {
                     fallbacks.append(candidate)
@@ -75,7 +77,7 @@ public enum BinaryLocator {
             }
         }
 
-        for candidate in fallbacks where isExecutable(candidate) {
+        for candidate in fallbacks where checkExecutable(candidate) {
             return Resolution(url: URL(fileURLWithPath: candidate), source: .systemFallback)
         }
         return nil
