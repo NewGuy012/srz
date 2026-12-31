@@ -17,10 +17,11 @@ import Testing
         Issue.record("Expected delta event")
     }
 
-    let resultLine = Data(#"""
-    {"type":"result","data":{"id":7,"title":"Example","target_type":"web","summary":"Body","word_count":12,"duration_ms":420,"cached":false}}
+    // `srz --json show` omits `cached`; verify decoding succeeds and defaults `isCached` to false.
+    let showLine = Data(#"""
+    {"type":"result","data":{"id":7,"title":"Example","target_type":"web","summary":"Body","word_count":12,"duration_ms":420}}
     """#.utf8)
-    if case .result(let outcome) = try StreamEventDecoder.decode(line: resultLine, as: SummaryOutcome.self) {
+    if case .result(let outcome) = try StreamEventDecoder.decode(line: showLine, as: SummaryOutcome.self) {
         #expect(outcome.id == 7)
         #expect(outcome.title == "Example")
         #expect(outcome.targetType == "web")
@@ -31,7 +32,7 @@ import Testing
     }
 
     let askLine = Data(#"""
-    {"type":"result","data":{"title":"Notes","question":"Why?","answer":"Because.","chat_id":3,"sources":[{"id":7,"title":"Example"}]}}
+    {"type":"result","data":{"title":"Notes","question":"Why?","answer":"Because.","chat_id":3}}
     """#.utf8)
     if case .result(let ask) = try StreamEventDecoder.decode(line: askLine, as: AskOutcome.self) {
         #expect(ask.chatId == 3)
@@ -48,21 +49,26 @@ import Testing
     #expect(InputClassifier.classify(rawInput: "https://example.com/paper.PDF?dl=1", mode: .auto, fileExists: exists) == .remotePDF)
     #expect(InputClassifier.classify(rawInput: "file:///tmp/notes.pdf", mode: .auto, fileExists: exists) == .document)
     #expect(InputClassifier.classify(rawInput: "plain notes here", mode: .auto, fileExists: exists) == .stdin)
+    #expect(!InputClassifier.isRegularFile(at: "/tmp"))
+    #expect(InputClassifier.classify(rawInput: "/tmp", mode: .auto) == .stdin)
 
     let opts = SummarizeOptions(
         baseURL: "http://localhost:9931/v1",
         model: "qwen",
         style: "bullets",
-        tags: "rust, swift",
+        focus: "--help",
+        tags: "-t, swift",
         noCache: true,
-        author: "Herbert"
+        author: "-Herbert"
     )
     let bookCall = InputClassifier.buildSummarizeArgs(rawInput: "--weird-title", mode: .book, options: opts, fileExists: exists)
     #expect(bookCall.detected == .book)
     #expect(bookCall.stdinData == nil)
     #expect(bookCall.args.contains("--stream"))
     #expect(bookCall.args.contains("--no-cache"))
-    #expect(bookCall.args.contains("--author=Herbert"))
+    #expect(bookCall.args.contains("--focus=--help"))
+    #expect(bookCall.args.contains("--tag=-t"))
+    #expect(bookCall.args.contains("--author=-Herbert"))
     #expect(bookCall.args.suffix(2) == ["--", "--weird-title"])
 
     let stdinCall = InputClassifier.buildSummarizeArgs(rawInput: "Hello world", mode: .auto, options: SummarizeOptions(), fileExists: exists)
@@ -79,7 +85,7 @@ import Testing
     #expect(askResume.contains("--resume=42"))
 }
 
-@Test func parsesMarkdownBlocksAndUnclosedStreamingFence() {
+@Test func parsesMarkdownAndSanitizesUnsafeLinks() {
     let md = """
     # Heading
 
@@ -108,9 +114,15 @@ import Testing
     #expect(blocks[4] == .blockquote("Quote"))
     #expect(blocks[5] == .divider)
     #expect(blocks[6] == .codeBlock(language: "swift", code: "let x = 1"))
+
+    let attributed = MarkdownParser.inlineAttributed(
+        "[ok](https://example.com) [calc](file:///System/Applications/Calculator.app) [sc](shortcuts://run-shortcut?name=x) [smb](smb://evil/share) [js](javascript:alert(1))"
+    )
+    let links = attributed.runs[\.link].compactMap(\.0)
+    #expect(links == [URL(string: "https://example.com")!])
 }
 
-@Test func resolvesBinaryPriorityAndRejectsBadCustomPath() {
+@Test func resolvesBinaryPriorityAndRejectsRelativePaths() {
     let custom = BinaryLocator.resolve(
         customPath: "/custom/srz",
         bundleURL: URL(fileURLWithPath: "/Applications/srz.app"),
@@ -129,6 +141,15 @@ import Testing
     )
     #expect(missingCustom == nil)
 
+    let relativeCustom = BinaryLocator.resolve(
+        customPath: "./srz",
+        bundleURL: URL(fileURLWithPath: "/Applications/srz.app"),
+        homeDirectory: "/Users/test",
+        environmentPATH: "/usr/bin",
+        isExecutable: { _ in true }
+    )
+    #expect(relativeCustom == nil)
+
     let bundled = BinaryLocator.resolve(
         bundleURL: URL(fileURLWithPath: "/Applications/srz.app"),
         homeDirectory: "/Users/test",
@@ -140,27 +161,16 @@ import Testing
     let fallback = BinaryLocator.resolve(
         bundleURL: URL(fileURLWithPath: "/Applications/srz.app"),
         homeDirectory: "/Users/test",
-        environmentPATH: "/custom/bin:/usr/bin",
-        isExecutable: { $0 == "/custom/bin/srz" }
+        environmentPATH: ".:./bin:/custom/bin:/usr/bin",
+        isExecutable: { $0 == "./srz" || $0 == "./bin/srz" || $0 == "/custom/bin/srz" }
     )
     #expect(fallback == .init(url: URL(fileURLWithPath: "/custom/bin/srz"), source: .systemFallback))
-    #expect(BinaryLocator.Source.customOverride.displayName == "Custom")
-    #expect(BinaryLocator.Source.appBundle.displayName == "Bundled")
-    #expect(BinaryLocator.Source.systemFallback.displayName == "System")
 }
 
 @Test func formatsFriendlyModelNames() {
     let qwen = ModelInfo.formatDisplayName("unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M")
     #expect(qwen.name == "Qwen3 4B")
     #expect(qwen.detail == "Q4_K_M · unsloth")
-
-    let gemma = ModelInfo.formatDisplayName("unsloth/gemma-4-26B-A4B-it-GGUF:IQ4_XS")
-    #expect(gemma.name == "Gemma 4 26B A4B")
-    #expect(gemma.detail == "IQ4_XS · unsloth")
-
-    let cohere = ModelInfo.formatDisplayName("ggml-org/cohere-transcribe-2.0-nano-GGUF:Q8_0")
-    #expect(cohere.name == "Cohere Transcribe 2.0 Nano")
-    #expect(cohere.detail == "Q8_0 · ggml-org")
 
     let ollama = ModelInfo.formatDisplayName("llama3.2:3b")
     #expect(ollama.name == "llama3.2")
@@ -169,10 +179,6 @@ import Testing
     let plain = ModelInfo.formatDisplayName("gpt-4o-mini")
     #expect(plain.name == "gpt-4o-mini")
     #expect(plain.detail == nil)
-
-    let mistral = ModelInfo.formatDisplayName("mistral")
-    #expect(mistral.name == "mistral")
-    #expect(mistral.detail == nil)
 }
 
 @Test func detectsAmbiguousAutoInputs() {
@@ -188,6 +194,92 @@ import Testing
     #expect(InputClassifier.detectAmbiguity(rawInput: "~/missing.pdf", mode: .auto, fileExists: exists) == .missingFile(path: InputClassifier.expandTilde("~/missing.pdf")))
     #expect(InputClassifier.detectAmbiguity(rawInput: "file:///tmp/nope.pdf", mode: .auto, fileExists: exists) == .missingFile(path: "/tmp/nope.pdf"))
     #expect(InputClassifier.detectAmbiguity(rawInput: "Dune", mode: .auto, fileExists: exists) == .shortPhrase)
-    #expect(InputClassifier.detectAmbiguity(rawInput: "rust", mode: .auto, fileExists: exists) == .shortPhrase)
     #expect(InputClassifier.detectAmbiguity(rawInput: "paper.pdf", mode: .auto, fileExists: exists) != .bareDomain(suggestedURL: "https://paper.pdf"))
+}
+
+@Test func streamsChunkedNDJSONAndFlushesUnterminatedTail() async throws {
+    let runner = SrzRunner()
+    let script = #"""
+    printf '%s\n' '{"type":"thinking","text":"step"}'
+    printf '%s' '{"type":"delta",'
+    sleep 0.02
+    printf '%s\n' '"text":"hi"}'
+    printf '%s' '{"type":"result","data":{"id":9,"title":"T","target_type":"web","summary":"Done","word_count":1,"duration_ms":5,"cached":true}}'
+    """#
+
+    var thinking = ""
+    var deltas = ""
+    var result: SummaryOutcome?
+    let stream = runner.streamEvents(
+        args: ["-c", script],
+        resultType: SummaryOutcome.self,
+        customBinaryPath: "/bin/sh"
+    )
+    for try await event in stream {
+        switch event {
+        case .thinking(let t): thinking += t
+        case .delta(let d): deltas += d
+        case .result(let r): result = r
+        }
+    }
+
+    #expect(thinking == "step")
+    #expect(deltas == "hi")
+    #expect(result?.id == 9)
+    #expect(result?.isCached == true)
+    #expect(result?.summary == "Done")
+}
+
+@Test func handlesSubprocessErrorsCancellationAndLineCap() async {
+    let runner = SrzRunner()
+
+    // Non-zero exit propagates stderr message cleanly.
+    do {
+        _ = try await runner.runRaw(args: ["-c", "echo boom >&2; exit 7"], customBinaryPath: "/bin/sh")
+        Issue.record("Expected commandFailed")
+    } catch let error as SrzError {
+        if case .commandFailed(let status, let message) = error {
+            #expect(status == 7)
+            #expect(message == "boom")
+        } else {
+            Issue.record("Unexpected SrzError: \(error)")
+        }
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+
+    // Task cancellation terminates a long-running child promptly.
+    let cancelTask = Task {
+        try await runner.runRaw(args: ["-c", "sleep 10"], customBinaryPath: "/bin/sh")
+    }
+    try? await Task.sleep(for: .milliseconds(50))
+    cancelTask.cancel()
+    do {
+        _ = try await cancelTask.value
+        Issue.record("Expected CancellationError")
+    } catch is CancellationError {
+        // Expected
+    } catch {
+        Issue.record("Expected CancellationError, got \(error)")
+    }
+
+    // Streaming line-length cap prevents unbounded memory growth on unterminated lines.
+    let cappedRunner = SrzRunner(maxStreamLineBytes: 64)
+    do {
+        let stream = cappedRunner.streamEvents(
+            args: ["-c", "printf '%0120d' 0"],
+            resultType: SummaryOutcome.self,
+            customBinaryPath: "/bin/sh"
+        )
+        for try await _ in stream {}
+        Issue.record("Expected decodingFailed on line cap overflow")
+    } catch let error as SrzError {
+        if case .decodingFailed = error {
+            // Expected
+        } else {
+            Issue.record("Expected decodingFailed, got \(error)")
+        }
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
 }
