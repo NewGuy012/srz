@@ -93,6 +93,14 @@ brew install NewGuy012/tap/srz
 cargo install --path .
 ```
 
+**macOS Menu Bar App** (macOS 14+, Swift 6 / Xcode):
+
+```bash
+./scripts/build-macos-app.sh --install --open
+```
+
+Bundles `srz` into a lightweight ad-hoc signed `/Applications/srz.app` (`⌥⌘S` global shortcut, live streaming, history search, and grounded follow-up Q&A) that connects to [Llama-macOS](https://github.com/ggml-org/Llama-macOS) or any configured endpoint.
+
 ## ⚙️ Configure an LLM Backend
 
 `srz` works with any OpenAI-compatible API. Local models are recommended for privacy, offline use, and zero cost.

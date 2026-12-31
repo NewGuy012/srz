@@ -18,3 +18,8 @@ config.toml
 /mermaid.min.js
 /mermaid-init.js
 
+# macOS SwiftPM build output and app bundle
+/macos/.build
+/macos/.swiftpm
+/dist
+
