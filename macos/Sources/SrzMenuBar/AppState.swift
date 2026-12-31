@@ -12,7 +12,6 @@ struct QAMessage: Identifiable, Sendable, Equatable {
     let id = UUID()
     let role: Role
     let content: String
-    let reasoning: String?
 }
 
 enum PopoverRoute: Equatable {
@@ -39,6 +38,10 @@ final class AppState {
         static let customSrzPath = "srz.customSrzPath"
         static let hotkeyEnabled = "srz.hotkeyEnabled"
         static let hotkeyPreset = "srz.hotkeyPreset"
+    }
+
+    private enum TaskSlot: Hashable {
+        case summarize, ask, search, version, backend, history, openItem
     }
 
     let runner = SrzRunner()
@@ -88,7 +91,6 @@ final class AppState {
     var serverState: ServerState = .checking
     var srzVersion: String?
     var srzBinarySource: BinaryLocator.Source?
-    var srzBinaryPath: String?
     var doctorReport: DoctorReport?
     var isRunningDoctor = false
     var statusNotice: String?
@@ -117,7 +119,6 @@ final class AppState {
         didSet { onStatusIconChange?(isStreaming || isAsking) }
     }
     var streamingAnswer = ""
-    var streamingAskThinking = ""
     var qaError: String?
 
     // History & Search
@@ -128,9 +129,7 @@ final class AppState {
     var historyError: String?
 
     private let defaults = UserDefaults.standard
-    private var summarizeTask: Task<Void, Never>?
-    private var askTask: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
+    private var tasks: [TaskSlot: Task<Void, Never>] = [:]
     private var lastFallbackAskTarget: InputClassifier.AskTarget?
     private var bootstrapped = false
 
@@ -141,11 +140,9 @@ final class AppState {
         styleOverride = defaults.string(forKey: DefaultsKey.styleOverride) ?? ""
         langOverride = defaults.string(forKey: DefaultsKey.langOverride) ?? ""
         customSrzPath = defaults.string(forKey: DefaultsKey.customSrzPath) ?? ""
-        if defaults.object(forKey: DefaultsKey.hotkeyEnabled) == nil {
-            hotkeyEnabled = true
-        } else {
-            hotkeyEnabled = defaults.bool(forKey: DefaultsKey.hotkeyEnabled)
-        }
+        hotkeyEnabled = defaults.object(forKey: DefaultsKey.hotkeyEnabled) == nil
+            ? true
+            : defaults.bool(forKey: DefaultsKey.hotkeyEnabled)
         let presetRaw = defaults.string(forKey: DefaultsKey.hotkeyPreset) ?? ""
         hotkeyPreset = HotKeyPreset(rawValue: presetRaw) ?? .optionCommandS
     }
@@ -162,10 +159,8 @@ final class AppState {
 
     var preferredModelLabel: String {
         switch serverState {
-        case .checking:
-            "Connecting…"
-        case .unreachable:
-            "Offline"
+        case .checking: "Connecting…"
+        case .unreachable: "Offline"
         case .connected(let models, let active):
             if let active, let match = models.first(where: { $0.id == active }) {
                 match.displayName
@@ -209,7 +204,11 @@ final class AppState {
     }
 
     var hasAnyActiveContent: Bool {
-        isStreaming || activeSummary != nil || !streamingMarkdown.isEmpty || activeError != nil
+        isStreaming || activeSummary != nil || !streamingMarkdown.isEmpty
+    }
+
+    var canResummarize: Bool {
+        resummarizeTarget != nil
     }
 
     var inputPlaceholder: String {
@@ -237,82 +236,141 @@ final class AppState {
         )
     }
 
+    private var resummarizeTarget: (input: String, mode: InputMode, author: String?)? {
+        if let summary = activeSummary {
+            if let url = InputClassifier.trimmedNonEmpty(summary.url) {
+                let mode: InputMode = switch summary.targetType {
+                case "file": .document
+                case "book": .book
+                case "news": .news
+                default: .web
+                }
+                return (url, mode, nil)
+            }
+            if summary.targetType == "book" {
+                return (summary.title, .book, summary.author)
+            }
+            if summary.targetType == "news", summary.title.hasPrefix("News: ") {
+                let topic = summary.title.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !topic.isEmpty { return (topic, .news, nil) }
+            }
+            if summary.targetType == "stdin", let text = InputClassifier.trimmedNonEmpty(inputText) {
+                return (text, .stdin, nil)
+            }
+            return nil
+        }
+        guard let text = InputClassifier.trimmedNonEmpty(inputText) else { return nil }
+        return (text, inputMode, inputMode == .book ? InputClassifier.trimmedNonEmpty(bookAuthor) : nil)
+    }
+
+    @discardableResult
+    private func replaceTask(_ slot: TaskSlot, operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        tasks[slot]?.cancel()
+        let task = Task { await operation() }
+        tasks[slot] = task
+        return task
+    }
+
+    private func runJSON<T: Decodable & Sendable>(_ type: T.Type, args: [String]) async throws -> T {
+        try await runner.runJSON(type, args: args, customBinaryPath: customBinaryArg)
+    }
+
+    private func runBackgroundVoid(_ args: [String]) {
+        let customBin = customBinaryArg
+        Task {
+            do {
+                try await runner.runVoid(args: args, customBinaryPath: customBin)
+            } catch {
+                statusNotice = error.localizedDescription
+            }
+        }
+    }
+
     func bootstrap() {
         guard !bootstrapped else { return }
         bootstrapped = true
-        Task {
-            await reloadEnvironment()
-        }
+        Task { await reloadEnvironment() }
     }
 
     func reloadEnvironment() async {
         refreshBinaryInfo()
-        async let cfg: Void = loadConfig()
-        async let backend: Void = refreshBackend()
         async let history: Void = loadHistory()
-        _ = await (cfg, backend, history)
+        // Load config before backend so configured model is available when resolving activeModel.
+        await loadConfig()
+        await refreshBackend()
+        await history
     }
 
     func refreshBinaryInfo() {
-        if let resolved = BinaryLocator.resolve(customPath: customBinaryArg) {
-            srzBinarySource = resolved.source
-            srzBinaryPath = resolved.url.path
-            Task {
-                srzVersion = try? await runner.version(customBinaryPath: customBinaryArg)
-            }
-        } else {
+        tasks.removeValue(forKey: .version)?.cancel()
+        let customBin = customBinaryArg
+        guard let resolved = BinaryLocator.resolve(customPath: customBin) else {
             srzBinarySource = nil
-            srzBinaryPath = nil
             srzVersion = nil
+            return
+        }
+        srzBinarySource = resolved.source
+        replaceTask(.version) { [self] in
+            let version = try? await runner.version(customBinaryPath: customBin)
+            guard !Task.isCancelled else { return }
+            srzVersion = version
         }
     }
 
     func loadConfig() async {
         var args = ["--json"]
-        if let profile = InputClassifier.trimmedNonEmpty(profileOverride) {
-            args.append(contentsOf: ["--profile", profile])
-        }
+        InputClassifier.appendGlobalFlags(
+            to: &args,
+            options: SummarizeOptions(profile: InputClassifier.trimmedNonEmpty(profileOverride))
+        )
         args.append(contentsOf: ["config", "show"])
-        do {
-            configSnapshot = try await runner.runJSON(
-                ConfigSnapshot.self,
-                args: args,
-                customBinaryPath: customBinaryArg
-            )
-        } catch {
-            // Keep existing snapshot; backend/doctor surfaces binary issues cleanly.
+        if let snapshot = try? await runJSON(ConfigSnapshot.self, args: args) {
+            configSnapshot = snapshot
         }
     }
 
     func refreshBackend() async {
         serverState = .checking
         var args = ["--json"]
-        if let endpoint = InputClassifier.trimmedNonEmpty(endpointOverride) {
-            args.append(contentsOf: ["--base-url", endpoint])
-        }
-        if let profile = InputClassifier.trimmedNonEmpty(profileOverride) {
-            args.append(contentsOf: ["--profile", profile])
-        }
-        args.append("models")
-        do {
-            let models = try await runner.runJSON(
-                [ModelInfo].self,
-                args: args,
-                customBinaryPath: customBinaryArg
+        InputClassifier.appendGlobalFlags(
+            to: &args,
+            options: SummarizeOptions(
+                baseURL: InputClassifier.trimmedNonEmpty(endpointOverride),
+                profile: InputClassifier.trimmedNonEmpty(profileOverride)
             )
-            let override = InputClassifier.trimmedNonEmpty(modelOverride)
-            let loaded = models.first(where: \.isLoaded)?.id
-            let active = override ?? loaded ?? configSnapshot?.model ?? (models.count == 1 ? models[0].id : nil)
-            serverState = .connected(models: models, activeModel: active)
-        } catch {
-            serverState = .unreachable(error.localizedDescription)
+        )
+        args.append("models")
+
+        await replaceTask(.backend) { [self] in
+            do {
+                let models = try await runJSON([ModelInfo].self, args: args)
+                guard !Task.isCancelled else { return }
+                serverState = .connected(models: models, activeModel: resolveActiveModel(from: models))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                serverState = .unreachable(error.localizedDescription)
+            }
+        }.value
+    }
+
+    func selectModel(_ modelID: String) {
+        modelOverride = modelID
+        if case .connected(let models, _) = serverState {
+            serverState = .connected(models: models, activeModel: resolveActiveModel(from: models))
         }
+    }
+
+    private func resolveActiveModel(from models: [ModelInfo]) -> String? {
+        let override = InputClassifier.trimmedNonEmpty(modelOverride)
+        let loaded = models.first(where: \.isLoaded)?.id
+        return override ?? loaded ?? configSnapshot?.model ?? (models.count == 1 ? models[0].id : nil)
     }
 
     func openLlamaApp() {
         let url = URL(fileURLWithPath: "/Applications/Llama.app")
-        let config = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, _ in
+        NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] _, _ in
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.5))
                 await self?.refreshBackend()
@@ -336,9 +394,7 @@ final class AppState {
 
     func resolveClarification(as mode: InputMode, rewrittenInput: String? = nil) {
         pendingClarification = nil
-        if let rewrittenInput {
-            inputText = rewrittenInput
-        }
+        if let rewrittenInput { inputText = rewrittenInput }
         inputMode = mode
         summarize(forceNoCache: false, bypassClarification: true)
     }
@@ -357,30 +413,19 @@ final class AppState {
         }
         pendingClarification = nil
 
+        tasks.removeValue(forKey: .openItem)?.cancel()
         cancelSummarize()
-        cancelAsk()
         resetQA()
 
         var opts = summarizeOptions
         if forceNoCache { opts.noCache = true }
-        let invocation = InputClassifier.buildSummarizeArgs(
-            rawInput: raw,
-            mode: inputMode,
-            options: opts,
-            stream: true
-        )
+        let invocation = InputClassifier.buildSummarizeArgs(rawInput: raw, mode: inputMode, options: opts, stream: true)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         switch invocation.detected {
-        case .web, .youtube, .remotePDF:
-            lastFallbackAskTarget = .web(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        case .document:
-            lastFallbackAskTarget = .document(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        case .book:
-            lastFallbackAskTarget = .book(
-                title: raw.trimmingCharacters(in: .whitespacesAndNewlines),
-                author: opts.author
-            )
-        case .news, .stdin:
-            lastFallbackAskTarget = .latest
+        case .web, .youtube, .remotePDF: lastFallbackAskTarget = .web(trimmed)
+        case .document: lastFallbackAskTarget = .document(trimmed)
+        case .book: lastFallbackAskTarget = .book(title: trimmed, author: opts.author)
+        case .news, .stdin: lastFallbackAskTarget = .latest
         }
 
         isStreaming = true
@@ -390,7 +435,7 @@ final class AppState {
         activeSummary = nil
 
         let customBin = customBinaryArg
-        summarizeTask = Task {
+        replaceTask(.summarize) { [self] in
             do {
                 let stream = runner.streamEvents(
                     args: invocation.args,
@@ -426,20 +471,11 @@ final class AppState {
     }
 
     func resummarizeCurrent() {
-        guard let summary = activeSummary else {
-            summarize(forceNoCache: true)
-            return
-        }
-        if let url = summary.url, !url.isEmpty {
-            inputText = url
-            switch summary.targetType {
-            case "file": inputMode = .document
-            case "book": inputMode = .book
-            case "news": inputMode = .news
-            default: inputMode = .web
-            }
-        }
-        summarize(forceNoCache: true)
+        guard let target = resummarizeTarget else { return }
+        inputText = target.input
+        inputMode = target.mode
+        if let author = target.author { bookAuthor = author }
+        summarize(forceNoCache: true, bypassClarification: true)
     }
 
     func clearActiveSummary() {
@@ -453,14 +489,12 @@ final class AppState {
     }
 
     func cancelSummarize() {
-        summarizeTask?.cancel()
-        summarizeTask = nil
+        tasks.removeValue(forKey: .summarize)?.cancel()
         isStreaming = false
     }
 
     func cancelAsk() {
-        askTask?.cancel()
-        askTask = nil
+        tasks.removeValue(forKey: .ask)?.cancel()
         isAsking = false
     }
 
@@ -469,7 +503,6 @@ final class AppState {
         chatId = nil
         qaMessages = []
         streamingAnswer = ""
-        streamingAskThinking = ""
         qaError = nil
     }
 
@@ -494,21 +527,15 @@ final class AppState {
             target = lastFallbackAskTarget ?? .latest
         }
 
-        qaMessages.append(QAMessage(role: .user, content: question, reasoning: nil))
+        qaMessages.append(QAMessage(role: .user, content: question))
         qaDraft = ""
         qaError = nil
         streamingAnswer = ""
-        streamingAskThinking = ""
         isAsking = true
 
-        let args = InputClassifier.buildAskArgs(
-            question: question,
-            target: target,
-            options: summarizeOptions,
-            stream: true
-        )
+        let args = InputClassifier.buildAskArgs(question: question, target: target, options: summarizeOptions, stream: true)
         let customBin = customBinaryArg
-        askTask = Task {
+        replaceTask(.ask) { [self] in
             do {
                 var finalAnswer: String?
                 let stream = runner.streamEvents(
@@ -519,8 +546,8 @@ final class AppState {
                 )
                 for try await event in stream {
                     switch event {
-                    case .thinking(let chunk):
-                        streamingAskThinking.append(chunk)
+                    case .thinking:
+                        break
                     case .delta(let chunk):
                         streamingAnswer.append(chunk)
                     case .result(let outcome):
@@ -530,25 +557,18 @@ final class AppState {
                 }
                 let answerText = finalAnswer ?? streamingAnswer
                 if !answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    qaMessages.append(QAMessage(
-                        role: .assistant,
-                        content: answerText,
-                        reasoning: streamingAskThinking.isEmpty ? nil : streamingAskThinking
-                    ))
+                    qaMessages.append(QAMessage(role: .assistant, content: answerText))
                 }
                 streamingAnswer = ""
-                streamingAskThinking = ""
                 isAsking = false
             } catch is CancellationError {
                 if !streamingAnswer.isEmpty {
-                    qaMessages.append(QAMessage(role: .assistant, content: streamingAnswer, reasoning: nil))
+                    qaMessages.append(QAMessage(role: .assistant, content: streamingAnswer))
                 }
                 streamingAnswer = ""
-                streamingAskThinking = ""
                 isAsking = false
             } catch {
                 streamingAnswer = ""
-                streamingAskThinking = ""
                 isAsking = false
                 qaError = error.localizedDescription
             }
@@ -558,100 +578,103 @@ final class AppState {
     func loadHistory() async {
         isLoadingHistory = true
         historyError = nil
-        do {
-            historyItems = try await runner.runJSON(
-                [HistoryEntry].self,
-                args: ["--json", "history", "--limit", "50"],
-                customBinaryPath: customBinaryArg
-            )
-        } catch {
-            historyError = error.localizedDescription
-        }
-        isLoadingHistory = false
+        await replaceTask(.history) { [self] in
+            do {
+                let items = try await runJSON([HistoryEntry].self, args: ["--json", "history", "--limit=50"])
+                guard !Task.isCancelled else { return }
+                historyItems = items
+                isLoadingHistory = false
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                historyError = error.localizedDescription
+                isLoadingHistory = false
+            }
+        }.value
     }
 
     func scheduleSearch() {
-        searchTask?.cancel()
+        tasks.removeValue(forKey: .search)?.cancel()
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             searchResults = []
+            historyError = nil
             return
         }
-        searchTask = Task {
+        replaceTask(.search) { [self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
             do {
-                searchResults = try await runner.runJSON(
-                    [SearchResult].self,
-                    args: ["--json", "find", "--", query],
-                    customBinaryPath: customBinaryArg
-                )
+                let results = try await runJSON([SearchResult].self, args: ["--json", "find", "--", query])
+                guard !Task.isCancelled else { return }
+                searchResults = results
+                historyError = nil
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 historyError = error.localizedDescription
             }
         }
     }
 
     func openHistoryItem(id: Int64, popOut: Bool = false) async {
+        guard id > 0 else { return }
         activeError = nil
-        do {
-            let item = try await runner.runJSON(
-                SummaryOutcome.self,
-                args: ["--json", "show", String(id)],
-                customBinaryPath: customBinaryArg
-            )
-            cancelSummarize()
-            resetQA()
-            activeSummary = item
-            streamingMarkdown = item.summary
-            streamingThinking = item.reasoning ?? ""
-            if popOut {
-                onRequestPopOut?()
-            } else {
-                route = .home
+        await replaceTask(.openItem) { [self] in
+            do {
+                let item = try await runJSON(SummaryOutcome.self, args: ["--json", "show", "--", String(id)])
+                guard !Task.isCancelled else { return }
+                cancelSummarize()
+                resetQA()
+                activeSummary = item
+                streamingMarkdown = item.summary
+                streamingThinking = item.reasoning ?? ""
+                if popOut {
+                    onRequestPopOut?()
+                } else {
+                    route = .home
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                historyError = error.localizedDescription
             }
-        } catch {
-            historyError = error.localizedDescription
-        }
+        }.value
     }
 
     func openHTMLView(id: Int64) {
-        let customBin = customBinaryArg
-        Task {
-            do {
-                try await runner.runVoid(
-                    args: ["show", String(id), "--open", "--quiet", "--paging", "never"],
-                    customBinaryPath: customBin
-                )
-            } catch {
-                statusNotice = error.localizedDescription
-            }
-        }
+        guard id > 0 else { return }
+        runBackgroundVoid(["show", "--open", "--quiet", "--paging=never", "--", String(id)])
     }
 
     func openDashboard() {
-        let customBin = customBinaryArg
-        Task {
-            do {
-                try await runner.runVoid(
-                    args: ["index", "--open", "--quiet"],
-                    customBinaryPath: customBin
-                )
-            } catch {
-                statusNotice = error.localizedDescription
-            }
-        }
+        runBackgroundVoid(["index", "--open", "--quiet"])
     }
 
     func openOrInitConfig() {
         let customBin = customBinaryArg
         Task {
+            statusNotice = nil
             if configSnapshot == nil { await loadConfig() }
             let path = configSnapshot?.configPath
                 ?? "\(NSHomeDirectory())/.config/srz/config.toml"
             if !FileManager.default.fileExists(atPath: path) {
-                try? await runner.runVoid(args: ["config", "init", "--quiet"], customBinaryPath: customBin)
-                await loadConfig()
+                do {
+                    try await runner.runVoid(args: ["config", "init", "--quiet"], customBinaryPath: customBin)
+                    await loadConfig()
+                } catch {
+                    statusNotice = error.localizedDescription
+                    return
+                }
+            }
+            guard InputClassifier.isRegularFile(at: path),
+                  !FileManager.default.isExecutableFile(atPath: path)
+            else {
+                statusNotice = "Refused to open non-config file at \(path)."
+                return
             }
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
         }
@@ -661,22 +684,17 @@ final class AppState {
         isRunningDoctor = true
         statusNotice = nil
         var args = ["--json"]
-        if let endpoint = InputClassifier.trimmedNonEmpty(endpointOverride) {
-            args.append(contentsOf: ["--base-url", endpoint])
-        }
-        if let profile = InputClassifier.trimmedNonEmpty(profileOverride) {
-            args.append(contentsOf: ["--profile", profile])
-        }
-        if let model = InputClassifier.trimmedNonEmpty(modelOverride) {
-            args.append(contentsOf: ["--model", model])
-        }
+        InputClassifier.appendGlobalFlags(
+            to: &args,
+            options: SummarizeOptions(
+                baseURL: InputClassifier.trimmedNonEmpty(endpointOverride),
+                model: InputClassifier.trimmedNonEmpty(modelOverride),
+                profile: InputClassifier.trimmedNonEmpty(profileOverride)
+            )
+        )
         args.append("doctor")
         do {
-            doctorReport = try await runner.runJSON(
-                DoctorReport.self,
-                args: args,
-                customBinaryPath: customBinaryArg
-            )
+            doctorReport = try await runJSON(DoctorReport.self, args: args)
         } catch {
             statusNotice = error.localizedDescription
         }
@@ -684,25 +702,25 @@ final class AppState {
     }
 
     func chooseLocalFile() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = pickLocalFileURL() {
             inputText = url.path
             inputMode = .document
         }
     }
 
     func chooseCustomBinary() {
+        if let url = pickLocalFileURL() {
+            customSrzPath = url.path
+            refreshBinaryInfo()
+        }
+    }
+
+    private func pickLocalFileURL() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            customSrzPath = url.path
-            refreshBinaryInfo()
-        }
+        return panel.runModal() == .OK ? panel.url : nil
     }
 
     func copy(_ text: String) {
@@ -711,9 +729,8 @@ final class AppState {
     }
 
     func shutdown() {
-        summarizeTask?.cancel()
-        askTask?.cancel()
-        searchTask?.cancel()
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
         runner.terminateAll()
     }
 }

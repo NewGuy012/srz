@@ -1,23 +1,19 @@
 import Carbon
 import Foundation
 
-public enum HotKeyPreset: String, CaseIterable, Identifiable, Sendable {
+enum HotKeyPreset: String, CaseIterable, Identifiable, Sendable {
     case optionCommandS
     case controlOptionS
     case shiftCommandS
 
-    public var id: String { rawValue }
+    var id: String { rawValue }
 
-    public var displayTitle: String {
+    var displayTitle: String {
         switch self {
         case .optionCommandS: "⌥⌘S"
         case .controlOptionS: "⌃⌥S"
         case .shiftCommandS: "⇧⌘S"
         }
-    }
-
-    var keyCode: UInt32 {
-        UInt32(kVK_ANSI_S)
     }
 
     var modifiers: UInt32 {
@@ -43,8 +39,8 @@ private func srzHotKeyCallback(
 }
 
 @MainActor
-public final class HotKeyManager {
-    public static let shared = HotKeyManager()
+final class HotKeyManager {
+    static let shared = HotKeyManager()
 
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
@@ -52,7 +48,7 @@ public final class HotKeyManager {
 
     private init() {}
 
-    public func configure(enabled: Bool, preset: HotKeyPreset, onTrigger: @escaping () -> Void) {
+    func configure(enabled: Bool, preset: HotKeyPreset, onTrigger: @escaping () -> Void) {
         self.onTrigger = onTrigger
         unregister()
         guard enabled else { return }
@@ -74,7 +70,7 @@ public final class HotKeyManager {
 
         let hotKeyID = EventHotKeyID(signature: srzHotKeySignature, id: 1)
         RegisterEventHotKey(
-            preset.keyCode,
+            UInt32(kVK_ANSI_S),
             preset.modifiers,
             hotKeyID,
             GetApplicationEventTarget(),
@@ -83,14 +79,14 @@ public final class HotKeyManager {
         )
     }
 
-    public func unregister() {
+    func unregister() {
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil
         }
     }
 
-    public func shutdown() {
+    func shutdown() {
         unregister()
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
