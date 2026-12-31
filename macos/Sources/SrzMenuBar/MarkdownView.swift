@@ -1,4 +1,3 @@
-import AppKit
 import SrzAppCore
 import SwiftUI
 
@@ -22,18 +21,17 @@ struct MarkdownView: View {
         switch block {
         case .heading(let level, let content):
             VStack(alignment: .leading, spacing: 4) {
-                Text(inlineAttributed(content))
+                Text(MarkdownParser.inlineAttributed(content))
                     .font(.system(size: headingSize(level), weight: level <= 2 ? .semibold : .medium))
                     .fixedSize(horizontal: false, vertical: true)
                 if level <= 2 {
-                    Divider()
-                        .opacity(0.28)
+                    Divider().opacity(0.28)
                 }
             }
             .padding(.top, level == 1 ? 10 : (level == 2 ? 8 : 5))
 
         case .paragraph(let content):
-            Text(inlineAttributed(content))
+            Text(MarkdownParser.inlineAttributed(content))
                 .font(.system(size: fontSize))
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -46,7 +44,7 @@ struct MarkdownView: View {
                             .font(.system(size: fontSize, weight: .semibold))
                             .foregroundStyle(.tertiary)
                             .frame(width: 8, alignment: .center)
-                        Text(inlineAttributed(item))
+                        Text(MarkdownParser.inlineAttributed(item))
                             .font(.system(size: fontSize))
                             .lineSpacing(2.5)
                             .fixedSize(horizontal: false, vertical: true)
@@ -63,7 +61,7 @@ struct MarkdownView: View {
                             .font(.system(size: fontSize, weight: .medium).monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .frame(minWidth: 18, alignment: .trailing)
-                        Text(inlineAttributed(item.text))
+                        Text(MarkdownParser.inlineAttributed(item.text))
                             .font(.system(size: fontSize))
                             .lineSpacing(2.5)
                             .fixedSize(horizontal: false, vertical: true)
@@ -76,7 +74,7 @@ struct MarkdownView: View {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.accentColor.opacity(0.55))
                     .frame(width: 2.5)
-                Text(inlineAttributed(content))
+                Text(MarkdownParser.inlineAttributed(content))
                     .font(.system(size: fontSize))
                     .lineSpacing(2.5)
                     .foregroundStyle(.secondary)
@@ -102,46 +100,28 @@ struct MarkdownView: View {
         default: fontSize + 0.5
         }
     }
-
-    private func inlineAttributed(_ raw: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let parsed = try? AttributedString(markdown: raw, options: options) {
-            return parsed
-        }
-        return AttributedString(raw)
-    }
 }
 
 private struct CodeBlockView: View {
     let language: String?
     let code: String
     let fontSize: CGFloat
-    @State private var copied = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let labelText = language.flatMap { $0.isEmpty ? nil : $0 } ?? "code"
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(language?.isEmpty == false ? language! : "code")
+                Text(labelText)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copied = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.2))
-                        copied = false
-                    }
-                } label: {
+                CopyFeedbackButton(text: code) { copied in
                     Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10.5))
+                        .foregroundStyle(copied ? .green : .secondary)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(copied ? .green : .secondary)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)

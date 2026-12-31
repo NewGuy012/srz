@@ -723,11 +723,6 @@ final class AppState {
         return panel.runModal() == .OK ? panel.url : nil
     }
 
-    func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
-
     func shutdown() {
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()

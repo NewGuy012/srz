@@ -1,8 +1,7 @@
-import AppKit
 import SrzAppCore
 import SwiftUI
 
-struct SettingsWindowView: View {
+struct SettingsView: View {
     @Bindable var state: AppState
 
     var body: some View {
@@ -153,22 +152,11 @@ struct SettingsWindowView: View {
     private var statusIndicator: some View {
         switch state.serverState {
         case .checking:
-            HStack(spacing: 5) {
-                Circle().fill(.orange).frame(width: 6.5, height: 6.5)
-                Text("Checking…").font(.caption).foregroundStyle(.secondary)
-            }
+            StatusDotLabel(color: .orange, text: "Checking…")
         case .connected(let models, _):
-            HStack(spacing: 5) {
-                Circle().fill(.green).frame(width: 6.5, height: 6.5)
-                Text("\(models.count) model\(models.count == 1 ? "" : "s")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            StatusDotLabel(color: .green, text: "\(models.count) model\(models.count == 1 ? "" : "s")")
         case .unreachable:
-            HStack(spacing: 5) {
-                Circle().fill(.red).frame(width: 6.5, height: 6.5)
-                Text("Offline").font(.caption).foregroundStyle(.red)
-            }
+            StatusDotLabel(color: .red, text: "Offline", textColor: .red)
         }
     }
 

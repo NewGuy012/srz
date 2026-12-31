@@ -180,4 +180,22 @@ public enum MarkdownParser {
         guard after.hasPrefix(". ") || after.hasPrefix(") ") else { return nil }
         return OrderedListItem(number: num, text: String(after.dropFirst(2)))
     }
+
+    public static func inlineAttributed(_ raw: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        guard var parsed = try? AttributedString(markdown: raw, options: options) else {
+            return AttributedString(raw)
+        }
+        // Strip non-HTTP(S) links so prompt-injected summaries cannot launch file://, smb://, or app schemes.
+        let unsafeRanges = parsed.runs[\.link].compactMap { link, range -> Range<AttributedString.Index>? in
+            guard let link, !InputClassifier.isSafeExternalURL(link) else { return nil }
+            return range
+        }
+        for range in unsafeRanges {
+            parsed[range].link = nil
+        }
+        return parsed
+    }
 }

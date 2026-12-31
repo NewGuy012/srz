@@ -1,4 +1,3 @@
-import AppKit
 import SrzAppCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -122,38 +121,21 @@ struct SummarizeComposerView: View {
 
                 Spacer(minLength: 4)
 
-                if state.isStreaming {
-                    Button {
-                        state.cancelSummarize()
-                    } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, height: 28)
-                            .background(Color.primary.opacity(0.14), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Stop generating")
-                } else {
-                    Button {
-                        state.summarize()
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(canSubmit ? .white : .secondary)
-                            .frame(width: 28, height: 28)
-                            .background(canSubmit ? Color.accentColor : Color.primary.opacity(0.10), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!canSubmit)
-                    .help("Summarize (⌘↩)")
-                }
+                ActionCircleButton(
+                    isRunning: state.isStreaming,
+                    canSubmit: canSubmit,
+                    size: 28,
+                    commandReturnSubmit: true,
+                    stopHelp: "Stop generating",
+                    submitHelp: "Summarize (⌘↩)",
+                    onStop: { state.cancelSummarize() },
+                    onSubmit: { state.summarize() }
+                )
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
         }
-        .srzGlassSurface(cornerRadius: 14)
+        .srzGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
@@ -356,54 +338,43 @@ struct SummarizeComposerView: View {
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
-                let path: String?
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    path = url.path
-                } else if let url = item as? URL {
-                    path = url.path
-                } else {
-                    path = nil
-                }
-                if let path {
-                    Task { @MainActor in
-                        state.inputText = path
-                        state.inputMode = .document
-                    }
-                }
-            }
-            return true
+            return loadDroppedURL(from: provider, type: .fileURL, mode: .document) { $0.path }
         }
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.url.identifier) { item, _ in
-                let urlString: String?
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    urlString = url.absoluteString
-                } else if let url = item as? URL {
-                    urlString = url.absoluteString
-                } else {
-                    urlString = nil
-                }
-                if let urlString {
-                    Task { @MainActor in
-                        state.inputText = urlString
-                        state.inputMode = .auto
-                    }
-                }
-            }
-            return true
+            return loadDroppedURL(from: provider, type: .url, mode: .auto) { $0.absoluteString }
         }
         if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             _ = provider.loadObject(ofClass: String.self) { str, _ in
-                if let str {
-                    Task { @MainActor in
-                        state.inputText = str
-                        state.inputMode = .auto
-                    }
+                guard let str else { return }
+                Task { @MainActor in
+                    state.inputText = str
+                    state.inputMode = .auto
                 }
             }
             return true
         }
         return false
+    }
+
+    private func loadDroppedURL(
+        from provider: NSItemProvider,
+        type: UTType,
+        mode: InputMode,
+        extract: @escaping @Sendable (URL) -> String
+    ) -> Bool {
+        provider.loadItem(forTypeIdentifier: type.identifier) { item, _ in
+            let url: URL? = if let data = item as? Data {
+                URL(dataRepresentation: data, relativeTo: nil)
+            } else {
+                item as? URL
+            }
+            guard let url else { return }
+            let value = extract(url)
+            Task { @MainActor in
+                state.inputText = value
+                state.inputMode = mode
+            }
+        }
+        return true
     }
 }

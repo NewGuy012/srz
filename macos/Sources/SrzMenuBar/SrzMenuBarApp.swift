@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         contextMenu.addItem(makeMenuItem("Pop Out Reader Window", action: #selector(openReaderWindow)))
         contextMenu.addItem(makeMenuItem("Open Library Dashboard", action: #selector(openDashboardFromMenu)))
         contextMenu.addItem(.separator())
-        contextMenu.addItem(makeMenuItem("Settings…", action: #selector(openSettingsWindow), keyEquivalent: ","))
+        contextMenu.addItem(makeMenuItem("Settings…", action: #selector(openSettings), keyEquivalent: ","))
         contextMenu.addItem(.separator())
         contextMenu.addItem(makeMenuItem("Quit srz", action: #selector(quitApp), keyEquivalent: "q"))
 
@@ -177,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         readerWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func openSettingsWindow() {
+    @objc private func openSettings() {
         state.route = .settings
         showPopover(focusInput: false)
     }

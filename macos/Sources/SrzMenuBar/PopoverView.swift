@@ -8,9 +8,7 @@ struct PopoverView: View {
     static let maxHeight: CGFloat = 612
 
     @Bindable var state: AppState
-    @State private var showThinking = false
-    @State private var copiedSummary = false
-    @State private var hoveredHistoryId: Int64?
+    @State private var hoveredRecentId: Int64?
     @State private var quitHovered = false
 
     static func preferredHeight(for state: AppState) -> CGFloat {
@@ -24,7 +22,11 @@ struct PopoverView: View {
                 return 592
             }
             let rowCount = min(state.historyItems.count, 3)
-            let target = rowCount == 0 ? minHeight : (264 + CGFloat(rowCount) * 44)
+            var target = rowCount == 0 ? minHeight : (264 + CGFloat(rowCount) * 44)
+            if state.activeError != nil { target += 44 }
+            if state.pendingClarification != nil { target += 38 }
+            if state.inputMode == .book { target += 34 }
+            if state.inputMode == .news, !(state.configSnapshot?.feedBundles.isEmpty ?? true) { target += 34 }
             return min(max(target, minHeight), maxHeight)
         }
     }
@@ -38,21 +40,17 @@ struct PopoverView: View {
                 case .home:
                     homeContent
                 case .history:
-                    historyContent
+                    HistoryView(state: state)
                 case .settings:
-                    SettingsWindowView(state: state)
+                    SettingsView(state: state)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             footerBar
         }
         .frame(width: Self.popoverWidth)
-        .onAppear {
-            state.bootstrap()
-        }
-        .onChange(of: state.inputFocusToken) { _, _ in
-            state.route = .home
-        }
+        .onAppear { state.bootstrap() }
+        .onChange(of: state.inputFocusToken) { _, _ in state.route = .home }
         .onChange(of: state.route) { _, newRoute in
             if newRoute == .history {
                 Task { await state.loadHistory() }
@@ -60,6 +58,9 @@ struct PopoverView: View {
             pushTargetHeight()
         }
         .onChange(of: state.hasAnyActiveContent) { _, _ in pushTargetHeight() }
+        .onChange(of: state.activeError != nil) { _, _ in pushTargetHeight() }
+        .onChange(of: state.pendingClarification != nil) { _, _ in pushTargetHeight() }
+        .onChange(of: state.inputMode) { _, _ in pushTargetHeight() }
         .onChange(of: state.historyItems.count) { _, _ in pushTargetHeight() }
         .onChange(of: state.doctorReport != nil) { _, _ in pushTargetHeight() }
     }
@@ -68,7 +69,7 @@ struct PopoverView: View {
         state.onPreferredHeightChange?(Self.preferredHeight(for: state))
     }
 
-    // MARK: - Header
+    // MARK: - Header & Footer
 
     @ViewBuilder
     private var headerBar: some View {
@@ -107,7 +108,7 @@ struct PopoverView: View {
                     .font(.system(size: 10.5, weight: .medium))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .srzGlassCapsule(interactive: true)
+                    .srzGlass(in: Capsule(), interactive: true)
             }
 
             Spacer(minLength: 4)
@@ -226,27 +227,16 @@ struct PopoverView: View {
     private var modelSelector: some View {
         switch state.serverState {
         case .checking:
-            HStack(spacing: 6) {
-                Circle().fill(.orange).frame(width: 6.5, height: 6.5)
-                Text("Connecting…")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 6)
+            StatusDotLabel(color: .orange, text: "Connecting…", font: .system(size: 12, weight: .medium))
+                .padding(.horizontal, 6)
         case .unreachable(let msg):
-            HStack(spacing: 6) {
-                Circle().fill(.red).frame(width: 6.5, height: 6.5)
-                Text("Offline")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.red)
-            }
-            .padding(.horizontal, 6)
-            .help("Unreachable: \(msg)")
+            StatusDotLabel(color: .red, text: "Offline", textColor: .red, font: .system(size: 12, weight: .medium))
+                .padding(.horizontal, 6)
+                .help("Unreachable: \(msg)")
         case .connected(let models, _):
             Menu {
                 Button {
-                    state.modelOverride = ""
-                    Task { await state.refreshBackend() }
+                    state.selectModel("")
                 } label: {
                     let isAuto = InputClassifier.trimmedNonEmpty(state.modelOverride) == nil
                     Label("Auto-detect", systemImage: isAuto ? "checkmark" : "wand.and.stars")
@@ -256,8 +246,7 @@ struct PopoverView: View {
                     Divider()
                     ForEach(models) { model in
                         Button {
-                            state.modelOverride = model.id
-                            Task { await state.refreshBackend() }
+                            state.selectModel(model.id)
                         } label: {
                             let selected = state.modelOverride == model.id
                             Label(modelMenuTitle(model), systemImage: selected ? "checkmark" : (model.isLoaded ? "circle.fill" : "cpu"))
@@ -266,9 +255,7 @@ struct PopoverView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(.green)
-                        .frame(width: 6.5, height: 6.5)
+                    Circle().fill(.green).frame(width: 6.5, height: 6.5)
                     Text(state.preferredModelLabel)
                         .font(.system(size: 12.5, weight: .semibold))
                         .lineLimit(1)
@@ -279,7 +266,7 @@ struct PopoverView: View {
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .srzGlassCapsule(interactive: true)
+                .srzGlass(in: Capsule(), interactive: true)
                 .contentShape(Capsule())
             }
             .menuStyle(.button)
@@ -305,30 +292,10 @@ struct PopoverView: View {
             SummarizeComposerView(state: state, focusTrigger: state.inputFocusToken, autoFocus: true)
 
             if let error = state.activeError {
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                        .padding(.top, 1)
-                    Text(error)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        state.activeError = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                ErrorBanner(message: error) { state.activeError = nil }
             }
 
-            if state.isStreaming || state.activeSummary != nil || !state.streamingMarkdown.isEmpty {
+            if state.hasAnyActiveContent {
                 resultSection
             } else {
                 recentSection
@@ -337,8 +304,6 @@ struct PopoverView: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
     }
-
-    // MARK: - Idle Recent Items
 
     private var recentSection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -377,13 +342,9 @@ struct PopoverView: View {
     }
 
     private func recentRow(_ item: HistoryEntry) -> some View {
-        let hovered = hoveredHistoryId == item.id
+        let hovered = hoveredRecentId == item.id
         return HStack(spacing: 9) {
-            Image(systemName: SrzFormat.targetSymbol(item.targetType))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(SrzFormat.targetTint(item.targetType))
-                .frame(width: 24, height: 24)
-                .background(SrzFormat.targetTint(item.targetType).opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            TargetIconTile(targetType: item.targetType, size: 24)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
@@ -410,7 +371,7 @@ struct PopoverView: View {
                 .fill(hovered ? Color.primary.opacity(0.06) : Color.clear)
         )
         .contentShape(Rectangle())
-        .onHover { hoveredHistoryId = $0 ? item.id : (hoveredHistoryId == item.id ? nil : hoveredHistoryId) }
+        .onHover { hoveredRecentId = $0 ? item.id : (hoveredRecentId == item.id ? nil : hoveredRecentId) }
         .onTapGesture {
             Task { await state.openHistoryItem(id: item.id, popOut: false) }
         }
@@ -428,26 +389,14 @@ struct PopoverView: View {
                     .lineLimit(1)
 
                 if state.activeSummary?.isCached == true {
-                    Text("Cached")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.blue)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.blue.opacity(0.12), in: Capsule())
+                    CachedBadge(compact: true)
                 }
 
                 Spacer()
 
                 if let summary = state.activeSummary {
-                    Button {
-                        state.copy(summary.summary)
-                        copiedSummary = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.2))
-                            copiedSummary = false
-                        }
-                    } label: {
-                        Image(systemName: copiedSummary ? "checkmark" : "doc.on.doc")
+                    CopyFeedbackButton(text: summary.summary) { copied in
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 11))
                     }
                     .buttonStyle(SrzSubtleIconButtonStyle(size: 23))
@@ -484,28 +433,13 @@ struct PopoverView: View {
                 .help("Dismiss summary")
             }
 
-            let thinkingText = state.streamingThinking.isEmpty
-                ? (state.activeSummary?.reasoning ?? "")
-                : state.streamingThinking
-            if !thinkingText.isEmpty {
-                DisclosureGroup(
-                    state.isStreaming && state.streamingMarkdown.isEmpty ? "Thinking…" : "Thinking",
-                    isExpanded: $showThinking
-                ) {
-                    ScrollView {
-                        Text(thinkingText)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                    }
-                    .frame(maxHeight: 90)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-            }
+            ThinkingDisclosure(
+                text: state.streamingThinking.isEmpty ? (state.activeSummary?.reasoning ?? "") : state.streamingThinking,
+                isGenerating: state.isStreaming && state.streamingMarkdown.isEmpty,
+                idleTitle: "Thinking",
+                maxHeight: 90,
+                fontSize: 11
+            )
 
             ScrollView {
                 let previewText = state.activeSummary?.summary ?? state.streamingMarkdown
@@ -559,44 +493,13 @@ struct PopoverView: View {
                     .padding(.vertical, 2)
                 }
 
-                HStack(spacing: 6) {
-                    TextField("Ask a follow-up…", text: $state.qaDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .padding(.leading, 11)
-                        .padding(.vertical, 6)
-                        .onSubmit { state.sendQuestion() }
-                        .disabled(state.isAsking)
-
-                    if state.isAsking {
-                        Button {
-                            state.cancelAsk()
-                        } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 22, height: 22)
-                                .background(Color.primary.opacity(0.14), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 4)
-                    } else {
-                        let ready = !state.qaDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        Button {
-                            state.sendQuestion()
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(ready ? .white : .secondary)
-                                .frame(width: 22, height: 22)
-                                .background(ready ? Color.accentColor : Color.primary.opacity(0.10), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!ready)
-                        .padding(.trailing, 4)
-                    }
-                }
-                .srzGlassCapsule()
+                FollowUpInputBar(
+                    draft: $state.qaDraft,
+                    isAsking: state.isAsking,
+                    compact: true,
+                    onSend: { state.sendQuestion() },
+                    onStop: { state.cancelAsk() }
+                )
 
                 if let qaError = state.qaError {
                     Text(qaError)
@@ -604,165 +507,6 @@ struct PopoverView: View {
                         .foregroundStyle(.red)
                 }
             }
-        }
-    }
-
-    // MARK: - History Route
-
-    private var historyContent: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
-                TextField("Search summaries…", text: $state.searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .onChange(of: state.searchQuery) { _, _ in
-                        state.scheduleSearch()
-                    }
-                if !state.searchQuery.isEmpty {
-                    Button {
-                        state.searchQuery = ""
-                        state.searchResults = []
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .srzGlassCapsule()
-            .padding(.horizontal, 12)
-
-            if let err = state.historyError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-            }
-
-            ScrollView {
-                LazyVStack(spacing: 3) {
-                    let query = state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !query.isEmpty {
-                        if state.searchResults.isEmpty {
-                            Text("No matches for \"\(query)\".")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 24)
-                        } else {
-                            ForEach(state.searchResults) { res in
-                                historyRow(
-                                    id: res.id,
-                                    title: res.title,
-                                    targetType: res.targetType,
-                                    subtitle: res.snippet,
-                                    meta: SrzFormat.relativeDate(res.createdAt),
-                                    tags: res.tags ?? []
-                                )
-                            }
-                        }
-                    } else if state.historyItems.isEmpty {
-                        Text(state.isLoadingHistory ? "Loading history…" : "No summaries yet.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 24)
-                    } else {
-                        ForEach(state.historyItems) { item in
-                            let modelName = ModelInfo.formatDisplayName(item.model).name
-                            let subtitle = "\(modelName) · \(item.style.capitalized) · \(item.wordCount)w"
-                            historyRow(
-                                id: item.id,
-                                title: item.title,
-                                targetType: item.targetType,
-                                subtitle: subtitle,
-                                meta: SrzFormat.relativeDate(item.createdAt),
-                                tags: item.tags ?? []
-                            )
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 12)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func historyRow(
-        id: Int64,
-        title: String,
-        targetType: String,
-        subtitle: String,
-        meta: String,
-        tags: [String]
-    ) -> some View {
-        let hovered = hoveredHistoryId == id
-        return HStack(alignment: .center, spacing: 9) {
-            Image(systemName: SrzFormat.targetSymbol(targetType))
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(SrzFormat.targetTint(targetType))
-                .frame(width: 26, height: 26)
-                .background(SrzFormat.targetTint(targetType).opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                HStack(spacing: 5) {
-                    Text(meta)
-                    ForEach(tags.prefix(3), id: \.self) { tag in
-                        Text("#\(tag)")
-                            .foregroundStyle(Color.accentColor)
-                    }
-                }
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-            }
-
-            Spacer(minLength: 4)
-
-            if hovered {
-                HStack(spacing: 2) {
-                    Button {
-                        Task { await state.openHistoryItem(id: id, popOut: true) }
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 10.5))
-                    }
-                    .buttonStyle(SrzSubtleIconButtonStyle(size: 24))
-                    .help("Open in Reader window")
-
-                    Button {
-                        state.openHTMLView(id: id)
-                    } label: {
-                        Image(systemName: "safari")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(SrzSubtleIconButtonStyle(size: 24))
-                    .help("Open styled HTML view")
-                }
-            }
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(hovered ? Color.primary.opacity(0.06) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onHover { hoveredHistoryId = $0 ? id : (hoveredHistoryId == id ? nil : hoveredHistoryId) }
-        .onTapGesture {
-            Task { await state.openHistoryItem(id: id, popOut: false) }
         }
     }
 }
