@@ -6,15 +6,11 @@ private final class ProcessRegistry: @unchecked Sendable {
     private var processes: [ObjectIdentifier: Process] = [:]
 
     func insert(_ process: Process) {
-        lock.withLock {
-            processes[ObjectIdentifier(process)] = process
-        }
+        lock.withLock { processes[ObjectIdentifier(process)] = process }
     }
 
     func remove(_ process: Process) {
-        _ = lock.withLock {
-            processes.removeValue(forKey: ObjectIdentifier(process))
-        }
+        _ = lock.withLock { processes.removeValue(forKey: ObjectIdentifier(process)) }
     }
 
     func terminateAll() {
@@ -32,6 +28,8 @@ private final class ProcessRegistry: @unchecked Sendable {
         guard process.isRunning else { return }
         let pid = process.processIdentifier
         process.terminate()
+        // Guard pid > 0 so SIGKILL can never target the process group (0) or all user processes (-1).
+        guard pid > 0 else { return }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
             if process.isRunning {
                 kill(pid, SIGKILL)
@@ -40,83 +38,46 @@ private final class ProcessRegistry: @unchecked Sendable {
     }
 }
 
-private final class StreamBuffer: @unchecked Sendable {
+private final class SubprocessState: @unchecked Sendable {
     private static let maxStderrBytes = 64 * 1024
     private let lock = NSLock()
-    private var stdoutPending = Data()
-    private var stderrData = Data()
+    private var stderr = Data()
     private var cancelled = false
+    private var launched = false
+    private var stdoutClosed = false
+    private var stderrClosed = false
 
-    func markCancelled() {
-        lock.withLock { cancelled = true }
+    func requestCancel() -> Bool {
+        lock.withLock {
+            cancelled = true
+            return launched
+        }
     }
 
     var isCancelled: Bool {
         lock.withLock { cancelled }
     }
 
-    func appendStdoutAndTakeLines(_ chunk: Data) -> [Data] {
-        guard !chunk.isEmpty else { return [] }
-        return lock.withLock {
-            stdoutPending.append(chunk)
-            var lines: [Data] = []
-            while let nlIndex = stdoutPending.firstIndex(of: 0x0A) {
-                lines.append(Data(stdoutPending[stdoutPending.startIndex..<nlIndex]))
-                let next = stdoutPending.index(after: nlIndex)
-                stdoutPending.removeSubrange(stdoutPending.startIndex..<next)
-            }
-            return lines
+    func markLaunched() -> Bool {
+        lock.withLock {
+            launched = true
+            return cancelled
         }
     }
 
-    func takeRemainingStdout() -> Data {
+    func markStdoutClosed() -> Bool {
         lock.withLock {
-            let rest = stdoutPending
-            stdoutPending.removeAll()
-            return rest
+            guard !stdoutClosed else { return false }
+            stdoutClosed = true
+            return true
         }
     }
 
-    func appendStderr(_ chunk: Data) {
-        guard !chunk.isEmpty else { return }
+    func markStderrClosed() -> Bool {
         lock.withLock {
-            let remaining = Self.maxStderrBytes - stderrData.count
-            guard remaining > 0 else { return }
-            stderrData.append(chunk.prefix(remaining))
-        }
-    }
-
-    func stderrString() -> String {
-        lock.withLock {
-            String(decoding: stderrData, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-    }
-}
-
-private final class OutputAccumulator: @unchecked Sendable {
-    private static let maxStdoutBytes = 32 * 1024 * 1024
-    private static let maxStderrBytes = 64 * 1024
-    private let lock = NSLock()
-    private var stdout = Data()
-    private var stderr = Data()
-    private var stdoutOverflowed = false
-    private var cancelled = false
-
-    func markCancelled() {
-        lock.withLock { cancelled = true }
-    }
-
-    func appendStdout(_ chunk: Data) {
-        guard !chunk.isEmpty else { return }
-        lock.withLock {
-            let remaining = Self.maxStdoutBytes - stdout.count
-            guard remaining > 0 else {
-                stdoutOverflowed = true
-                return
-            }
-            if chunk.count > remaining { stdoutOverflowed = true }
-            stdout.append(chunk.prefix(remaining))
+            guard !stderrClosed else { return false }
+            stderrClosed = true
+            return true
         }
     }
 
@@ -129,22 +90,117 @@ private final class OutputAccumulator: @unchecked Sendable {
         }
     }
 
-    func snapshot() -> (stdout: Data, stderr: String, overflowed: Bool, cancelled: Bool) {
+    func stderrString() -> String {
         lock.withLock {
-            (
-                stdout,
-                String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
-                stdoutOverflowed,
-                cancelled
-            )
+            String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+}
+
+private final class BufferedStdout: @unchecked Sendable {
+    private static let maxBytes = 32 * 1024 * 1024
+    private let lock = NSLock()
+    private var data = Data()
+    private var overflowed = false
+
+    func append(_ chunk: Data) -> Bool {
+        guard !chunk.isEmpty else { return false }
+        return lock.withLock {
+            let remaining = Self.maxBytes - data.count
+            guard remaining > 0 else {
+                overflowed = true
+                return true
+            }
+            if chunk.count > remaining { overflowed = true }
+            data.append(chunk.prefix(remaining))
+            return overflowed
+        }
+    }
+
+    func snapshot() -> (data: Data, overflowed: Bool) {
+        lock.withLock { (data, overflowed) }
+    }
+}
+
+private final class StreamLineBuffer<ResultValue: Decodable & Sendable>: @unchecked Sendable {
+    private let maxLineBytes: Int
+    private let lock = NSLock()
+    private let decoder = StreamEventDecoder.makeDecoder()
+    private var pending = Data()
+    private var overflowed = false
+
+    init(maxLineBytes: Int) {
+        self.maxLineBytes = maxLineBytes
+    }
+
+    var didOverflow: Bool {
+        lock.withLock { overflowed }
+    }
+
+    func append(_ chunk: Data) -> (events: [StreamEvent<ResultValue>], overflowed: Bool) {
+        guard !chunk.isEmpty else { return ([], false) }
+        return lock.withLock {
+            guard !overflowed else { return ([], true) }
+            var events: [StreamEvent<ResultValue>] = []
+            var cursor = chunk.startIndex
+
+            while let nl = chunk[cursor...].firstIndex(of: 0x0A) {
+                let slice = chunk[cursor..<nl]
+                if pending.count + slice.count > maxLineBytes {
+                    overflowed = true
+                    pending.removeAll()
+                    return (events, true)
+                }
+                let line: Data
+                if pending.isEmpty {
+                    line = Data(slice)
+                } else {
+                    pending.append(slice)
+                    line = pending
+                    pending = Data()
+                }
+                if let event = try? StreamEventDecoder.decode(line: line, as: ResultValue.self, decoder: decoder) {
+                    events.append(event)
+                }
+                cursor = chunk.index(after: nl)
+            }
+
+            let tail = chunk[cursor...]
+            if !tail.isEmpty {
+                if pending.count + tail.count > maxLineBytes {
+                    overflowed = true
+                    pending.removeAll()
+                    return (events, true)
+                }
+                pending.append(tail)
+            }
+            return (events, false)
+        }
+    }
+
+    func flushTail() -> StreamEvent<ResultValue>? {
+        lock.withLock {
+            guard !overflowed, !pending.isEmpty else { return nil }
+            let line = pending
+            pending.removeAll()
+            return try? StreamEventDecoder.decode(line: line, as: ResultValue.self, decoder: decoder)
         }
     }
 }
 
 public final class SrzRunner: Sendable {
-    private let registry = ProcessRegistry()
+    static let defaultMaxStreamLineBytes = 4 * 1024 * 1024
 
-    public init() {}
+    private let registry = ProcessRegistry()
+    private let maxStreamLineBytes: Int
+
+    public init() {
+        self.maxStreamLineBytes = Self.defaultMaxStreamLineBytes
+    }
+
+    init(maxStreamLineBytes: Int) {
+        self.maxStreamLineBytes = maxStreamLineBytes
+    }
 
     public func terminateAll() {
         registry.terminateAll()
@@ -163,76 +219,44 @@ public final class SrzRunner: Sendable {
         customBinaryPath: String? = nil
     ) async throws -> Data {
         let binary = try resolveBinary(customPath: customBinaryPath)
-        let registry = self.registry
-        let box = Process()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        let acc = OutputAccumulator()
+        let process = Process()
+        let state = SubprocessState()
+        let stdout = BufferedStdout()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                box.executableURL = binary.url
-                box.arguments = args
-                box.environment = Self.subprocessEnvironment()
-                box.standardOutput = stdoutPipe
-                box.standardError = stderrPipe
-                let stdinPipe = Self.configureStdin(for: box, data: stdin)
-
-                stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        handle.readabilityHandler = nil
-                    } else {
-                        acc.appendStdout(chunk)
+                launch(
+                    process: process,
+                    state: state,
+                    binaryURL: binary.url,
+                    args: args,
+                    stdin: stdin,
+                    onStdout: { chunk in
+                        if stdout.append(chunk) {
+                            ProcessRegistry.terminateGracefully(process)
+                        }
+                    },
+                    onFinish: { status, stderr, cancelled in
+                        let (outData, overflowed) = stdout.snapshot()
+                        if cancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else if overflowed {
+                            continuation.resume(throwing: SrzError.decodingFailed("Command output exceeded 32 MB safety limit"))
+                        } else if status == 0 {
+                            continuation.resume(returning: outData)
+                        } else {
+                            continuation.resume(throwing: SrzError.commandFailed(status: status, message: stderr))
+                        }
+                    },
+                    onLaunchError: { error in
+                        continuation.resume(throwing: error)
                     }
-                }
-                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        handle.readabilityHandler = nil
-                    } else {
-                        acc.appendStderr(chunk)
-                    }
-                }
-
-                box.terminationHandler = { proc in
-                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                    stderrPipe.fileHandleForReading.readabilityHandler = nil
-                    acc.appendStdout(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
-                    acc.appendStderr(stderrPipe.fileHandleForReading.readDataToEndOfFile())
-                    registry.remove(proc)
-
-                    let (outData, errText, overflowed, cancelled) = acc.snapshot()
-                    if cancelled {
-                        continuation.resume(throwing: CancellationError())
-                    } else if overflowed {
-                        continuation.resume(throwing: SrzError.decodingFailed("Command output exceeded 32 MB safety limit"))
-                    } else if proc.terminationStatus == 0 {
-                        continuation.resume(returning: outData)
-                    } else {
-                        continuation.resume(throwing: SrzError.commandFailed(
-                            status: proc.terminationStatus,
-                            message: errText
-                        ))
-                    }
-                }
-
-                registry.insert(box)
-                do {
-                    try box.run()
-                    if let stdinPipe, let stdin {
-                        Self.writeStdinAsync(pipe: stdinPipe, data: stdin)
-                    }
-                } catch {
-                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                    stderrPipe.fileHandleForReading.readabilityHandler = nil
-                    registry.remove(box)
-                    continuation.resume(throwing: error)
-                }
+                )
             }
         } onCancel: {
-            acc.markCancelled()
-            ProcessRegistry.terminateGracefully(box)
+            if state.requestCancel() {
+                ProcessRegistry.terminateGracefully(process)
+            }
         }
     }
 
@@ -276,100 +300,142 @@ public final class SrzRunner: Sendable {
             }
 
             let process = Process()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            let buffer = StreamBuffer()
-            let registry = self.registry
-
-            process.executableURL = binary.url
-            process.arguments = args
-            process.environment = Self.subprocessEnvironment()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-            let stdinPipe = Self.configureStdin(for: process, data: stdin)
-
-            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                if chunk.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                let decoder = StreamEventDecoder.makeDecoder()
-                for line in buffer.appendStdoutAndTakeLines(chunk) {
-                    if let event = try? StreamEventDecoder.decode(line: line, as: resultType, decoder: decoder) {
-                        continuation.yield(event)
-                    }
-                }
-            }
-
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                if chunk.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                buffer.appendStderr(chunk)
-            }
-
-            process.terminationHandler = { proc in
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-                let decoder = StreamEventDecoder.makeDecoder()
-                let tail = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                for line in buffer.appendStdoutAndTakeLines(tail) {
-                    if let event = try? StreamEventDecoder.decode(line: line, as: resultType, decoder: decoder) {
-                        continuation.yield(event)
-                    }
-                }
-                let finalLine = buffer.takeRemainingStdout()
-                if !finalLine.isEmpty,
-                   let event = try? StreamEventDecoder.decode(line: finalLine, as: resultType, decoder: decoder)
-                {
-                    continuation.yield(event)
-                }
-
-                buffer.appendStderr(stderrPipe.fileHandleForReading.readDataToEndOfFile())
-                registry.remove(proc)
-
-                if buffer.isCancelled {
-                    continuation.finish(throwing: CancellationError())
-                } else if proc.terminationStatus == 0 {
-                    continuation.finish()
-                } else {
-                    continuation.finish(throwing: SrzError.commandFailed(
-                        status: proc.terminationStatus,
-                        message: buffer.stderrString()
-                    ))
-                }
-            }
+            let state = SubprocessState()
+            let lineBuffer = StreamLineBuffer<ResultValue>(maxLineBytes: maxStreamLineBytes)
 
             continuation.onTermination = { termination in
-                if case .cancelled = termination {
-                    buffer.markCancelled()
+                if case .cancelled = termination, state.requestCancel() {
                     ProcessRegistry.terminateGracefully(process)
                 }
             }
 
-            registry.insert(process)
-            if buffer.isCancelled {
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                registry.remove(process)
-                continuation.finish(throwing: CancellationError())
+            launch(
+                process: process,
+                state: state,
+                binaryURL: binary.url,
+                args: args,
+                stdin: stdin,
+                onStdout: { chunk in
+                    let (events, overflowed) = lineBuffer.append(chunk)
+                    for event in events {
+                        continuation.yield(event)
+                    }
+                    if overflowed {
+                        ProcessRegistry.terminateGracefully(process)
+                    }
+                },
+                onFinish: { status, stderr, cancelled in
+                    if !cancelled && !lineBuffer.didOverflow, let tail = lineBuffer.flushTail() {
+                        continuation.yield(tail)
+                    }
+                    if cancelled {
+                        continuation.finish(throwing: CancellationError())
+                    } else if lineBuffer.didOverflow {
+                        continuation.finish(throwing: SrzError.decodingFailed("Stream line exceeded safety limit"))
+                    } else if status == 0 {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: SrzError.commandFailed(status: status, message: stderr))
+                    }
+                },
+                onLaunchError: { error in
+                    continuation.finish(throwing: error)
+                }
+            )
+        }
+    }
+
+    private func launch(
+        process: Process,
+        state: SubprocessState,
+        binaryURL: URL,
+        args: [String],
+        stdin: Data?,
+        onStdout: @escaping @Sendable (Data) -> Void,
+        onFinish: @escaping @Sendable (Int32, String, Bool) -> Void,
+        onLaunchError: @escaping @Sendable (Error) -> Void
+    ) {
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        let readGroup = DispatchGroup()
+        let registry = self.registry
+
+        process.executableURL = binaryURL
+        process.arguments = args
+        process.environment = Self.subprocessEnvironment()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        let stdinPipe = Self.configureStdin(for: process, data: stdin)
+
+        func abortBeforeLaunch(_ error: Error) {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            if state.markStdoutClosed() { readGroup.leave() }
+            if state.markStderrClosed() { readGroup.leave() }
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            try? stdinPipe?.fileHandleForReading.close()
+            try? stdinPipe?.fileHandleForWriting.close()
+            registry.remove(process)
+            onLaunchError(error)
+        }
+
+        // Synchronize EOF on both pipes before completion so terminationHandler never races readabilityHandler.
+        readGroup.enter()
+        readGroup.enter()
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                if state.markStdoutClosed() { readGroup.leave() }
                 return
             }
-            do {
-                try process.run()
-                if let stdinPipe, let stdin {
-                    Self.writeStdinAsync(pipe: stdinPipe, data: stdin)
-                }
-            } catch {
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                registry.remove(process)
-                continuation.finish(throwing: error)
+            onStdout(chunk)
+        }
+
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                if state.markStderrClosed() { readGroup.leave() }
+                return
             }
+            state.appendStderr(chunk)
+        }
+
+        process.terminationHandler = { proc in
+            registry.remove(proc)
+            let status = proc.terminationStatus
+            readGroup.notify(queue: .global(qos: .userInitiated)) {
+                onFinish(status, state.stderrString(), state.isCancelled)
+            }
+        }
+
+        registry.insert(process)
+        if state.isCancelled {
+            abortBeforeLaunch(CancellationError())
+            return
+        }
+
+        do {
+            try process.run()
+        } catch {
+            abortBeforeLaunch(error)
+            return
+        }
+
+        // Close parent copies of child-side FDs so child exit delivers kernel EOF immediately.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+        try? stdinPipe?.fileHandleForReading.close()
+
+        if state.markLaunched() {
+            ProcessRegistry.terminateGracefully(process)
+        }
+
+        if let stdinPipe, let stdin {
+            Self.writeStdinAsync(pipe: stdinPipe, data: stdin)
         }
     }
 
