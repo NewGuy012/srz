@@ -65,8 +65,11 @@ Download archives and checksums from [GitHub Releases](https://github.com/NewGuy
 | Platform | Architecture | Archive |
 | :--- | :--- | :--- |
 | **macOS** | Apple Silicon (`aarch64`) | `srz-v*-aarch64-apple-darwin.tar.gz` |
+| **macOS Menu Bar App** | Apple Silicon (`aarch64`, macOS 14+) | `srz-v*-aarch64-apple-darwin.dmg` |
 | **Linux** | `x86_64` / `aarch64` | `srz-v*-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
 | **Windows** | `x86_64` | `srz-v*-x86_64-pc-windows-msvc.zip` |
+
+To install the macOS menu bar app, open the `.dmg` and drag `srz.app` into **Applications** (since the bundle is ad-hoc signed, approve the first launch in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/srz.app`).
 
 Verify SLSA Build Level 3 provenance with the GitHub CLI:
 

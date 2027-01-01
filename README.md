@@ -95,7 +95,7 @@ cargo install --path .
 
 ## 🍎 macOS Menu Bar App
 
-Prefer a quick desktop interface? Build the lightweight native macOS menu bar app (`srz.app`), inspired by [Llama-macOS](https://github.com/ggml-org/Llama-macOS).
+Prefer a quick desktop interface? Install the lightweight native macOS menu bar app (`srz.app`), inspired by [Llama-macOS](https://github.com/ggml-org/Llama-macOS).
 
 <p align="center">
   <img src="assets/macos-menubar.png" alt="srz macOS menu bar app showing quick input, recent history, live Markdown summary, and follow-up Q&A" width="760">
@@ -105,7 +105,14 @@ Prefer a quick desktop interface? Build the lightweight native macOS menu bar ap
 - 💬 **Live summaries & follow-ups**: Watch formatted summaries stream in, ask follow-up questions, or expand into a full Reader window.
 - 📚 **Built-in history & model switching**: Search past summaries and switch local models right from your menu bar.
 
-**Build and install** (macOS 14+ with Xcode):
+**Download** (Apple Silicon, macOS 14+):
+
+Download [`srz-aarch64-apple-darwin.dmg`](https://github.com/NewGuy012/srz/releases/latest/download/srz-aarch64-apple-darwin.dmg) (or pick a versioned `.dmg` and `.sha256` from [GitHub Releases](https://github.com/NewGuy012/srz/releases/latest)), open it, and drag `srz.app` into **Applications**.
+
+> [!NOTE]
+> `srz.app` is currently ad-hoc signed. If macOS blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/srz.app`.
+
+**Or build from source** (macOS 14+ with Xcode):
 
 ```bash
 ./scripts/build-macos-app.sh --install --open

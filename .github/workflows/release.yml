@@ -194,6 +194,31 @@ jobs:
           sha256_file "${ARCHIVE_VERSION}"
           sha256_file "${ARCHIVE_LATEST}"
 
+      - name: Build & package macOS menu bar app (.dmg)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          DMG_VERSION="srz-${VERSION}-${TARGET}.dmg"
+          DMG_LATEST="srz-${TARGET}.dmg"
+
+          ACTIVE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+          if [[ -z "${DEVELOPER_DIR:-}" && "${ACTIVE_DEV_DIR}" != *.app/Contents/Developer && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+          fi
+
+          swift test --package-path macos
+          ./scripts/build-macos-app.sh \
+            --rust-bin "target/${TARGET}/release/srz" \
+            --dmg-out "${DMG_VERSION}"
+          cp "${DMG_VERSION}" "${DMG_LATEST}"
+
+          shasum -a 256 "${DMG_VERSION}" > "${DMG_VERSION}.sha256"
+          shasum -a 256 "${DMG_LATEST}" > "${DMG_LATEST}.sha256"
+
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -201,6 +226,7 @@ jobs:
           path: |
             srz-*.tar.gz
             srz-*.zip
+            srz-*.dmg
             srz-*.sha256
           if-no-files-found: error
 
@@ -294,7 +320,7 @@ jobs:
       - name: Generate Consolidated SHA256SUMS
         run: |
           cd dist
-          sha256sum srz-*.tar.gz srz-*.zip > SHA256SUMS
+          sha256sum srz-*.tar.gz srz-*.zip srz-*.dmg > SHA256SUMS
           cat SHA256SUMS
 
       - name: Generate Artifact Attestations (SLSA Provenance)
@@ -303,6 +329,7 @@ jobs:
           subject-path: |
             dist/srz-*.tar.gz
             dist/srz-*.zip
+            dist/srz-*.dmg
 
       - name: Attach Compiled Binaries & Checksums
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
@@ -312,6 +339,7 @@ jobs:
           files: |
             dist/srz-*.tar.gz
             dist/srz-*.zip
+            dist/srz-*.dmg
             dist/srz-*.sha256
             dist/SHA256SUMS
         env:
@@ -495,7 +523,7 @@ jobs:
           gh release download "$TAG" --repo "$REPO" --dir verify-dist
           cd verify-dist
           sha256sum -c SHA256SUMS
-          for f in srz-*.tar.gz srz-*.zip; do
+          for f in srz-*.tar.gz srz-*.zip srz-*.dmg; do
             gh attestation verify "$f" --repo "$REPO"
           done
 
