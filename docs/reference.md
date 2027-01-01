@@ -51,9 +51,9 @@ Accepted by ingestion and compatible commands:
 | `--output <FILE>` | `-o` | Write output to a file (`.html`/`.htm` renders HTML for summaries; other extensions write raw Markdown, and single-turn `ask -o` writes raw answer text). |
 | `--plain` | | Raw Markdown without ANSI colors or paging. |
 | `--paging <MODE>` | | Pager mode: `auto` (default), `always`, or `never`. |
-| `--stream` | | Stream tokens live to `stdout`. |
+| `--stream` | | Stream tokens live to `stdout` (pair with `--json` for NDJSON `thinking`/`delta`/`result` events). |
 | `--show-thinking` (alias `--thinking`) | | Stream raw reasoning trace to `stderr` (default: compact `💭 Thought for X.Xs` timer). |
-| `--json` | | Emit machine-readable JSON on `stdout`. |
+| `--json` | | Emit machine-readable JSON on `stdout` (or NDJSON event lines with `--stream` when `-o` is unset). |
 | `--no-cache` | | Bypass cache for this run. |
 | `--quiet` | `-q` | Suppress spinners and non-essential progress lines. |
 | `--verbose` | `-v` | Show diagnostic timings and network logs. |
@@ -113,8 +113,8 @@ srz ask --tag rust --sources 5 "Compare memory models"          # Multi-doc libr
 srz ask -i                                                      # Interactive REPL ('exit', 'quit', Ctrl+C/D)
 ```
 
-- **Source selectors** (mutually exclusive; `--author` requires `--book`): `--web <URL>`, `--document <PATH>`, `--book <TITLE>`, `--library <QUERY>`. `--tag <TAG>` works standalone or alongside `--library`; `--sources <1..=10>` caps matched entries (default `5`), using cached page text when available and saved summaries offline.
-- **Session management** (mutually exclusive with each other and with source flags): `--chats` (list), `--resume <ID>` (continue with original single or `srz://library?ids=...` context; accepts an optional `[QUESTION]` and enters interactive mode afterward), `--show-chat <ID>` (print transcript), `--delete-chat <ID>`.
+- **Source selectors** (mutually exclusive; `--author` requires `--book`): `--web <URL>`, `--document <PATH>`, `--book <TITLE>`, `--library <QUERY>`, `--id <ID>`. `--tag <TAG>` works standalone or alongside `--library`; `--sources <1..=10>` caps matched entries (default `5`), using cached page text when available and saved summaries offline.
+- **Session management** (mutually exclusive with each other and with source flags): `--chats` (list), `--resume <ID>` (continue with original single or `srz://library?ids=...` context; runs single-turn when `[QUESTION]` is provided unless `-i` is passed, or enters interactive mode when `[QUESTION]` is omitted), `--show-chat <ID>` (print transcript), `--delete-chat <ID>`.
 - Also honors `--json` and `-o` / `--output`.
 
 ---
@@ -192,9 +192,9 @@ eval (srz completions elvish | slurp)                           # Elvish (~/.con
 ### Config Commands (`srz config`)
 
 ```bash
-srz config path   # Show resolved config path and whether it exists
-srz config show   # Print active resolved settings, styles, and feed bundles
-srz config init   # Create a hardware-tailored config.toml (0600, refuses to overwrite)
+srz config path          # Show resolved config path and whether it exists
+srz config show [--json] # Print active resolved settings, styles, and feed bundles
+srz config init          # Create a hardware-tailored config.toml (0600, refuses to overwrite)
 ```
 
 ---
