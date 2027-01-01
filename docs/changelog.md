@@ -22,6 +22,20 @@ All notable changes to `srz` are documented in this file.
 
 ---
 
+## v0.8.4
+
+### Summary
+
+> Introduces the native macOS menu bar app (`srz.app`) with automated Apple Silicon `.dmg` builds on GitHub Releases, adds NDJSON streaming and `ask --id` / single-turn `--resume` CLI support, and improves TUI/HTML library views, storage performance, and pipeline modularity.
+
+### Changes
+- **macOS Menu Bar App (`srz.app`) & Release `.dmg`**: Added a lightweight native SwiftUI menu bar app for macOS 14+ (Apple Silicon) with global `⌥⌘S` shortcut, quick summary composer for links, PDFs, clipboard text, books, and news, live streaming Markdown & thinking output, inline follow-up Q&A, expandable Reader window, searchable summary history, inline settings, and local model switching. Added `scripts/build-macos-app.sh` (`--dmg`, `--install`, `--open`) and automated Apple Silicon `.dmg` packaging with SHA-256 checksums and SLSA provenance attestations in GitHub Releases.
+- **NDJSON Streaming, `ask --id`, Single-Turn `--resume` & `config show --json`**: Combined `--stream --json` now emits newline-delimited JSON (`thinking`, `delta`, `result`) for UI and automation clients; `srz ask --id <ID>` grounds Q&A directly on a saved library entry; `srz ask --resume <ID> "<question>"` runs single-turn unless `-i` is passed; and `srz config show --json` prints machine-readable active configuration.
+- **TUI, HTML Dashboard & Pipeline Fixes**: `srz index` now materializes missing HTML reader views with live links; `srz browse` idles at zero CPU and requires two-step confirmation (`d` then `y`/`d`) before deleting entries; terminal streaming refreshes width live with safe fallbacks; multi-chapter document extraction and trimmed `srz ask` history are preserved; and `srz.db` history projections stream with `O(1)` counts alongside `/v1/models` cache reuse and CBMi news cache deduplication.
+- **Codebase Cleanup, Dependencies & Docs**: Split `completions`, `export`, `prompts`, and `xml` into focused modules, updated `tokio` and transitive crates in `Cargo.lock`, bumped `softprops/action-gh-release` to `v3.1.1`, and synced `README.md` and `docs/`.
+
+---
+
 ## v0.8.3
 
 ### Summary
